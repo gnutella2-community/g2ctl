@@ -20,6 +20,8 @@ scripts/verify.sh
 
 Run it before every commit. `blood test` alone is not enough: with Blood 0.0.26 it passes while `main` does not compile. When you add an option or change an exit code, change `main_tests.blood` and `scripts/smoke.sh` too.
 
+Changes reach `main` through a pull request, never a direct push. `.repository-policy.yaml` declares this.
+
 ## Limits
 
 - **Offline.** No code, test or script here contacts a G2 peer, hub or web cache. `caps` in `package.blood` enforces this for what `main` can reach: do not widen it, and do not add `ffi`, without the maintainer's agreement.

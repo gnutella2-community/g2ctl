@@ -77,4 +77,4 @@ g2ctl is an independent experiment of [Gnutella2 Community](https://github.com/g
 
 ## Licence
 
-No licence has been chosen yet. Until the maintainer adds a `LICENSE` file, the code is public to read, and no permission to reuse it is given beyond [GitHub's terms](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#5-license-grant-to-other-users).
+[MIT](LICENSE).
