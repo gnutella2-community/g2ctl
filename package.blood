@@ -1,0 +1,9 @@
+Package {
+    name: "g2ctl"
+    entry: "g2ctl.main"
+    toolchain: "0.0.26"
+    // g2ctl is offline. `blood check` refuses a `main` that needs a service
+    // outside this list, such as files or the network. Do not add `ffi`: it
+    // would open the C library, which this list does not cover.
+    caps: [.Env, .Stdio]
+}

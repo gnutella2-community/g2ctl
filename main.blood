@@ -1,0 +1,69 @@
+/// Command line of g2ctl, an experimental, offline research tool for Gnutella2.
+namespace g2ctl
+
+const STATUS: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE"
+
+/// What one invocation asks for.
+pub enum Request {
+    Help,
+    Version,
+    Unknown { argument: str },
+    TooMany { argument: str },
+}
+
+/// The text of one answer, the stream it belongs to and the exit code.
+pub struct Reply {
+    pub text: str,
+    pub is_error: bool,
+    pub exit_code: u8,
+}
+
+/// Reads the arguments that follow the program name.
+pub fn parse(args: Vec<str>) -> Request {
+    if args.len() == 0 {
+        return .Help
+    }
+    if args[0] != "--help" && args[0] != "--version" {
+        return .Unknown { argument: args[0].clone() }
+    }
+    if args.len() > 1 {
+        return .TooMany { argument: args[1].clone() }
+    }
+    if args[0] == "--version" { .Version } else { .Help }
+}
+
+fn help_text() -> str {
+    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n\nThis version has no Gnutella2 command.\n"
+}
+
+fn usage_error(problem: str, argument: str) -> Reply {
+    Reply {
+        text: "g2ctl: $problem: $argument\nRun 'g2ctl --help' for the available options.\n",
+        is_error: true,
+        exit_code: 2,
+    }
+}
+
+/// Chooses the answer to a request.
+pub fn respond(request: Request) -> Reply {
+    match request {
+        .Help => Reply { text: help_text(), is_error: false, exit_code: 0 },
+        .Version => Reply {
+            text: "g2ctl (alpha, unreleased)\n$STATUS\n",
+            is_error: false,
+            exit_code: 0,
+        },
+        .Unknown { argument } => usage_error("unknown argument", argument),
+        .TooMany { argument } => usage_error("unexpected extra argument", argument),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let reply = respond(parse(std.os.args()))
+    if reply.is_error {
+        std.sys.Stdio.write_err_bytes(reply.text)?
+    } else {
+        std.sys.Stdio.write_out(reply.text)?
+    }
+    reply.exit_code
+}

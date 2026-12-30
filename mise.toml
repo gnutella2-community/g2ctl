@@ -1,0 +1,13 @@
+# The Blood compiler, pinned to an exact release. `package.blood` pins the
+# same version in `toolchain:`. Change both together, then write the lockfile
+# again for the platforms Blood publishes a compiler for:
+#
+#   mise lock --platform linux-x64,linux-arm64,macos-arm64,windows-x64
+#
+# Name the platforms: the default set of `mise lock` for a new lockfile also
+# has platforms without a compiler.
+#
+# The backend is written in full because the short name `blood` exists only
+# in mise 2026.12.17 and later.
+[tools]
+"github:anomalyco/blood" = "0.0.26"

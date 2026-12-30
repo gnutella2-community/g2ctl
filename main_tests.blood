@@ -1,0 +1,47 @@
+/// Tests of the argument handling. scripts/smoke.sh tests the built program.
+namespace g2ctl
+
+test "no argument shows the help" {
+    let reply = respond(parse([]))
+    assert reply.text.contains("study Gnutella2 packet encoding")
+    assert reply.text.contains("Usage: g2ctl [--help | --version]")
+    assert reply.text.contains("ALPHA · EXPERIMENTAL RESEARCH SOFTWARE")
+    assert !reply.is_error
+    assert reply.exit_code == 0
+}
+
+test "--help shows the same text as no argument" {
+    assert respond(parse(["--help"])).text == respond(parse([])).text
+}
+
+test "--version names the program and its alpha status" {
+    let reply = respond(parse(["--version"]))
+    assert reply.text == "g2ctl (alpha, unreleased)\nALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n"
+    assert !reply.is_error
+    assert reply.exit_code == 0
+}
+
+test "an unknown option is an error that names it" {
+    let reply = respond(parse(["--bogus"]))
+    assert reply.text.contains("unknown argument: --bogus")
+    assert reply.text.contains("g2ctl --help")
+    assert reply.is_error
+    assert reply.exit_code == 2
+}
+
+test "a second argument is an error, also after a known option" {
+    let reply = respond(parse(["--help", "--bogus"]))
+    assert reply.text.contains("unexpected extra argument: --bogus")
+    assert reply.is_error
+    assert reply.exit_code == 2
+}
+
+test "the first wrong argument is the one named" {
+    assert respond(parse(["--bogus", "--help"])).text.contains("unknown argument: --bogus")
+}
+
+test "options match exactly" {
+    for near in ["--Help", "--versions", "-help", ""] {
+        assert respond(parse([near.clone()])).exit_code == 2
+    }
+}

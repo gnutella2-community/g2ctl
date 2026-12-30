@@ -1,0 +1,33 @@
+# Build output and compiler caches
+.blood/
+/g2ctl
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Personal files
+mise.local.toml
+mise.local.lock
+*.local
+*.local.*
+.idea/
+.vscode/
+.DS_Store
+*~
+*.swp
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Network captures and local logs: never commit traffic from real peers
+*.pcap
+*.pcapng
+*.cap
+*.log
