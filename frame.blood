@@ -1,0 +1,213 @@
+/// Finds the edges of one Gnutella2 packet, and writes a packet from its fields.
+///
+/// The layout is that of gnutella2-spec, commit 12672e51,
+/// specifications/packet-structure.md. The body stays opaque: nothing here looks
+/// for children or for a payload in it.
+namespace g2ctl.frame
+
+@derive(Copy, Eq, Show) pub enum ByteOrder { Little, Big }
+
+/// What a header says, apart from the length of the body. The name borrows from
+/// the bytes that were read.
+@derive(Copy, Eq) pub struct Form {
+    pub name: [u8],
+    pub length_octets: u64,
+    pub byte_order: ByteOrder,
+    pub compound: bool,
+}
+
+@derive(Copy, Eq) pub struct Header { pub form: Form, pub body_length: u64 }
+
+/// The size of the header: control byte, length field and name.
+pub fn Form.header_size(form: Form) -> u64 {
+    1 + form.length_octets + form.name.len()
+}
+
+/// The size of the header and of the body that it declares.
+pub fn Header.packet_size(header: Header) -> u64 {
+    header.form.header_size() + header.body_length
+}
+
+/// One whole packet. The body borrows from the bytes that were read, as the name
+/// does. No field states the length of the body, so none can disagree with it.
+@derive(Copy, Eq) pub struct Frame { pub form: Form, pub body: [u8] }
+
+/// The largest body, in bytes, that `read` accepts. It is a limit of this
+/// experiment: a length field of three bytes can state 16777215.
+pub const MAX_BODY_BYTES: u64 = 65536
+
+/// Why bytes were not read. When several reasons hold, the reader gives the one
+/// that comes first in this list.
+@derive(Copy, Eq, Show) pub enum Refusal {
+    /// Invalid by the layout of the reference.
+    ZeroControlByte,
+    /// Outside this experiment.
+    ReservedBit,
+    /// Incomplete: the bytes end before the header does, or there are none. The
+    /// part of the name that is there is not checked.
+    HeaderCutShort,
+    /// Invalid by the layout of the reference.
+    ZeroInName,
+    /// Outside this experiment. Only `read` gives this reason and the next two.
+    BodyTooLong { length: u64 },
+    /// Incomplete.
+    BodyCutShort { missing: u64 },
+    /// More than one packet, or a packet and something else.
+    TrailingBytes { count: u64 },
+}
+
+/// The fields of a control byte: the size of the length field in bits 7 and 6,
+/// the size of the name less one in bits 5 to 3, then the compound flag, the
+/// byte-order flag and a reserved bit.
+@derive(Copy, Eq, Show) pub struct Control {
+    pub length_octets: u64,
+    pub name_octets: u64,
+    pub compound: bool,
+    pub byte_order: ByteOrder,
+    pub reserved: bool,
+}
+
+pub fn Control.of_byte(byte: u8) -> Control {
+    let bits = byte.to_u64()
+    Control {
+        length_octets: bits >> 6,
+        name_octets: (bits >> 3 & 7) + 1,
+        compound: bits & 4 != 0,
+        byte_order: if bits & 2 != 0 { .Big } else { .Little },
+        reserved: bits & 1 != 0,
+    }
+}
+
+/// The byte of these fields. The sizes must fit in their bits.
+pub fn Control.to_byte(control: Control) -> u8 {
+    let bits = control.length_octets << 6 | (control.name_octets - 1) << 3
+    if control.compound {
+        bits = bits | 4
+    }
+    if control.byte_order is .Big {
+        bits = bits | 2
+    }
+    if control.reserved {
+        bits = bits | 1
+    }
+    bits.to_u8()
+}
+
+/// Reads the header at the start of the input. It looks at no byte after the
+/// name, and the body does not have to be there.
+pub fn read_header(input: [u8]) -> Header fails { Refusal } {
+    if input.len() == 0 {
+        fail .HeaderCutShort
+    }
+    let control = Control.of_byte(input[0])
+    if input[0] == 0 {
+        fail .ZeroControlByte
+    }
+    if control.reserved {
+        fail .ReservedBit
+    }
+    let name_at = 1 + control.length_octets
+    if input.len() < name_at + control.name_octets {
+        fail .HeaderCutShort
+    }
+    let name = input[name_at..name_at + control.name_octets]
+    if has_zero(name) {
+        fail .ZeroInName
+    }
+    Header {
+        form: Form {
+            name,
+            length_octets: control.length_octets,
+            byte_order: control.byte_order,
+            compound: control.compound,
+        },
+        body_length: read_length(input[1..name_at], control.byte_order),
+    }
+}
+
+/// Reads exactly one whole packet, and copies nothing.
+pub fn read(input: [u8]) -> Frame fails { Refusal } {
+    let header = read_header(input)?
+    if header.body_length > MAX_BODY_BYTES {
+        fail .BodyTooLong { length: header.body_length }
+    }
+    let end = header.packet_size()
+    if input.len() < end {
+        fail .BodyCutShort { missing: end - input.len() }
+    }
+    if input.len() > end {
+        fail .TrailingBytes { count: input.len() - end }
+    }
+    Frame { form: header.form, body: input[header.form.header_size()..end] }
+}
+
+/// Reads a length field of zero to three bytes. Without one, the body is empty.
+fn read_length(field: [u8], byte_order: ByteOrder) -> u64 {
+    let length: u64 = 0
+    for i in 0..field.len() {
+        let at = if byte_order is .Big { i } else { field.len() - 1 - i }
+        length = length << 8 | field[at].to_u64()
+    }
+    length
+}
+
+fn has_zero(name: [u8]) -> bool {
+    name.find_byte(0, name.len(), 0) < name.len()
+}
+
+/// Why fields cannot be written as a packet. The first reason that holds, in the
+/// order of this list, is the one given.
+@derive(Copy, Eq, Show) pub enum Unwritable {
+    /// A name has one to eight bytes.
+    NameSize { octets: u64 },
+    ZeroInName,
+    /// A length field has zero to three bytes.
+    LengthFieldSize { octets: u64 },
+    /// The limit of this experiment, as in `Refusal`.
+    BodyTooLong { length: u64 },
+    /// The size of the body does not fit in the length field.
+    LengthFieldTooSmall { octets: u64, length: u64 },
+    /// A name of one byte with no body, no length field and no flag.
+    ZeroControlByte,
+}
+
+/// Builds the bytes of a packet from its fields, with the length field as wide as
+/// the form says and the real size of the body in it.
+pub fn write(frame: Frame) -> Vec<u8> fails { Unwritable } {
+    let form = frame.form
+    let length = frame.body.len()
+    if form.name.len() == 0 || form.name.len() > 8 {
+        fail .NameSize { octets: form.name.len() }
+    }
+    if has_zero(form.name) {
+        fail .ZeroInName
+    }
+    if form.length_octets > 3 {
+        fail .LengthFieldSize { octets: form.length_octets }
+    }
+    if length > MAX_BODY_BYTES {
+        fail .BodyTooLong { length }
+    }
+    if length >> 8 * form.length_octets != 0 {
+        fail .LengthFieldTooSmall { octets: form.length_octets, length }
+    }
+    let control = Control {
+        length_octets: form.length_octets,
+        name_octets: form.name.len(),
+        compound: form.compound,
+        byte_order: form.byte_order,
+        reserved: false,
+    }.to_byte()
+    if control == 0 {
+        fail .ZeroControlByte
+    }
+    let out: Vec<u8> = Vec.with_capacity(form.header_size() + length)
+    out.push(control)
+    for i in 0..form.length_octets {
+        let place = if form.byte_order is .Big { form.length_octets - 1 - i } else { i }
+        out.push((length >> 8 * place & 0xFF).to_u8())
+    }
+    out.push_bytes(form.name)
+    out.push_bytes(frame.body)
+    out
+}

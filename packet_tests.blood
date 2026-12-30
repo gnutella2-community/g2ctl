@@ -122,3 +122,7 @@ test "changing only the length field turns one form into the other" {
     let pong = decode([0x48, 0x00, 0x50, 0x4F])?
     assert encode(Packet { length_field: .Omitted, ..pong }) == [0x08, 0x50, 0x4F]
 }
+
+test "a declared body is reported before a zero byte in the name" {
+    assert (try decode([0x48, 0x01, 0x00, 0x00])) == .Err(.OutOfScope { reason: .Body { length: 1 } })
+}

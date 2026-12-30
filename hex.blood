@@ -3,24 +3,25 @@ namespace g2ctl.hex
 
 @derive(Copy, Eq, Show) pub enum HexError { Empty, TooLong, Malformed }
 
-/// The size of the text of `bytes` bytes, at least one.
+/// The size of the text of `bytes` bytes.
 pub fn text_size(bytes: u64) -> u64 {
-    bytes * 3 - 1
+    if bytes == 0 { 0 } else { bytes * 3 - 1 }
 }
 
-/// Reads at most `max_bytes` pairs. The size of the text is checked first.
+/// Reads at most `max_bytes` pairs. The size of the text is checked first, by a
+/// division that no limit can overflow.
 pub fn parse(text: str, max_bytes: u64) -> Vec<u8> fails { HexError } {
     if text.len() == 0 {
         fail .Empty
     }
-    if text.len() > text_size(max_bytes) {
+    if text.len() / 3 >= max_bytes {
         fail .TooLong
     }
     if text.len() % 3 != 2 {
         fail .Malformed
     }
     let chars: [u8] = text
-    let out: Vec<u8> = Vec.with_capacity(max_bytes)
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 3 + 1)
     let at: u64 = 0
     while at < chars.len() {
         if at > 0 && chars[at - 1] != ' ' {

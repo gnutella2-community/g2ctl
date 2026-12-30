@@ -52,9 +52,7 @@ pub fn LengthField.octets(length_field: LengthField) -> u64 {
     }
 }
 
-/// Reads exactly one packet. The control byte holds the size of the length
-/// field in bits 7 and 6, the size of the name less one in bits 5 to 3, and
-/// flags in bits 2 to 0.
+/// Reads exactly one packet.
 pub fn decode(input: [u8]) -> Packet fails { Refusal } {
     if input.len() > MAX_PACKET_BYTES {
         fail .OutOfScope { reason: .InputTooLong }
@@ -62,18 +60,18 @@ pub fn decode(input: [u8]) -> Packet fails { Refusal } {
     if input.len() == 0 {
         fail .Invalid { reason: .Truncated }
     }
-    let control = input[0].to_u64()
-    if control == 0 {
+    if input[0] == 0 {
         fail .Invalid { reason: .ZeroControlByte }
     }
-    if control & 7 != 0 {
+    let control = g2ctl.frame.Control.of_byte(input[0])
+    if control.compound || control.byte_order is .Big || control.reserved {
         fail .OutOfScope { reason: .Flags }
     }
-    let length_octets = control >> 6
+    let length_octets = control.length_octets
     if length_octets > 1 {
         fail .OutOfScope { reason: .LengthOctets { octets: length_octets } }
     }
-    let name_octets = (control >> 3 & 7) + 1
+    let name_octets = control.name_octets
     if name_octets != NAME_OCTETS {
         fail .OutOfScope { reason: .NameSize { octets: name_octets } }
     }
@@ -103,9 +101,15 @@ pub fn decode(input: [u8]) -> Packet fails { Refusal } {
 /// Builds the bytes of a packet from its fields.
 pub fn encode(packet: Packet) -> Vec<u8> {
     let name = packet.message.name()
-    let control = packet.length_field.octets() << 6 | (name.len() - 1) << 3
+    let control = g2ctl.frame.Control {
+        length_octets: packet.length_field.octets(),
+        name_octets: name.len(),
+        compound: false,
+        byte_order: .Little,
+        reserved: false,
+    }
     let out: Vec<u8> = Vec.with_capacity(MAX_PACKET_BYTES)
-    out.push(control.to_u8())
+    out.push(control.to_byte())
     if packet.length_field is .ZeroByte {
         out.push(0x00)
     }
