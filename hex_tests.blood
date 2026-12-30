@@ -1,0 +1,19 @@
+/// Tests of the hexadecimal text. main_tests.blood has the malformed forms.
+namespace g2ctl.hex
+
+test "the limit on the text is exact, and holds for zero and for the largest limit" {
+    assert parse("08 50", 2)? == [0x08, 0x50]
+    assert (try parse("08 50 49", 2)) == .Err(.TooLong)
+    assert (try parse("08", 0)) == .Err(.TooLong)
+    assert parse("08 50", 18446744073709551615)? == [0x08, 0x50]
+    // One character over is already too long, whatever it is.
+    assert (try parse("08 50 ", 2)) == .Err(.TooLong)
+    assert (try parse("08 5", 2)) == .Err(.Malformed)
+}
+
+test "the size of a text counts the spaces between the pairs" {
+    assert text_size(0) == 0
+    assert text_size(1) == 2
+    assert text_size(4) == 11
+    assert text_size(4096) == 12287
+}

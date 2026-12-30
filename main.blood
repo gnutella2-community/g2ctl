@@ -6,14 +6,20 @@ const STATUS: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE"
 /// The longest argument that an error repeats.
 const MAX_ECHO_BYTES: u64 = 40
 
+/// The longest packet, in bytes, that `packet inspect` takes. It keeps the
+/// argument and the answer short. The limit of the codec is larger.
+const MAX_INSPECT_BYTES: u64 = 4096
+
 /// What one invocation asks for. It borrows its text from the arguments.
 pub enum Request {
     Help,
     Version,
     Decode { text: view str },
+    Inspect { text: view str },
     Unknown { argument: view str },
     Missing { after: str },
     TooMany { argument: view str },
+    Unquoted,
 }
 
 /// The text of one answer, the stream it belongs to and the exit code.
@@ -44,20 +50,21 @@ fn parse_packet(args: Vec<str>) -> Request {
     if args.len() == 1 {
         return .Missing { after: "packet" }
     }
-    if args[1] != "decode" {
+    let inspect = args[1] == "inspect"
+    if !inspect && args[1] != "decode" {
         return .Unknown { argument: args[1] }
     }
     if args.len() == 2 {
-        return .Missing { after: "decode" }
+        return .Missing { after: if inspect { "inspect" } else { "decode" } }
     }
     if args.len() > 3 {
-        return .TooMany { argument: args[3] }
+        return if inspect { .Unquoted } else { .TooMany { argument: args[3] } }
     }
-    .Decode { text: args[2] }
+    if inspect { .Inspect { text: args[2] } } else { .Decode { text: args[2] } }
 }
 
 fn help_text() -> str {
-    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n       g2ctl packet decode HEX\n\nCommands:\n  packet decode HEX  Read one empty ping (/PI) or pong (/PO), show how it is\n                     encoded and rebuild its bytes. HEX is one argument, with\n                     one space between the pairs: \"08 50 49\"\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n"
+    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n       g2ctl packet decode HEX\n       g2ctl packet inspect HEX\n\nCommands:\n  packet decode HEX   Read one empty ping (/PI) or pong (/PO), show how it is\n                      encoded and rebuild its bytes\n  packet inspect HEX  Read the frame of any one whole packet, show its fields\n                      and rebuild its bytes. The body is not interpreted\n\nHEX is one argument, with one space between the pairs: \"08 50 49\"\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n"
 }
 
 fn success(text: str) -> Reply {
@@ -86,36 +93,84 @@ pub fn respond(request: Request) -> Reply {
         .Help => success(help_text()),
         .Version => success("g2ctl (alpha, unreleased)\n$STATUS\n"),
         .Decode { text } => decode(text),
+        .Inspect { text } => inspect(text),
         .Unknown { argument } => usage_error("unknown argument: ${echo(argument)}"),
         .Missing { after } => usage_error("missing argument after '$after'"),
         .TooMany { argument } => usage_error("unexpected extra argument: ${echo(argument)}"),
+        .Unquoted => usage_error("'packet inspect' takes one argument: put the pairs in quotes"),
     }
 }
 
 fn decode(text: str) -> Reply {
-    try {
-        let input = g2ctl.hex.parse(text, g2ctl.packet.MAX_PACKET_BYTES)?
-        let packet = g2ctl.packet.decode(input)?
-        report(packet, input, g2ctl.packet.encode(packet))
-    } catch {
-        g2ctl.hex.HexError.Empty => input_error("the hex text is empty"),
-        g2ctl.hex.HexError.TooLong => input_error("outside this experiment: the hex text is longer than ${g2ctl.hex.text_size(g2ctl.packet.MAX_PACKET_BYTES)} characters"),
-        g2ctl.hex.HexError.Malformed => input_error("invalid hex text: write pairs with one space between them, such as \"08 50 49\""),
-        g2ctl.packet.Refusal.Invalid { reason } => input_error("invalid G2 packet: ${explain_invalid(reason)}"),
-        g2ctl.packet.Refusal.OutOfScope { reason } => input_error("outside this experiment: ${explain_scope(reason)}"),
+    let input = match try g2ctl.hex.parse(text, g2ctl.packet.MAX_PACKET_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(reason) => return hex_error(reason, g2ctl.packet.MAX_PACKET_BYTES),
     }
+    match try g2ctl.packet.decode(input) {
+        .Ok(packet) => report(packet, input, g2ctl.packet.encode(packet)),
+        .Err(.Invalid { reason }) => input_error("invalid G2 packet: ${explain_invalid(reason)}"),
+        .Err(.OutOfScope { reason }) => input_error("outside this experiment: ${explain_scope(reason)}"),
+    }
+}
+
+fn inspect(text: str) -> Reply {
+    let input = match try g2ctl.hex.parse(text, MAX_INSPECT_BYTES) {
+        .Ok(bytes) => bytes,
+        .Err(reason) => return hex_error(reason, MAX_INSPECT_BYTES),
+    }
+    let frame = match try g2ctl.frame.read(input) {
+        .Ok(frame) => frame,
+        .Err(reason) => return input_error(explain_frame(reason)),
+    }
+    match try g2ctl.frame.write(frame) {
+        .Ok(rebuilt) => report_frame(frame, input, rebuilt),
+        .Err(_) => internal_error("the packet was read but cannot be written"),
+    }
+}
+
+fn hex_error(reason: g2ctl.hex.HexError, max_bytes: u64) -> Reply {
+    match reason {
+        .Empty => input_error("the hex text is empty"),
+        .TooLong => input_error("outside this experiment: the hex text is longer than ${g2ctl.hex.text_size(max_bytes)} characters"),
+        .Malformed => input_error("invalid hex text: write pairs with one space between them, such as \"08 50 49\""),
+    }
+}
+
+fn internal_error(problem: str) -> Reply {
+    Reply { text: "g2ctl: internal error: $problem\n", is_error: true, exit_code: 1 }
 }
 
 /// Shows a packet, or fails when its rebuilt bytes are not the ones it came from.
 pub fn report(packet: g2ctl.packet.Packet, input: [u8], rebuilt: [u8]) -> Reply {
     if !std.bytes.eq(input, rebuilt) {
-        return Reply {
-            text: "g2ctl: internal error: ${g2ctl.hex.format(input)} was rebuilt as ${g2ctl.hex.format(rebuilt)}\n",
-            is_error: true,
-            exit_code: 1,
-        }
+        return internal_error("${g2ctl.hex.format(input)} was rebuilt as ${g2ctl.hex.format(rebuilt)}")
     }
     success("name=/${packet.message.name()} length_octets=${packet.length_field.octets()} payload_length=0 reencoded=${g2ctl.hex.format(rebuilt)}\n")
+}
+
+/// Shows the fields of a frame, or fails when its rebuilt bytes are not the ones
+/// it came from. The name is in hexadecimal, because it can hold any byte.
+pub fn report_frame(frame: g2ctl.frame.Frame, input: [u8], rebuilt: [u8]) -> Reply {
+    if !std.bytes.eq(input, rebuilt) {
+        return internal_error("the rebuilt bytes differ from the input")
+    }
+    let form = frame.form
+    let name = ""
+    std.enc.push_hex_in(mut name, form.name, form.name.len(), .Upper)
+    let byte_order = if form.byte_order is .Big { "big" } else { "little" }
+    success("name_hex=$name length_octets=${form.length_octets} byte_order=$byte_order compound=${form.compound} header_length=${form.header_size()} body_length=${frame.body.len()} reencoded=${g2ctl.hex.format(rebuilt)}\n")
+}
+
+fn explain_frame(reason: g2ctl.frame.Refusal) -> str {
+    match reason {
+        .ZeroControlByte => "invalid G2 packet: its control byte is zero",
+        .ReservedBit => "outside this experiment: the reserved bit of the control byte is set",
+        .HeaderCutShort => "incomplete G2 packet: it ends before its header does",
+        .ZeroInName => "invalid G2 packet: its name has a zero byte",
+        .BodyTooLong { length } => "outside this experiment: the packet declares a body of $length bytes, and the limit is ${g2ctl.frame.MAX_BODY_BYTES}",
+        .BodyCutShort { missing } => "incomplete G2 packet: bytes missing from its body: $missing",
+        .TrailingBytes { count } => "not one exact packet: bytes after its end: $count",
+    }
 }
 
 fn explain_invalid(reason: g2ctl.packet.Invalid) -> str {

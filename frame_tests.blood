@@ -1,0 +1,348 @@
+/// Tests of the framing. V1 to V6 are literals from gnutella2-spec, commit
+/// 12672e51, tests/packet-structure.json. The other bytes are synthetic, written
+/// by hand from the layout or generated here, and never taken from the writer.
+namespace g2ctl.frame
+
+test "V6: the header of a packet is read without its body" {
+    let header = read_header([0x80, 0x2C, 0x01, 0x41])?
+    assert std.bytes.eq(header.form.name, "A")
+    assert header.form.length_octets == 2
+    assert header.form.byte_order == .Little
+    assert !header.form.compound
+    assert header.body_length == 300
+}
+
+test "the byte-order flag gives the order of the length field" {
+    // Except in the last row, the wrong order would give another value.
+    let cases: Vec<(Vec<u8>, ByteOrder, u64, u64)> = [
+        ([0x82, 0x01, 0x2C, 0x41], .Big, 2, 300),
+        ([0xC0, 0x03, 0x02, 0x01, 0x41], .Little, 3, 66051),
+        ([0xC2, 0x01, 0x02, 0x03, 0x41], .Big, 3, 66051),
+        ([0xC0, 0x00, 0x00, 0x01, 0x41], .Little, 3, 65536),
+        ([0xC2, 0x01, 0x00, 0x00, 0x41], .Big, 3, 65536),
+        ([0xC0, 0xFF, 0xFF, 0xFF, 0x41], .Little, 3, 16777215),
+    ]
+    for row in cases {
+        let header = read_header(row.0)?
+        assert header.form.byte_order == row.1
+        assert header.form.length_octets == row.2
+        assert header.body_length == row.3
+        assert std.bytes.eq(header.form.name, "A")
+    }
+}
+
+test "a header gives its own size and the size of the whole packet" {
+    let v1 = read_header([0x40, 0x02, 0x41, 0x01, 0x02])?
+    assert v1.form.header_size() == 3
+    assert v1.packet_size() == 5
+    let v4 = read_header([0x04, 0x41])?
+    assert v4.form.header_size() == 2
+    assert v4.packet_size() == 2
+    assert v4.form.compound
+    let v6 = read_header([0x80, 0x2C, 0x01, 0x41])?
+    assert v6.form.header_size() == 4
+    assert v6.packet_size() == 304
+    let largest = read_header([0xF8, 0xFF, 0xFF, 0xFF, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48])?
+    assert largest.form.header_size() == 12
+    assert largest.packet_size() == 16777227
+}
+
+test "a header cut short anywhere is refused" {
+    let headers: Vec<Vec<u8>> = [
+        [0x04, 0x41],
+        [0x08, 0x50, 0x49],
+        [0x80, 0x2C, 0x01, 0x41],
+        [0x82, 0x01, 0x2C, 0x41],
+        [0xF8, 0xFF, 0xFF, 0xFF, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+    ]
+    for header in headers {
+        for size in 0..header.len() {
+            assert (try read_header(header[0..size])) == .Err(.HeaderCutShort)
+        }
+        assert (try read_header(header)) is .Ok(_)
+    }
+}
+
+// specifications/packet-structure.md, claims H5 and H6.
+test "a control byte of zero and a zero byte in the name are invalid" {
+    assert (try read_header([0x00, 0x41])) == .Err(.ZeroControlByte)
+    assert (try read_header([0x04, 0x00])) == .Err(.ZeroInName)
+    assert (try read_header([0x08, 0x00, 0x49])) == .Err(.ZeroInName)
+    assert (try read_header([0x38, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x00])) == .Err(.ZeroInName)
+}
+
+test "the reserved bit is refused" {
+    assert (try read_header([0x41, 0x02, 0x41])) == .Err(.ReservedBit)
+    assert (try read_header([0x01, 0x41])) == .Err(.ReservedBit)
+}
+
+test "the first problem in the header is the one named" {
+    // The control byte comes before the bytes that are missing.
+    assert (try read_header([0x00])) == .Err(.ZeroControlByte)
+    assert (try read_header([0x41])) == .Err(.ReservedBit)
+    // The missing bytes come before a zero in the part of the name that is there.
+    assert (try read_header([0x08, 0x00])) == .Err(.HeaderCutShort)
+}
+
+test "a name keeps its bytes, whatever they are" {
+    let eight = read_header([0x38, 0x61, 0x41, 0xFF, 0x80, 0x0A, 0x1B, 0x20, 0x7F])?
+    assert std.bytes.eq(eight.form.name, [0x61, 0x41, 0xFF, 0x80, 0x0A, 0x1B, 0x20, 0x7F])
+    let one = read_header([0x04, 0xC3])?
+    assert std.bytes.eq(one.form.name, [0xC3])
+}
+
+test "the bytes after the name do not change the header" {
+    let alone = read_header([0x40, 0x02, 0x41])?
+    let rests: Vec<Vec<u8>> = [[0x01], [0x01, 0x02], [0x00, 0xFF, 0x00], [0x46, 0x02, 0x41]]
+    for rest in rests {
+        let input: Vec<u8> = [0x40, 0x02, 0x41]
+        input.push_bytes(rest)
+        assert read_header(input)? == alone
+    }
+}
+
+struct Example { bytes: Vec<u8>, name: Vec<u8>, compound: bool, body: Vec<u8> }
+
+/// V1 to V5, and the two forms of the ping and of the pong from tests/framing.json, F2 and F3.
+fn published() -> Vec<Example> {
+    [
+        Example { bytes: [0x40, 0x02, 0x41, 0x01, 0x02], name: [0x41], compound: false, body: [0x01, 0x02] },
+        Example {
+            bytes: [0x44, 0x05, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02],
+            name: [0x58],
+            compound: true,
+            body: [0x40, 0x02, 0x41, 0x01, 0x02],
+        },
+        Example {
+            bytes: [0x44, 0x08, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02, 0x00, 0x03, 0x04],
+            name: [0x58],
+            compound: true,
+            body: [0x40, 0x02, 0x41, 0x01, 0x02, 0x00, 0x03, 0x04],
+        },
+        Example { bytes: [0x04, 0x41], name: [0x41], compound: true, body: [] },
+        Example {
+            bytes: [0x44, 0x0E, 0x58, 0x44, 0x06, 0x42, 0x40, 0x01, 0x43, 0x05, 0x00, 0x06, 0x40, 0x02, 0x41, 0x01, 0x02],
+            name: [0x58],
+            compound: true,
+            body: [0x44, 0x06, 0x42, 0x40, 0x01, 0x43, 0x05, 0x00, 0x06, 0x40, 0x02, 0x41, 0x01, 0x02],
+        },
+        Example { bytes: [0x08, 0x50, 0x49], name: [0x50, 0x49], compound: false, body: [] },
+        Example { bytes: [0x48, 0x00, 0x50, 0x49], name: [0x50, 0x49], compound: false, body: [] },
+        Example { bytes: [0x08, 0x50, 0x4F], name: [0x50, 0x4F], compound: false, body: [] },
+        Example { bytes: [0x48, 0x00, 0x50, 0x4F], name: [0x50, 0x4F], compound: false, body: [] },
+    ]
+}
+
+test "V1 to V5, F2 and F3 are read with the body as it is" {
+    for example in published() {
+        let frame = read(example.bytes)?
+        assert std.bytes.eq(frame.form.name, example.name)
+        assert frame.form.compound == example.compound
+        assert std.bytes.eq(frame.body, example.body)
+    }
+}
+
+test "a compound body is not checked for children" {
+    // The one byte of the body would start a child that is not all there.
+    let input: Vec<u8> = [0x44, 0x01, 0x58, 0xFF]
+    let frame = read(input)?
+    assert frame.form.compound
+    assert std.bytes.eq(frame.body, [0xFF])
+    assert write(frame)? == input
+}
+
+test "a published packet cut short anywhere is incomplete" {
+    for example in published() {
+        for size in 0..example.bytes.len() {
+            let in_header = size < example.bytes.len() - example.body.len()
+            let expected = if in_header { Refusal.HeaderCutShort } else { Refusal.BodyCutShort { missing: example.bytes.len() - size } }
+            assert (try read(example.bytes[0..size])) == .Err(expected)
+        }
+    }
+    // The edge between the two parts, on V1.
+    assert (try read([0x40, 0x02])) == .Err(.HeaderCutShort)
+    assert (try read([0x40, 0x02, 0x41])) == .Err(.BodyCutShort { missing: 2 })
+}
+
+test "bytes after the packet are refused and counted" {
+    assert (try read([0x40, 0x02, 0x41, 0x01, 0x02, 0x40])) == .Err(.TrailingBytes { count: 1 })
+    // V4 without a body, then V1: two packets in a row.
+    assert (try read([0x04, 0x41, 0x40, 0x02, 0x41, 0x01, 0x02])) == .Err(.TrailingBytes { count: 5 })
+}
+
+/// A header followed by `size` synthetic bytes, zeros among them.
+fn with_body(header: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(header.len() + size)
+    out.push_bytes(header)
+    for i in 0..size {
+        out.push((i % 251).to_u8())
+    }
+    out
+}
+
+test "V6 needs exactly 300 bytes of body, in both byte orders" {
+    let headers: Vec<Vec<u8>> = [[0x80, 0x2C, 0x01, 0x41], [0x82, 0x01, 0x2C, 0x41]]
+    for header in headers {
+        assert (try read(header)) == .Err(.BodyCutShort { missing: 300 })
+        assert (try read(with_body(header, 299))) == .Err(.BodyCutShort { missing: 1 })
+        assert (try read(with_body(header, 301))) == .Err(.TrailingBytes { count: 1 })
+        let whole = with_body(header, 300)
+        let frame = read(whole)?
+        assert frame.body.len() == 300
+        assert frame.body[0] == 0
+        assert frame.body[299] == 48
+    }
+}
+
+test "a body over the limit is refused before its bytes are counted" {
+    // 65536 bytes are allowed, so that packet is only incomplete.
+    assert (try read([0xC0, 0x00, 0x00, 0x01, 0x41])) == .Err(.BodyCutShort { missing: 65536 })
+    assert (try read([0xC2, 0x01, 0x00, 0x00, 0x41])) == .Err(.BodyCutShort { missing: 65536 })
+    assert (try read([0xC0, 0x01, 0x00, 0x01, 0x41])) == .Err(.BodyTooLong { length: 65537 })
+    assert (try read([0xC2, 0x01, 0x00, 0x01, 0x41])) == .Err(.BodyTooLong { length: 65537 })
+    assert (try read([0xC0, 0xFF, 0xFF, 0xFF, 0x41])) == .Err(.BodyTooLong { length: 16777215 })
+    // A problem in the header comes first.
+    assert (try read([0xC0, 0xFF, 0xFF, 0xFF, 0x00])) == .Err(.ZeroInName)
+    // The limit comes before bytes that are there and should not be.
+    assert (try read(with_body([0xC0, 0x01, 0x00, 0x01, 0x41], 65538))) == .Err(.BodyTooLong { length: 65537 })
+}
+
+fn form(name: [u8], length_octets: u64) -> Form {
+    Form { name, length_octets, byte_order: .Little, compound: false }
+}
+
+test "a packet built from its fields gives the published bytes" {
+    let child: Vec<u8> = [0x40, 0x02, 0x41, 0x01, 0x02]
+    let none: Vec<u8> = []
+    // V1, V2 and V4, then F3 for the ping.
+    assert write(Frame { form: form("A", 1), body: child[3..5] })? == [0x40, 0x02, 0x41, 0x01, 0x02]
+    assert write(Frame { form: Form { compound: true, ..form("X", 1) }, body: child })? == [0x44, 0x05, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02]
+    assert write(Frame { form: Form { compound: true, ..form("A", 0) }, body: none })? == [0x04, 0x41]
+    assert write(Frame { form: form("PI", 1), body: none })? == [0x48, 0x00, 0x50, 0x49]
+}
+
+test "every control byte is rebuilt from its fields" {
+    for byte in 0..256 {
+        assert Control.of_byte(byte.to_u8()).to_byte() == byte.to_u8()
+    }
+}
+
+test "fields that no packet can hold are not written" {
+    let none: Vec<u8> = []
+    let body = with_body(none, 65537)
+    let cases: Vec<(Frame, Unwritable)> = [
+        (Frame { form: form(body[0..0], 1), body: body[0..1] }, .NameSize { octets: 0 }),
+        (Frame { form: form("ABCDEFGHI", 1), body: body[0..1] }, .NameSize { octets: 9 }),
+        (Frame { form: form([0x41, 0x00], 1), body: body[0..1] }, .ZeroInName),
+        (Frame { form: form("A", 4), body: body[0..1] }, .LengthFieldSize { octets: 4 }),
+        (Frame { form: form("A", 3), body }, .BodyTooLong { length: 65537 }),
+        // One byte more than each width can state.
+        (Frame { form: form("AB", 0), body: body[0..1] }, .LengthFieldTooSmall { octets: 0, length: 1 }),
+        (Frame { form: form("A", 1), body: body[0..256] }, .LengthFieldTooSmall { octets: 1, length: 256 }),
+        (Frame { form: form("A", 2), body: body[0..65536] }, .LengthFieldTooSmall { octets: 2, length: 65536 }),
+        // specifications/packet-structure.md, claim H5: this would be 00 41.
+        (Frame { form: form("A", 0), body: none }, .ZeroControlByte),
+    ]
+    for row in cases {
+        assert (try write(row.0)) == .Err(row.1)
+    }
+    // Two problems at once: each pair of neighbours in the order of the reasons.
+    let overlapping: Vec<(Frame, Unwritable)> = [
+        (Frame { form: form([0x00, 1, 1, 1, 1, 1, 1, 1, 1], 4), body }, .NameSize { octets: 9 }),
+        (Frame { form: form([0x00], 4), body }, .ZeroInName),
+        (Frame { form: form("A", 4), body }, .LengthFieldSize { octets: 4 }),
+        (Frame { form: form("A", 1), body }, .BodyTooLong { length: 65537 }),
+    ]
+    for row in overlapping {
+        assert (try write(row.0)) == .Err(row.1)
+    }
+}
+
+test "a packet that is read and written again keeps every byte" {
+    for example in published() {
+        assert write(read(example.bytes)?)? == example.bytes
+    }
+    // The same body with every width of the length field, also wider than needed,
+    // and in both byte orders. Each pair holds a header and the size of its body.
+    let cases: Vec<(Vec<u8>, u64)> = [
+        ([0x40, 0x00, 0x41], 0),
+        ([0x80, 0x00, 0x00, 0x41], 0),
+        ([0x02, 0x41], 0),
+        ([0x40, 0x01, 0x41], 1),
+        ([0x42, 0x01, 0x41], 1),
+        ([0xC0, 0x01, 0x00, 0x00, 0x41], 1),
+        ([0xC2, 0x00, 0x00, 0x01, 0x41], 1),
+        ([0x40, 0xFF, 0x41], 255),
+        ([0x80, 0x00, 0x01, 0x41], 256),
+        ([0x82, 0x01, 0x00, 0x41], 256),
+        ([0x80, 0x2C, 0x01, 0x41], 300),
+        ([0x82, 0x01, 0x2C, 0x41], 300),
+        ([0x80, 0xFF, 0xFF, 0x41], 65535),
+        ([0xC0, 0x00, 0x00, 0x01, 0x41], 65536),
+        ([0xC2, 0x01, 0x00, 0x00, 0x41], 65536),
+        ([0x78, 0x02, 0x61, 0x42, 0x63, 0x44, 0x65, 0x46, 0x67, 0x48], 2),
+    ]
+    for row in cases {
+        let input = with_body(row.0, row.1)
+        let frame = read(input)?
+        assert frame.body.len() == row.1
+        assert write(frame)? == input
+        // One byte either side of the end of the packet.
+        assert (try read(input[0..input.len() - 1])) is .Err(_)
+        assert (try read(with_body(row.0, row.1 + 1))) == .Err(.TrailingBytes { count: 1 })
+    }
+}
+
+test "the writer uses the fields, not the bytes that were read" {
+    let input = with_body([0x80, 0x2C, 0x01, 0x41], 300)
+    let frame = read(input)?
+    let body = frame.body.to_vec()
+    body[150] = 0xFF
+    let changed = write(Frame { form: frame.form, body })?
+    assert changed.len() == input.len()
+    for i in 0..input.len() {
+        assert changed[i] == (if i == 154 { 0xFF } else { input[i] })
+    }
+    let other_order = write(Frame { form: Form { byte_order: .Big, ..frame.form }, body: frame.body })?
+    assert std.bytes.eq(other_order[0..4], [0x82, 0x01, 0x2C, 0x41])
+    let shorter = write(Frame { form: frame.form, body: frame.body[0..2] })?
+    assert shorter == [0x80, 0x02, 0x00, 0x41, 0x00, 0x01]
+}
+
+@budget(max_heap_allocs: 0)
+fn body_length_read(input: [u8]) -> u64 fails { Refusal } {
+    read(input)?.body.len()
+}
+
+test "the reader reserves no heap memory, for a large body or a declared one" {
+    let large = with_body([0xC0, 0x00, 0x00, 0x01, 0x41], 65536)
+    assert body_length_read(large)? == 65536
+    assert (try body_length_read([0xC0, 0xFF, 0xFF, 0xFF, 0x41])) == .Err(.BodyTooLong { length: 16777215 })
+    assert (try body_length_read([0xC0, 0x00, 0x00, 0x01, 0x41])) == .Err(.BodyCutShort { missing: 65536 })
+}
+
+// Every control byte, followed by zero to two of four values.
+test "no short string is read and then written differently" {
+    let values: Vec<u8> = [0x00, 0x01, 0x41, 0xFF]
+    let read_count: u64 = 0
+    for control in 0..256 {
+        let inputs: Vec<Vec<u8>> = [[control.to_u8()]]
+        for first in values {
+            inputs.push([control.to_u8(), first])
+            for second in values {
+                inputs.push([control.to_u8(), first, second])
+            }
+        }
+        for input in inputs {
+            if (try read(input)) is .Ok(frame) {
+                read_count += 1
+                assert (try write(frame)) == .Ok(input.clone())
+            }
+        }
+    }
+    // Counted from the layout. Three of the values can be in a name.
+    // Two bytes: a name of one byte and three controls that are not zero, 3 * 3.
+    // Three bytes: a name of two bytes and four controls, 4 * 3 * 3, or a length
+    // byte of zero, a name of one byte and four controls, 4 * 3.
+    assert read_count == 57
+}

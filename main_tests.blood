@@ -63,6 +63,65 @@ test "packet decode shows the meaning, the form and the rebuilt bytes" {
     }
 }
 
+// V1 to V5 and the two forms of the ping, as in frame_tests.blood.
+test "packet inspect shows the fields of any packet and its rebuilt bytes" {
+    let cases = [
+        ("40 02 41 01 02", "name_hex=41 length_octets=1 byte_order=little compound=false header_length=3 body_length=2"),
+        ("44 05 58 40 02 41 01 02", "name_hex=58 length_octets=1 byte_order=little compound=true header_length=3 body_length=5"),
+        ("44 08 58 40 02 41 01 02 00 03 04", "name_hex=58 length_octets=1 byte_order=little compound=true header_length=3 body_length=8"),
+        ("04 41", "name_hex=41 length_octets=0 byte_order=little compound=true header_length=2 body_length=0"),
+        ("44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02", "name_hex=58 length_octets=1 byte_order=little compound=true header_length=3 body_length=14"),
+        ("08 50 49", "name_hex=5049 length_octets=0 byte_order=little compound=false header_length=3 body_length=0"),
+        ("48 00 50 49", "name_hex=5049 length_octets=1 byte_order=little compound=false header_length=4 body_length=0"),
+        ("82 00 01 41 FF", "name_hex=41 length_octets=2 byte_order=big compound=false header_length=4 body_length=1"),
+    ]
+    for row in cases {
+        let reply = respond(parse(["packet", "inspect", row.0.clone()]))
+        assert reply.text == "${row.1} reencoded=${row.0}\n"
+        assert !reply.is_error
+        assert reply.exit_code == 0
+    }
+}
+
+test "V1 is read by inspect and stays outside decode" {
+    assert respond(parse(["packet", "inspect", "40 02 41 01 02"])).exit_code == 0
+    assert is_refused(["packet", "decode", "40 02 41"], "outside this experiment: the size of the name is 1, not 2")
+    assert is_refused(["packet", "decode", "40 02 41 01 02"], "outside this experiment: the hex text is longer than 11 characters")
+}
+
+test "packet inspect names each kind of problem" {
+    let cases = [
+        ("", "the hex text is empty"),
+        ("4", "invalid hex text"),
+        ("40 02", "incomplete G2 packet: it ends before its header does"),
+        ("80 2C 01 41", "incomplete G2 packet: bytes missing from its body: 300"),
+        ("40 02 41 01 02 03", "not one exact packet: bytes after its end: 1"),
+        ("00 41", "invalid G2 packet: its control byte is zero"),
+        ("04 00", "invalid G2 packet: its name has a zero byte"),
+        ("41 02 41 01 02", "outside this experiment: the reserved bit"),
+        ("C0 FF FF FF 41", "outside this experiment: the packet declares a body of 16777215 bytes, and the limit is 65536"),
+    ]
+    for row in cases {
+        assert is_refused(["packet", "inspect", row.0.clone()], row.1)
+    }
+}
+
+test "packet inspect takes 4096 bytes and no more" {
+    // A body of 4092 bytes after a header of four.
+    let text = "80 FC 0F 41${" 00".repeat(4092)}"
+    let reply = respond(parse(["packet", "inspect", text.clone()]))
+    assert reply.exit_code == 0
+    assert reply.text.contains(" body_length=4092 ")
+    assert is_refused(["packet", "inspect", "$text 00"], "outside this experiment: the hex text is longer than 12287 characters")
+}
+
+test "packet inspect repeats nothing from an extra argument" {
+    let reply = respond(parse(["packet", "inspect", "04 41", "\u{1B}[31m\nsecond line"]))
+    assert reply.text == "g2ctl: 'packet inspect' takes one argument: put the pairs in quotes\nRun 'g2ctl --help' for the available options.\n"
+    assert reply.is_error
+    assert reply.exit_code == 2
+}
+
 fn is_refused(args: Vec<str>, problem: str) -> bool {
     let reply = respond(parse(args))
     reply.is_error && reply.exit_code == 2 && reply.text.contains(problem)
@@ -81,9 +140,10 @@ test "packet decode refuses text that is not pairs with one space between them" 
     assert is_refused(["packet", "decode", ""], "hex text is empty")
 }
 
-test "packet needs decode, and decode needs one argument" {
+test "packet needs a command, and the command needs one argument" {
     assert is_refused(["packet"], "missing argument after 'packet'")
     assert is_refused(["packet", "decode"], "missing argument after 'decode'")
+    assert is_refused(["packet", "inspect"], "missing argument after 'inspect'")
     assert is_refused(["packet", "encode", "08"], "unknown argument: encode")
     assert is_refused(["packet", "decode", "08", "50", "49"], "unexpected extra argument: 50")
 }
@@ -93,6 +153,7 @@ test "an error stays short when the argument is huge" {
     let invocations: Vec<Vec<str>> = [
         ["packet", "decode", huge.clone()],
         ["packet", "decode", "08", huge.clone()],
+        ["packet", "inspect", huge.clone()],
         [huge.clone()],
     ]
     for args in invocations {
@@ -108,4 +169,16 @@ test "rebuilt bytes that differ from the input are an internal error" {
     assert reply.is_error
     assert reply.exit_code == 1
     assert reply.text.contains("internal error")
+}
+
+test "a frame whose rebuilt bytes differ is an internal error that repeats no input" {
+    let input: Vec<u8> = [0x40, 0x01, 0x41, 0xAB]
+    let frame = g2ctl.frame.read(input)?
+    for rebuilt in [[0x40u8, 0x01, 0x41, 0xAC], [0x42, 0x01, 0x41, 0xAB]] {
+        let reply = report_frame(frame, input, rebuilt)
+        assert reply.is_error
+        assert reply.exit_code == 1
+        assert reply.text == "g2ctl: internal error: the rebuilt bytes differ from the input\n"
+    }
+    assert report_frame(frame, input, input).exit_code == 0
 }
