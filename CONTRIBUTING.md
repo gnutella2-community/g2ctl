@@ -2,7 +2,7 @@
 
 g2ctl is an alpha research project, so its scope is small on purpose. Open an [issue](https://github.com/gnutella2-community/g2ctl/issues) before you write code for a new function. A weakness goes through the [security policy](SECURITY.md), not an issue.
 
-The project has [no licence yet](README.md#licence). Until it has one, the maintainer may hold a code contribution back.
+g2ctl is under the [MIT License](LICENSE), and a contribution is accepted under the same licence.
 
 ## Make a change
 
