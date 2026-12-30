@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Two experiments are done: the [empty ping and pong](#first-experiment) (M1) and the [frame of any packet](#second-experiment) (M2). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
+**Status.** Three experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2) and the [packets inside a packet](#third-experiment) (M3). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -163,11 +163,110 @@ A declared length over the limit is therefore refused without waiting for its by
 
 **Limits.** These are synthetic expectations about one program, as in the first experiment. They show nothing about another client. A compound packet that `packet inspect` reads can still have a body that does not hold children as the layout describes.
 
-### Open for the next experiment
+## Third experiment
 
-- Read the children of a compound packet, with a limit on their depth and number, and find the zero byte that ends them.
-- Decide what to do with a compound packet whose body does not start with a child.
-- Decide whether a rebuilt packet keeps a zero byte that ends the children when no payload follows, since the reference allows both forms.
+**Question.** Can g2ctl tell the children, the zero byte that ends them and the payload apart at every level of a packet, and rebuild the original bytes, with bounded memory and depth?
+
+### Source and vectors
+
+The source is the same revision of the reference as before, `12672e51edcd63ae82279a0f7b58e2b990bb383e`, which was still the latest on 2026-12-30:
+
+- [`specifications/packet-structure.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/packet-structure.md), claims H2 and H4 to H8, for the children, the zero byte and the payload;
+- [`specifications/data-types.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/data-types.md), claim H1, for the byte order;
+- V1 to V5 in [`tests/packet-structure.json`](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/packet-structure.json), and F2 to F4 in [`tests/framing.json`](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/framing.json), with the tree of each.
+
+No disagreement was found. The other bytes in [`tree_tests.blood`](../tree_tests.blood) are synthetic, with invented names.
+
+### How a body is read
+
+| Body | Result |
+|---|---|
+| Empty | No children and no payload. The compound flag is kept, as in V4 |
+| Not empty, compound flag clear | The whole body is payload, also when it has zeros or looks like packets |
+| Not empty, compound flag set | At least one whole child. A body that starts with a zero byte is refused, and is not taken as payload |
+| A child ends where its parent ends | No zero byte and no payload |
+| A zero byte where the next child would start | That one byte ends the children. All bytes after it are payload, more zeros included. The byte is kept when no payload follows |
+
+- **Boundaries.** The header and the body of a child are read in what is left of the body of its own parent. The reader goes from one child to the next by their lengths, and does not search for a zero byte.
+- **Byte order.** The first packet gives the order of every length field in the tree. The reference gives every length the order of the outermost packet, so the flag of a child does not change how its length is read. Each node keeps its own flag, and the writer restores it.
+- **Names.** Unknown and repeated names are kept, in their order. The position in the tree tells two children with the same name apart.
+
+### Design
+
+[`tree.blood`](../tree.blood) uses the frame reader of the second experiment for the root and for each child. A tree is one list of nodes in the order of their headers. A node has its depth, the form of its header, whether a zero byte ends its children, and its payload.
+
+- **No length, offset or number of children is stored.** `layout` works them out from the nodes, from the last to the first, so they cannot disagree with the content. The writer and the command line use the same function.
+- **No recursion.** The reader and the writer each keep a list of the packets that are still open, 17 at most.
+- **The writer uses only the nodes.** It never copies the body of a compound packet as a whole. It refuses nodes that would read back differently, such as a payload after children without the zero byte between them. A length field that has become too small is an error and is not widened.
+
+Two more limits belong to this experiment and not to Gnutella2. The reader checks them before it adds a node, and the writer before it reserves memory:
+
+- at most 16 levels under the root, which has depth 0;
+- at most 1024 packets in one tree, the root included, counted over all branches.
+
+### Which problem is reported in a tree
+
+The frame of the root is read first, with the [order of the second experiment](#which-problem-is-reported). The reader then goes through the packets in the order of the input and stops at the first problem. At the place of one child, the order is:
+
+1. a zero byte before any child of this parent;
+2. a depth over the limit;
+3. a number of packets over the limit;
+4. the frame of the child, with the order of the second experiment.
+
+Each error has an offset in bytes, counted from zero. It is where the packet with the problem starts:
+
+- For a packet that is cut short, it is the start of that packet and not the place where the bytes end.
+- For a limit, it is the start of the first packet over it.
+- For a zero byte before any child, and for bytes after the root, it is where a packet would start.
+
+### Results (M3)
+
+V5 gives these nodes. The names, the nesting and the payloads agree with the tree in the reference. The offsets and the zero byte were counted by hand from the bytes. The tests check all of them, apart from rebuilding the bytes:
+
+| Packet | Offset | Children | Zero byte | Payload |
+|---|---|---|---|---|
+| `/X` | 0 | 2 | No | None |
+| `/X/B` | 3 | 1 | Yes | `06` |
+| `/X/B/C` | 6 | 0 | No | `05` |
+| `/X/A` | 12 | 0 | No | `01 02` |
+
+These inputs are read and rebuilt:
+
+| Case | Input | Result |
+|---|---|---|
+| V1 | `40 02 41 01 02` | A with the payload `01 02` |
+| V2 | `44 05 58 40 02 41 01 02` | X with the child A, no zero byte |
+| V3 | `44 08 58 40 02 41 01 02 00 03 04` | X with the child A, the zero byte and the payload `03 04` |
+| V4 | `04 41` | A without children, compound flag kept |
+| F4 | `44 07 58 40 04 41 00 00 00 00` | X with the child A, whose payload is four zeros |
+| Zero byte at the end | `44 06 58 40 02 41 01 02 00` | As V2, with the zero byte and no payload |
+| Two zeros | `44 04 58 04 41 00 00` | The first ends the children, the second is payload |
+| Zero inside a child | `44 06 58 40 01 41 00 04 42` | A with the payload `00`, then B |
+| Same name twice | `44 04 58 04 41 04 41` | Two children A |
+| Big-endian root | `46 05 58 80 00 01 41 AA` | The length of A is 1, its own flag is clear |
+| Little-endian root | `44 05 58 82 01 00 41 AA` | The length of A is 1, its own flag is set |
+
+These have a whole frame, so `packet inspect` reads them, and `packet tree` refuses them:
+
+| Case | Input | Problem |
+|---|---|---|
+| Zero byte first | `44 01 58 00` | No child, at offset 3 |
+| Child cut short | `44 03 58 40 01 41` | One byte missing from A, at offset 3 |
+| Child past its parent | `44 08 58 44 03 42 40 01 43 04 41` | One byte missing from C, at offset 6. The next byte is outside B |
+
+- **Limits.** Trees with 15 and 16 levels under the root are read, and one with 17 is refused. Trees with 1023 and 1024 packets over three branches are read, and one with 1025 is refused.
+- **A changed payload.** With the payload of C in V5 changed from `05` to `05 07`, the lengths of C, B and X become 2, 7 and 15, and A is unchanged.
+- **Memory.** The reader took two to ten heap allocations, ten for 1024 packets, where the list of nodes grows as they are found. The writer took six, for one packet and for 1024. The numbers were measured with Blood's allocation budgets, and a test keeps the largest ones. The reader does not copy names or payloads. The frame reader still makes no heap allocation.
+- **The first two experiments are unchanged.** Their tests pass as they were.
+
+**What Blood was like to use**, version 0.0.26:
+
+- A list of nodes that borrow from the input needed no annotation, also when the code changes a node after it is in the list.
+- The length of a fixed array must be a written number. A named constant is refused, so the arrays for each depth are vectors, which cost three of the writer's six allocations.
+- `blood lint` found a function that only tests still used after a change. The change was corrected, not the lint rule.
+- No confirmed compiler defect was found.
+
+**Limits.** These are synthetic expectations about one program. They do not show which of these forms another client writes or accepts.
 
 ## Three kinds of evidence
 
@@ -183,4 +282,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-The children and the payload of a packet, the meaning of any packet other than the empty ping and pong, handshakes, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+The meaning of any packet other than the empty ping and pong, packets in a stream, handshakes, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.

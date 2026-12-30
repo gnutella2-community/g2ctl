@@ -1,0 +1,248 @@
+/// Reads the children of a Gnutella2 packet, and writes a packet from its nodes.
+///
+/// The layout is that of gnutella2-spec, commit 12672e51,
+/// specifications/packet-structure.md.
+namespace g2ctl.tree
+
+/// One packet of a tree. A tree is a list of nodes in the order in which their
+/// headers appear, and the depth of each node says whose child it is. The name
+/// and the payload borrow from the bytes that were read.
+///
+/// `form.byte_order` is the order that the node's own control byte states. The
+/// length fields of the whole tree have the order of the first node.
+@derive(Copy, Eq) pub struct Node {
+    pub depth: u64,
+    pub form: g2ctl.frame.Form,
+    /// Whether a zero byte ends the children. It can be there without a payload.
+    pub has_terminator: bool,
+    pub payload: [u8],
+}
+
+/// The deepest node that `read` and `write` accept. The root has depth 0. Both
+/// limits belong to this experiment, not to Gnutella2.
+pub const MAX_DEPTH: u64 = 16
+
+/// The largest number of nodes in one tree, the root included.
+pub const MAX_NODES: u64 = 1024
+
+/// One entry for each depth, and one for the children of the deepest node.
+const LEVELS: u64 = MAX_DEPTH + 2
+
+/// Why bytes are not a tree, and where. `at` is the offset in the input, from
+/// zero, at which the packet with the problem starts or would start.
+@derive(Copy, Eq, Show) pub struct Problem { pub at: u64, pub reason: Reason }
+
+@derive(Copy, Eq, Show) pub enum Reason {
+    /// The frame of the root, as in `packet inspect`.
+    Root { reason: g2ctl.frame.Refusal },
+    /// The body of a compound packet starts with a zero byte.
+    NoFirstChild,
+    TooDeep,
+    TooManyNodes,
+    /// The frame of a child, read in what is left of the body of its parent.
+    Child { reason: g2ctl.frame.Refusal },
+}
+
+/// A compound packet whose body is being read.
+@derive(Copy) struct Parent { node: u64, body_at: u64, end: u64 }
+
+/// Reads one whole packet and all packets inside it. The names and payloads are
+/// not copied.
+pub fn read(input: [u8]) -> Vec<Node> fails { Problem } {
+    let root = match try g2ctl.frame.read(input) {
+        .Ok(frame) => frame,
+        .Err(reason) => fail Problem { at: root_problem_at(input, reason), reason: .Root { reason } },
+    }
+    let byte_order = root.form.byte_order
+    let nodes: Vec<Node> = [node_of(root, 0)]
+    let open: Vec<Parent> = Vec.with_capacity(MAX_DEPTH + 1)
+    let at = root.form.header_size()
+    if has_children(root) {
+        open.push(Parent { node: 0, body_at: at, end: input.len() })
+    }
+    // Each turn closes a parent or adds a child, which has two bytes or more.
+    while open.len() > 0 {
+        let parent = open[open.len() - 1]
+        if at == parent.end {
+            open.truncate(open.len() - 1)
+            continue
+        }
+        if input[at] == 0 {
+            if at == parent.body_at {
+                fail Problem { at, reason: .NoFirstChild }
+            }
+            nodes[parent.node].has_terminator = true
+            nodes[parent.node].payload = input[at + 1..parent.end]
+            at = parent.end
+            open.truncate(open.len() - 1)
+            continue
+        }
+        let depth = open.len()
+        if depth > MAX_DEPTH {
+            fail Problem { at, reason: .TooDeep }
+        }
+        if nodes.len() == MAX_NODES {
+            fail Problem { at, reason: .TooManyNodes }
+        }
+        let child = match try g2ctl.frame.read_first(input[at..parent.end], byte_order) {
+            .Ok(frame) => frame,
+            .Err(reason) => fail Problem { at, reason: .Child { reason } },
+        }
+        nodes.push(node_of(child, depth))
+        if has_children(child) {
+            let body_at = at + child.form.header_size()
+            open.push(Parent { node: nodes.len() - 1, body_at, end: at + child.size() })
+            at = body_at
+        } else {
+            at += child.size()
+        }
+    }
+    nodes
+}
+
+/// A compound packet without a body is allowed, and has no children.
+fn has_children(frame: g2ctl.frame.Frame) -> bool {
+    frame.form.compound && frame.body.len() > 0
+}
+
+/// The node of a frame, before any child of it is read.
+fn node_of(frame: g2ctl.frame.Frame, depth: u64) -> Node {
+    let payload = if has_children(frame) { frame.body[0..0] } else { frame.body }
+    Node { depth, form: frame.form, has_terminator: false, payload }
+}
+
+fn root_problem_at(input: [u8], reason: g2ctl.frame.Refusal) -> u64 {
+    match reason {
+        .TrailingBytes { count } => input.len() - count,
+        _ => 0,
+    }
+}
+
+/// Which node cannot be written, by its place in the list, and why.
+@derive(Copy, Eq, Show) pub struct Unwritable { pub node: u64, pub reason: Flaw }
+
+@derive(Copy, Eq, Show) pub enum Flaw {
+    TooManyNodes,
+    TooDeep,
+    /// There is no root, or a node has no parent before it.
+    NoParent,
+    /// There are children, and the compound flag is clear.
+    ChildrenWithoutFlag,
+    /// A zero byte ends the children, and there are none.
+    TerminatorWithoutChildren,
+    /// The compound flag is set, so a reader would take the payload for a child.
+    PayloadWithoutChildren,
+    /// A reader would take the payload after the children for one more child.
+    PayloadWithoutTerminator,
+    /// The header cannot state the form or the length of the body.
+    Header { reason: g2ctl.frame.Unwritable },
+}
+
+/// What follows from the fields of a tree for one of its nodes.
+@derive(Copy, Eq, Show) pub struct Place {
+    /// The offset of the control byte from the start of the root.
+    pub at: u64,
+    /// The number of direct children.
+    pub children: u64,
+    pub body_length: u64,
+}
+
+/// Works out the place of every node, and refuses a list that no packet can
+/// hold. The limits and the order of the nodes are checked first, from the root
+/// on, and then every node, from the last to the first.
+pub fn layout(nodes: [Node]) -> Vec<Place> fails { Unwritable } {
+    check_order(nodes)?
+    let places: Vec<Place> = Vec.filled(nodes.len(), Place { at: 0, children: 0, body_length: 0 })
+    // From the last node to the first: the number and the total size of the
+    // nodes at each depth whose parent comes next.
+    let counts: Vec<u64> = Vec.filled(LEVELS, 0)
+    let sizes: Vec<u64> = Vec.filled(LEVELS, 0)
+    for back in 1..=nodes.len() {
+        let i = nodes.len() - back
+        let node = nodes[i]
+        let children = counts[node.depth + 1]
+        if find_flaw(node, children) is .Some(reason) {
+            fail Unwritable { node: i, reason }
+        }
+        let body_length = sizes[node.depth + 1] + node.payload.len() + (if node.has_terminator { 1 } else { 0 })
+        if (try g2ctl.frame.check(node.form, body_length)) is .Err(reason) {
+            fail Unwritable { node: i, reason: .Header { reason } }
+        }
+        places[i] = Place { at: 0, children, body_length }
+        counts[node.depth + 1] = 0
+        sizes[node.depth + 1] = 0
+        counts[node.depth] += 1
+        sizes[node.depth] += node.form.header_size() + body_length
+    }
+    // From the first to the last: where the next node of each depth starts.
+    let next_at: Vec<u64> = Vec.filled(LEVELS, 0)
+    for i in 0..nodes.len() {
+        let depth = nodes[i].depth
+        let at = next_at[depth]
+        let body_at = at + nodes[i].form.header_size()
+        places[i].at = at
+        next_at[depth] = body_at + places[i].body_length
+        next_at[depth + 1] = body_at
+    }
+    places
+}
+
+fn check_order(nodes: [Node]) -> () fails { Unwritable } {
+    if nodes.len() == 0 {
+        fail Unwritable { node: 0, reason: .NoParent }
+    }
+    if nodes.len() > MAX_NODES {
+        fail Unwritable { node: MAX_NODES, reason: .TooManyNodes }
+    }
+    for i in 0..nodes.len() {
+        let depth = nodes[i].depth
+        if depth > MAX_DEPTH {
+            fail Unwritable { node: i, reason: .TooDeep }
+        }
+        let has_place = if i == 0 { depth == 0 } else { depth > 0 && depth <= nodes[i - 1].depth + 1 }
+        if !has_place {
+            fail Unwritable { node: i, reason: .NoParent }
+        }
+    }
+}
+
+fn find_flaw(node: Node, children: u64) -> Option<Flaw> {
+    if children > 0 && !node.form.compound {
+        return .Some(.ChildrenWithoutFlag)
+    }
+    if children == 0 && node.has_terminator {
+        return .Some(.TerminatorWithoutChildren)
+    }
+    if node.payload.len() > 0 && node.form.compound && !node.has_terminator {
+        return .Some(if children == 0 { .PayloadWithoutChildren } else { .PayloadWithoutTerminator })
+    }
+    .None
+}
+
+/// Builds the bytes of a tree from its nodes, with the real size of every body.
+/// It fills one buffer, whatever the depth.
+pub fn write(nodes: [Node]) -> Vec<u8> fails { Unwritable } {
+    let places = layout(nodes)?
+    let byte_order = nodes[0].form.byte_order
+    let out: Vec<u8> = Vec.with_capacity(nodes[0].form.header_size() + places[0].body_length)
+    let open: Vec<u64> = Vec.with_capacity(MAX_DEPTH + 1)
+    for i in 0..nodes.len() {
+        close(mut out, mut open, nodes, nodes[i].depth)
+        g2ctl.frame.push_header(mut out, nodes[i].form, places[i].body_length, byte_order)
+        open.push(i)
+    }
+    close(mut out, mut open, nodes, 0)
+    out
+}
+
+/// Ends the open nodes at this depth and below it, the deepest first.
+fn close(mut out: Vec<u8>, mut open: Vec<u64>, nodes: [Node], depth: u64) {
+    while open.len() > depth {
+        let node = nodes[open[open.len() - 1]]
+        if node.has_terminator {
+            out.push(0x00)
+        }
+        out.push_bytes(node.payload)
+        open.truncate(open.len() - 1)
+    }
+}

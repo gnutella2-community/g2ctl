@@ -36,12 +36,15 @@ Not for production use. Do not connect it to public peers.
 Usage: g2ctl [--help | --version]
        g2ctl packet decode HEX
        g2ctl packet inspect HEX
+       g2ctl packet tree HEX
 
 Commands:
   packet decode HEX   Read one empty ping (/PI) or pong (/PO), show how it is
                       encoded and rebuild its bytes
   packet inspect HEX  Read the frame of any one whole packet, show its fields
                       and rebuild its bytes. The body is not interpreted
+  packet tree HEX     Read a whole packet and the packets inside it, show one
+                      line for each and rebuild the bytes
 
 HEX is one argument, with one space between the pairs: \"08 50 49\"
 
@@ -149,7 +152,71 @@ $hint" packet inspect
 expect "inspect, HEX without quotes" 2 "" "g2ctl: 'packet inspect' takes one argument: put the pairs in quotes
 $hint" packet inspect 04 41
 
-# V1 is a packet for inspect only.
+# tree_ok NAME HEX LINES
+tree_ok() {
+  expect "tree $1" 0 "$3
+reencoded=$2
+" "" packet tree "$2"
+}
+# tree_error NAME HEX PROBLEM
+tree_error() {
+  expect "tree $1" 2 "" "g2ctl: $3
+" packet tree "$2"
+}
+tree_ok "V1" "40 02 41 01 02" \
+  "depth=0 offset=0 name_hex=41 children=0 terminator=false payload_length=2"
+tree_ok "V2" "44 05 58 40 02 41 01 02" \
+  "depth=0 offset=0 name_hex=58 children=1 terminator=false payload_length=0
+depth=1 offset=3 name_hex=41 children=0 terminator=false payload_length=2"
+tree_ok "V3" "44 08 58 40 02 41 01 02 00 03 04" \
+  "depth=0 offset=0 name_hex=58 children=1 terminator=true payload_length=2
+depth=1 offset=3 name_hex=41 children=0 terminator=false payload_length=2"
+tree_ok "V4" "04 41" \
+  "depth=0 offset=0 name_hex=41 children=0 terminator=false payload_length=0"
+tree_ok "V5" "44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02" \
+  "depth=0 offset=0 name_hex=58 children=2 terminator=false payload_length=0
+depth=1 offset=3 name_hex=42 children=1 terminator=true payload_length=1
+depth=2 offset=6 name_hex=43 children=0 terminator=false payload_length=1
+depth=1 offset=12 name_hex=41 children=0 terminator=false payload_length=2"
+tree_ok "F3-PI" "48 00 50 49" \
+  "depth=0 offset=0 name_hex=5049 children=0 terminator=false payload_length=0"
+tree_ok "zero byte after the last child" "44 06 58 40 02 41 01 02 00" \
+  "depth=0 offset=0 name_hex=58 children=1 terminator=true payload_length=0
+depth=1 offset=3 name_hex=41 children=0 terminator=false payload_length=2"
+tree_ok "big-endian root" "46 05 58 80 00 01 41 AA" \
+  "depth=0 offset=0 name_hex=58 children=1 terminator=false payload_length=0
+depth=1 offset=3 name_hex=41 children=0 terminator=false payload_length=1"
+tree_ok "little-endian root" "44 05 58 82 01 00 41 AA" \
+  "depth=0 offset=0 name_hex=58 children=1 terminator=false payload_length=0
+depth=1 offset=3 name_hex=41 children=0 terminator=false payload_length=1"
+
+# Whole frames for inspect, with a body that is wrong.
+inspect_ok "zero byte in place of a child" "44 01 58 00" \
+  "name_hex=58 length_octets=1 byte_order=little compound=true header_length=3 body_length=1"
+tree_error "zero byte in place of a child" "44 01 58 00" \
+  "invalid G2 packet: a compound body starts with a zero byte, not a child (offset 3)"
+inspect_ok "child past the end of its parent" "44 08 58 44 03 42 40 01 43 04 41" \
+  "name_hex=58 length_octets=1 byte_order=little compound=true header_length=3 body_length=8"
+tree_error "child past the end of its parent" "44 08 58 44 03 42 40 01 43 04 41" \
+  "in a child: incomplete G2 packet: bytes missing from its body: 1 (offset 6)"
+
+# A root with 1024 children, 2048 bytes: one packet too many.
+children="$(printf ' 04 41%.0s' $(seq 1023))"
+tree_error "1025 packets" "84 00 08 58$children 04 41" \
+  "outside this experiment: there are more than 1024 packets, the root included (offset 2050)"
+# Seventeen compound packets, one in the other, and 04 41 in the last.
+levels=""
+for left in $(seq 16 -1 0); do levels+="$(printf '44 %02X 58 ' $((2 + 3 * left)))"; done
+tree_error "17 levels" "${levels}04 41" \
+  "outside this experiment: a packet is more than 16 levels under the root (offset 51)"
+tree_error "bytes after the packet" "04 41 04" "not one exact packet: bytes after its end: 1 (offset 2)"
+tree_error "incomplete pair" "40 0" "invalid hex text: write pairs with one space between them, such as \"08 50 49\""
+expect "tree without HEX" 2 "" "g2ctl: missing argument after 'tree'
+$hint" packet tree
+expect "tree, HEX without quotes" 2 "" "g2ctl: 'packet tree' takes one argument: put the pairs in quotes
+$hint" packet tree 04 41
+
+# V1 is not a packet for decode.
 expect "decode V1" 2 "" "g2ctl: outside this experiment: the hex text is longer than 11 characters
 " packet decode "40 02 41 01 02"
 

@@ -122,6 +122,56 @@ test "packet inspect repeats nothing from an extra argument" {
     assert reply.exit_code == 2
 }
 
+// tests/packet-structure.json, V5. The offsets were counted by hand.
+test "packet tree shows one line for each packet and the rebuilt bytes once" {
+    let reply = respond(parse(["packet", "tree", "44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02"]))
+    assert reply.text == "depth=0 offset=0 name_hex=58 children=2 terminator=false payload_length=0\ndepth=1 offset=3 name_hex=42 children=1 terminator=true payload_length=1\ndepth=2 offset=6 name_hex=43 children=0 terminator=false payload_length=1\ndepth=1 offset=12 name_hex=41 children=0 terminator=false payload_length=2\nreencoded=44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02\n"
+    assert !reply.is_error
+    assert reply.exit_code == 0
+}
+
+test "a whole frame with a wrong body is read by inspect and refused by tree" {
+    let cases = [
+        ("44 01 58 00", "invalid G2 packet: a compound body starts with a zero byte, not a child (offset 3)"),
+        ("44 02 58 00 FF", "invalid G2 packet: a compound body starts with a zero byte, not a child (offset 3)"),
+        ("44 01 58 40", "in a child: incomplete G2 packet: it ends before its header does (offset 3)"),
+        ("44 03 58 40 01 41", "in a child: incomplete G2 packet: bytes missing from its body: 1 (offset 3)"),
+        ("44 08 58 44 03 42 40 01 43 04 41", "in a child: incomplete G2 packet: bytes missing from its body: 1 (offset 6)"),
+        ("44 02 58 05 41", "in a child: outside this experiment: the reserved bit of the control byte is set (offset 3)"),
+        ("44 02 58 04 00", "in a child: invalid G2 packet: its name has a zero byte (offset 3)"),
+    ]
+    for row in cases {
+        assert respond(parse(["packet", "inspect", row.0.clone()])).exit_code == 0
+        let reply = respond(parse(["packet", "tree", row.0.clone()]))
+        assert reply.text == "g2ctl: ${row.1}\n"
+        assert reply.is_error
+        assert reply.exit_code == 2
+    }
+}
+
+test "packet tree has the input rules of inspect" {
+    assert is_refused(["packet", "tree"], "missing argument after 'tree'")
+    assert is_refused(["packet", "tree", ""], "the hex text is empty")
+    assert is_refused(["packet", "tree", "4"], "invalid hex text")
+    assert is_refused(["packet", "tree", "04 41 04"], "not one exact packet: bytes after its end: 1 (offset 2)")
+    assert is_refused(["packet", "tree", "80 2C 01 41"], "incomplete G2 packet: bytes missing from its body: 300 (offset 0)")
+    assert is_refused(["packet", "tree", "00 ".repeat(5000)], "the hex text is longer than 12287 characters")
+    let reply = respond(parse(["packet", "tree", "04 41", "\u{1B}[31m"]))
+    assert reply.text == "g2ctl: 'packet tree' takes one argument: put the pairs in quotes\nRun 'g2ctl --help' for the available options.\n"
+    assert reply.exit_code == 2
+}
+
+test "a tree whose rebuilt bytes differ is an internal error" {
+    let input: Vec<u8> = [0x44, 0x02, 0x58, 0x04, 0x41]
+    let nodes = g2ctl.tree.read(input)?
+    let places = g2ctl.tree.layout(nodes)?
+    let reply = report_tree(nodes, places, input, [0x44, 0x02, 0x58, 0x04, 0x42])
+    assert reply.is_error
+    assert reply.exit_code == 1
+    assert reply.text == "g2ctl: internal error: the rebuilt bytes differ from the input\n"
+    assert report_tree(nodes, places, input, input).exit_code == 0
+}
+
 fn is_refused(args: Vec<str>, problem: str) -> bool {
     let reply = respond(parse(args))
     reply.is_error && reply.exit_code == 2 && reply.text.contains(problem)
