@@ -45,3 +45,67 @@ test "options match exactly" {
         assert respond(parse([near.clone()])).exit_code == 2
     }
 }
+
+// The four forms are F2 and F3 of gnutella2-spec, as in packet_tests.blood.
+test "packet decode shows the meaning, the form and the rebuilt bytes" {
+    let cases = [
+        ("08 50 49", "name=/PI length_octets=0 payload_length=0 reencoded=08 50 49\n"),
+        ("48 00 50 49", "name=/PI length_octets=1 payload_length=0 reencoded=48 00 50 49\n"),
+        ("08 50 4F", "name=/PO length_octets=0 payload_length=0 reencoded=08 50 4F\n"),
+        ("48 00 50 4F", "name=/PO length_octets=1 payload_length=0 reencoded=48 00 50 4F\n"),
+        ("48 00 50 4f", "name=/PO length_octets=1 payload_length=0 reencoded=48 00 50 4F\n"),
+    ]
+    for row in cases {
+        let reply = respond(parse(["packet", "decode", row.0.clone()]))
+        assert reply.text == row.1
+        assert !reply.is_error
+        assert reply.exit_code == 0
+    }
+}
+
+fn is_refused(args: Vec<str>, problem: str) -> bool {
+    let reply = respond(parse(args))
+    reply.is_error && reply.exit_code == 2 && reply.text.contains(problem)
+}
+
+test "packet decode says whether the packet is invalid or outside the experiment" {
+    assert is_refused(["packet", "decode", "08 50"], "invalid G2 packet: ")
+    assert is_refused(["packet", "decode", "48 04 54 53"], "outside this experiment: ")
+}
+
+test "packet decode refuses text that is not pairs with one space between them" {
+    assert is_refused(["packet", "decode", "0x08 0x50 0x49"], "hex text is longer than 11 characters")
+    for text in ["8", "08 5", "085049", "08  50", "08 50 ", " 08 50", "08,50", "08\t50", "0x 50", "0G", "08 5é"] {
+        assert is_refused(["packet", "decode", text.clone()], "invalid hex text")
+    }
+    assert is_refused(["packet", "decode", ""], "hex text is empty")
+}
+
+test "packet needs decode, and decode needs one argument" {
+    assert is_refused(["packet"], "missing argument after 'packet'")
+    assert is_refused(["packet", "decode"], "missing argument after 'decode'")
+    assert is_refused(["packet", "encode", "08"], "unknown argument: encode")
+    assert is_refused(["packet", "decode", "08", "50", "49"], "unexpected extra argument: 50")
+}
+
+test "an error stays short when the argument is huge" {
+    let huge = "4".repeat(100000)
+    let invocations: Vec<Vec<str>> = [
+        ["packet", "decode", huge.clone()],
+        ["packet", "decode", "08", huge.clone()],
+        [huge.clone()],
+    ]
+    for args in invocations {
+        let reply = respond(parse(args))
+        assert reply.exit_code == 2
+        assert reply.text.len() < 200
+    }
+}
+
+test "rebuilt bytes that differ from the input are an internal error" {
+    let packet = g2ctl.packet.Packet { message: .Ping, length_field: .Omitted }
+    let reply = report(packet, [0x08, 0x50, 0x49], [0x08, 0x50, 0x4F])
+    assert reply.is_error
+    assert reply.exit_code == 1
+    assert reply.text.contains("internal error")
+}

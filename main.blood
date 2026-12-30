@@ -3,12 +3,17 @@ namespace g2ctl
 
 const STATUS: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE"
 
-/// What one invocation asks for.
+/// The longest argument that an error repeats.
+const MAX_ECHO_BYTES: u64 = 40
+
+/// What one invocation asks for. It borrows its text from the arguments.
 pub enum Request {
     Help,
     Version,
-    Unknown { argument: str },
-    TooMany { argument: str },
+    Decode { text: view str },
+    Unknown { argument: view str },
+    Missing { after: str },
+    TooMany { argument: view str },
 }
 
 /// The text of one answer, the stream it belongs to and the exit code.
@@ -23,38 +28,113 @@ pub fn parse(args: Vec<str>) -> Request {
     if args.len() == 0 {
         return .Help
     }
+    if args[0] == "packet" {
+        return parse_packet(args)
+    }
     if args[0] != "--help" && args[0] != "--version" {
-        return .Unknown { argument: args[0].clone() }
+        return .Unknown { argument: args[0] }
     }
     if args.len() > 1 {
-        return .TooMany { argument: args[1].clone() }
+        return .TooMany { argument: args[1] }
     }
     if args[0] == "--version" { .Version } else { .Help }
 }
 
-fn help_text() -> str {
-    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n\nThis version has no Gnutella2 command.\n"
+fn parse_packet(args: Vec<str>) -> Request {
+    if args.len() == 1 {
+        return .Missing { after: "packet" }
+    }
+    if args[1] != "decode" {
+        return .Unknown { argument: args[1] }
+    }
+    if args.len() == 2 {
+        return .Missing { after: "decode" }
+    }
+    if args.len() > 3 {
+        return .TooMany { argument: args[3] }
+    }
+    .Decode { text: args[2] }
 }
 
-fn usage_error(problem: str, argument: str) -> Reply {
-    Reply {
-        text: "g2ctl: $problem: $argument\nRun 'g2ctl --help' for the available options.\n",
-        is_error: true,
-        exit_code: 2,
+fn help_text() -> str {
+    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n       g2ctl packet decode HEX\n\nCommands:\n  packet decode HEX  Read one empty ping (/PI) or pong (/PO), show how it is\n                     encoded and rebuild its bytes. HEX is one argument, with\n                     one space between the pairs: \"08 50 49\"\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n"
+}
+
+fn success(text: str) -> Reply {
+    Reply { text: text.clone(), is_error: false, exit_code: 0 }
+}
+
+/// An error in what the user typed.
+fn input_error(problem: str) -> Reply {
+    Reply { text: "g2ctl: $problem\n", is_error: true, exit_code: 2 }
+}
+
+fn usage_error(problem: str) -> Reply {
+    input_error("$problem\nRun 'g2ctl --help' for the available options.")
+}
+
+fn echo(argument: view str) -> str {
+    if argument.len() > MAX_ECHO_BYTES {
+        return "(${argument.len()} bytes)"
     }
+    argument.clone()
 }
 
 /// Chooses the answer to a request.
 pub fn respond(request: Request) -> Reply {
     match request {
-        .Help => Reply { text: help_text(), is_error: false, exit_code: 0 },
-        .Version => Reply {
-            text: "g2ctl (alpha, unreleased)\n$STATUS\n",
-            is_error: false,
-            exit_code: 0,
-        },
-        .Unknown { argument } => usage_error("unknown argument", argument),
-        .TooMany { argument } => usage_error("unexpected extra argument", argument),
+        .Help => success(help_text()),
+        .Version => success("g2ctl (alpha, unreleased)\n$STATUS\n"),
+        .Decode { text } => decode(text),
+        .Unknown { argument } => usage_error("unknown argument: ${echo(argument)}"),
+        .Missing { after } => usage_error("missing argument after '$after'"),
+        .TooMany { argument } => usage_error("unexpected extra argument: ${echo(argument)}"),
+    }
+}
+
+fn decode(text: str) -> Reply {
+    try {
+        let input = g2ctl.hex.parse(text, g2ctl.packet.MAX_PACKET_BYTES)?
+        let packet = g2ctl.packet.decode(input)?
+        report(packet, input, g2ctl.packet.encode(packet))
+    } catch {
+        g2ctl.hex.HexError.Empty => input_error("the hex text is empty"),
+        g2ctl.hex.HexError.TooLong => input_error("outside this experiment: the hex text is longer than ${g2ctl.hex.text_size(g2ctl.packet.MAX_PACKET_BYTES)} characters"),
+        g2ctl.hex.HexError.Malformed => input_error("invalid hex text: write pairs with one space between them, such as \"08 50 49\""),
+        g2ctl.packet.Refusal.Invalid { reason } => input_error("invalid G2 packet: ${explain_invalid(reason)}"),
+        g2ctl.packet.Refusal.OutOfScope { reason } => input_error("outside this experiment: ${explain_scope(reason)}"),
+    }
+}
+
+/// Shows a packet, or fails when its rebuilt bytes are not the ones it came from.
+pub fn report(packet: g2ctl.packet.Packet, input: [u8], rebuilt: [u8]) -> Reply {
+    if !std.bytes.eq(input, rebuilt) {
+        return Reply {
+            text: "g2ctl: internal error: ${g2ctl.hex.format(input)} was rebuilt as ${g2ctl.hex.format(rebuilt)}\n",
+            is_error: true,
+            exit_code: 1,
+        }
+    }
+    success("name=/${packet.message.name()} length_octets=${packet.length_field.octets()} payload_length=0 reencoded=${g2ctl.hex.format(rebuilt)}\n")
+}
+
+fn explain_invalid(reason: g2ctl.packet.Invalid) -> str {
+    match reason {
+        .Truncated => "it ends before its header does",
+        .ZeroControlByte => "its control byte is zero",
+        .ZeroInName => "its name has a zero byte",
+    }
+}
+
+fn explain_scope(reason: g2ctl.packet.OutOfScope) -> str {
+    match reason {
+        .InputTooLong => "the input is longer than ${g2ctl.packet.MAX_PACKET_BYTES} bytes",
+        .Flags => "the control byte has a flag set",
+        .LengthOctets { octets } => "the length field has $octets bytes",
+        .NameSize { octets } => "the size of the name is $octets, not 2",
+        .Body { length } => "the packet declares a body of $length bytes",
+        .TrailingBytes => "there are more bytes after the packet",
+        .Name => "the name is not PI or PO",
     }
 }
 
