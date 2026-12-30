@@ -32,6 +32,10 @@ pub fn Header.packet_size(header: Header) -> u64 {
 /// does. No field states the length of the body, so none can disagree with it.
 @derive(Copy, Eq) pub struct Frame { pub form: Form, pub body: [u8] }
 
+pub fn Frame.size(frame: Frame) -> u64 {
+    frame.form.header_size() + frame.body.len()
+}
+
 /// The largest body, in bytes, that `read` accepts. It is a limit of this
 /// experiment: a length field of three bytes can state 16777215.
 pub const MAX_BODY_BYTES: u64 = 65536
@@ -48,11 +52,12 @@ pub const MAX_BODY_BYTES: u64 = 65536
     HeaderCutShort,
     /// Invalid by the layout of the reference.
     ZeroInName,
-    /// Outside this experiment. Only `read` gives this reason and the next two.
+    /// Outside this experiment. The header readers do not give this reason or the
+    /// next two.
     BodyTooLong { length: u64 },
     /// Incomplete.
     BodyCutShort { missing: u64 },
-    /// More than one packet, or a packet and something else.
+    /// More than one packet, or a packet and something else. Only `read` gives it.
     TrailingBytes { count: u64 },
 }
 
@@ -99,6 +104,15 @@ pub fn read_header(input: [u8]) -> Header fails { Refusal } {
     if input.len() == 0 {
         fail .HeaderCutShort
     }
+    read_header_in(input, Control.of_byte(input[0]).byte_order)?
+}
+
+/// Reads a header whose length field has the given byte order. The form keeps
+/// the order that the control byte states, which can be another one.
+fn read_header_in(input: [u8], byte_order: ByteOrder) -> Header fails { Refusal } {
+    if input.len() == 0 {
+        fail .HeaderCutShort
+    }
     let control = Control.of_byte(input[0])
     if input[0] == 0 {
         fail .ZeroControlByte
@@ -121,22 +135,33 @@ pub fn read_header(input: [u8]) -> Header fails { Refusal } {
             byte_order: control.byte_order,
             compound: control.compound,
         },
-        body_length: read_length(input[1..name_at], control.byte_order),
+        body_length: read_length(input[1..name_at], byte_order),
     }
 }
 
 /// Reads exactly one whole packet, and copies nothing.
 pub fn read(input: [u8]) -> Frame fails { Refusal } {
-    let header = read_header(input)?
+    let frame = frame_of(input, read_header(input)?)?
+    if input.len() > frame.size() {
+        fail .TrailingBytes { count: input.len() - frame.size() }
+    }
+    frame
+}
+
+/// Reads the whole packet at the start of the input, and copies nothing. Bytes
+/// can follow it. The length field has the given byte order.
+pub fn read_first(input: [u8], byte_order: ByteOrder) -> Frame fails { Refusal } {
+    frame_of(input, read_header_in(input, byte_order)?)?
+}
+
+/// Adds the body to a header that was read from the start of the input.
+fn frame_of(input: [u8], header: Header) -> Frame fails { Refusal } {
     if header.body_length > MAX_BODY_BYTES {
         fail .BodyTooLong { length: header.body_length }
     }
     let end = header.packet_size()
     if input.len() < end {
         fail .BodyCutShort { missing: end - input.len() }
-    }
-    if input.len() > end {
-        fail .TrailingBytes { count: input.len() - end }
     }
     Frame { form: header.form, body: input[header.form.header_size()..end] }
 }
@@ -175,7 +200,15 @@ fn has_zero(name: [u8]) -> bool {
 /// the form says and the real size of the body in it.
 pub fn write(frame: Frame) -> Vec<u8> fails { Unwritable } {
     let form = frame.form
-    let length = frame.body.len()
+    check(form, frame.body.len())?
+    let out: Vec<u8> = Vec.with_capacity(frame.size())
+    push_header(mut out, form, frame.body.len(), form.byte_order)
+    out.push_bytes(frame.body)
+    out
+}
+
+/// Fails when no header can state this form with a body of this length.
+pub fn check(form: Form, length: u64) -> () fails { Unwritable } {
     if form.name.len() == 0 || form.name.len() > 8 {
         fail .NameSize { octets: form.name.len() }
     }
@@ -191,23 +224,28 @@ pub fn write(frame: Frame) -> Vec<u8> fails { Unwritable } {
     if length >> 8 * form.length_octets != 0 {
         fail .LengthFieldTooSmall { octets: form.length_octets, length }
     }
-    let control = Control {
+    if form.control().to_byte() == 0 {
+        fail .ZeroControlByte
+    }
+}
+
+fn Form.control(form: Form) -> Control {
+    Control {
         length_octets: form.length_octets,
         name_octets: form.name.len(),
         compound: form.compound,
         byte_order: form.byte_order,
         reserved: false,
-    }.to_byte()
-    if control == 0 {
-        fail .ZeroControlByte
     }
-    let out: Vec<u8> = Vec.with_capacity(form.header_size() + length)
-    out.push(control)
+}
+
+/// Adds the header of a form and a length that passed `check`. The length field
+/// gets the given byte order, and the control byte states the form's own.
+pub fn push_header(mut out: Vec<u8>, form: Form, length: u64, byte_order: ByteOrder) {
+    out.push(form.control().to_byte())
     for i in 0..form.length_octets {
-        let place = if form.byte_order is .Big { form.length_octets - 1 - i } else { i }
+        let place = if byte_order is .Big { form.length_octets - 1 - i } else { i }
         out.push((length >> 8 * place & 0xFF).to_u8())
     }
     out.push_bytes(form.name)
-    out.push_bytes(frame.body)
-    out
 }

@@ -10,17 +10,17 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and two experiments with their results.
+[Research](docs/research.md) has the two questions, and three experiments with their results.
 
 ## What works today
 
 | State | Functions |
 |---|---|
-| Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `--help` and `--version` |
+| Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `packet tree`, which also reads the packets inside it; `--help` and `--version` |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
 | Out of scope for now | Handshakes, GWebCache, UDP, searches, transfers and any test on a public network |
 
-Both commands take the bytes as one argument, in hexadecimal pairs with one space between them:
+The commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
 ```console
 $ ./g2ctl packet decode "08 50 49"
@@ -39,6 +39,19 @@ name_hex=41 length_octets=1 byte_order=little compound=false header_length=3 bod
 ```
 
 It finds where the packet ends and leaves the body as opaque bytes. For a packet with the compound flag, it does not look for children, and it does not check that the body holds any. The command takes at most 4096 bytes, and it refuses a packet with the reserved bit set.
+
+`packet tree` also reads the children of a packet, and their children:
+
+```console
+$ ./g2ctl packet tree "44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02"
+depth=0 offset=0 name_hex=58 children=2 terminator=false payload_length=0
+depth=1 offset=3 name_hex=42 children=1 terminator=true payload_length=1
+depth=2 offset=6 name_hex=43 children=0 terminator=false payload_length=1
+depth=1 offset=12 name_hex=41 children=0 terminator=false payload_length=2
+reencoded=44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02
+```
+
+Each line is one packet, in the order of the input: its depth, the offset of its first byte, its name, the number of its direct children, whether a zero byte ends them, and the size of its payload. The command does not know what a name or a payload means. It has the limits of `packet inspect`, and it reads at most 1024 packets and 16 levels under the root.
 
 For input that a command does not read, it writes a short error to stderr and exits with code 2. The error names the first problem met, such as text that is not hexadecimal pairs, a packet that is not complete, or something outside the experiment. Exit code 1 means that g2ctl itself failed: it could not rebuild the bytes that it read, or it could not write its answer.
 
@@ -76,7 +89,7 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
@@ -88,7 +101,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-Plan the third experiment: read the children of a packet and separate them from its payload. The [open questions](docs/research.md#open-for-the-next-experiment) say what it has to settle.
+Choose and plan the fourth experiment. The [deferred work](docs/research.md#deferred) lists the candidates.
 
 ## Related work
 

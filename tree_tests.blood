@@ -1,0 +1,398 @@
+/// Tests of the tree of a packet. V1 to V5 and F2 to F4 are literals from
+/// gnutella2-spec, commit 12672e51, tests/packet-structure.json and
+/// tests/framing.json. The names, the nesting and the payloads expected of them
+/// come from the `tree` of each entry, and the zero byte that ends the children
+/// was read from the bytes by hand. The other bytes are synthetic, written by hand
+/// from the layout or generated here, and never taken from the writer.
+namespace g2ctl.tree
+
+/// What a test expects of one node: depth, name, whether a zero byte ends its
+/// children, and payload.
+struct Row { depth: u64, name: str, terminator: bool, payload: Vec<u8> }
+
+fn is_tree(nodes: Vec<Node>, rows: Vec<Row>) -> bool {
+    if nodes.len() != rows.len() {
+        return false
+    }
+    for i in 0..rows.len() {
+        let same = nodes[i].depth == rows[i].depth
+            && std.bytes.eq(nodes[i].form.name, rows[i].name)
+            && nodes[i].has_terminator == rows[i].terminator
+            && std.bytes.eq(nodes[i].payload, rows[i].payload)
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+const V5: [u8; 17] = [0x44, 0x0E, 0x58, 0x44, 0x06, 0x42, 0x40, 0x01, 0x43, 0x05, 0x00, 0x06, 0x40, 0x02, 0x41, 0x01, 0x02]
+
+fn problem_of(input: [u8]) -> Option<Problem> {
+    match try read(input) {
+        .Ok(_) => .None,
+        .Err(problem) => .Some(problem),
+    }
+}
+
+test "V5: X has B and A, B has C and the payload 06" {
+    assert is_tree(read(V5)?, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "B", terminator: true, payload: [0x06] },
+        Row { depth: 2, name: "C", terminator: false, payload: [0x05] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0x01, 0x02] },
+    ])
+}
+
+test "V1 to V4 give the nodes of the reference" {
+    assert is_tree(read([0x40, 0x02, 0x41, 0x01, 0x02])?, [
+        Row { depth: 0, name: "A", terminator: false, payload: [0x01, 0x02] },
+    ])
+    assert is_tree(read([0x44, 0x05, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02])?, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0x01, 0x02] },
+    ])
+    assert is_tree(read([0x44, 0x08, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02, 0x00, 0x03, 0x04])?, [
+        Row { depth: 0, name: "X", terminator: true, payload: [0x03, 0x04] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0x01, 0x02] },
+    ])
+    let v4 = read([0x04, 0x41])?
+    assert is_tree(v4, [Row { depth: 0, name: "A", terminator: false, payload: [] }])
+    assert v4[0].form.compound
+}
+
+// tests/framing.json, F2 and F3.
+test "the empty ping and pong have no children" {
+    let forms: Vec<Vec<u8>> = [[0x08, 0x50, 0x49], [0x48, 0x00, 0x50, 0x49], [0x08, 0x50, 0x4F], [0x48, 0x00, 0x50, 0x4F]]
+    for form in forms {
+        let nodes = read(form)?
+        assert nodes.len() == 1
+        assert nodes[0].payload.len() == 0
+        assert !nodes[0].form.compound
+    }
+}
+
+test "only the first zero byte after a child ends the children" {
+    // No payload after it.
+    assert is_tree(read([0x44, 0x06, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02, 0x00])?, [
+        Row { depth: 0, name: "X", terminator: true, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0x01, 0x02] },
+    ])
+    // The second zero is payload.
+    assert is_tree(read([0x44, 0x04, 0x58, 0x04, 0x41, 0x00, 0x00])?, [
+        Row { depth: 0, name: "X", terminator: true, payload: [0x00] },
+        Row { depth: 1, name: "A", terminator: false, payload: [] },
+    ])
+    // A payload with the form of a packet is still payload.
+    assert is_tree(read([0x44, 0x06, 0x58, 0x04, 0x41, 0x00, 0x40, 0x01, 0x41])?, [
+        Row { depth: 0, name: "X", terminator: true, payload: [0x40, 0x01, 0x41] },
+        Row { depth: 1, name: "A", terminator: false, payload: [] },
+    ])
+}
+
+test "a zero byte inside a child does not end the children of its parent" {
+    assert is_tree(read([0x44, 0x06, 0x58, 0x40, 0x01, 0x41, 0x00, 0x04, 0x42])?, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0x00] },
+        Row { depth: 1, name: "B", terminator: false, payload: [] },
+    ])
+}
+
+// tests/framing.json, F4.
+test "F4: the zeros in the payload of A do not end the children of X" {
+    assert is_tree(read([0x44, 0x07, 0x58, 0x40, 0x04, 0x41, 0x00, 0x00, 0x00, 0x00])?, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0x00, 0x00, 0x00, 0x00] },
+    ])
+}
+
+test "without the compound flag, the whole body is payload" {
+    assert is_tree(read([0x40, 0x05, 0x58, 0x04, 0x41, 0x00, 0x04, 0x42])?, [
+        Row { depth: 0, name: "X", terminator: false, payload: [0x04, 0x41, 0x00, 0x04, 0x42] },
+    ])
+    assert is_tree(read([0x40, 0x01, 0x58, 0x00])?, [Row { depth: 0, name: "X", terminator: false, payload: [0x00] }])
+}
+
+test "children with the same name stay apart, in their order" {
+    assert is_tree(read([0x44, 0x04, 0x58, 0x04, 0x41, 0x04, 0x41])?, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [] },
+    ])
+}
+
+// specifications/data-types.md, claim H1: the outermost packet gives the order.
+test "the root gives the byte order of every length, and each node keeps its own flag" {
+    let big = read([0x46, 0x05, 0x58, 0x80, 0x00, 0x01, 0x41, 0xAA])?
+    assert is_tree(big, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0xAA] },
+    ])
+    assert big[0].form.byte_order == .Big && big[1].form.byte_order == .Little
+    let little = read([0x44, 0x05, 0x58, 0x82, 0x01, 0x00, 0x41, 0xAA])?
+    assert is_tree(little, [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "A", terminator: false, payload: [0xAA] },
+    ])
+    assert little[0].form.byte_order == .Little && little[1].form.byte_order == .Big
+    // Two levels down. The flag of the parent differs from the root's too.
+    let rows: Vec<Row> = [
+        Row { depth: 0, name: "X", terminator: false, payload: [] },
+        Row { depth: 1, name: "B", terminator: false, payload: [] },
+        Row { depth: 2, name: "C", terminator: false, payload: [0xAA, 0xBB] },
+    ]
+    assert is_tree(read([0x46, 0x09, 0x58, 0x44, 0x06, 0x42, 0x80, 0x00, 0x02, 0x43, 0xAA, 0xBB])?, rows)
+    assert is_tree(read([0x44, 0x09, 0x58, 0x46, 0x06, 0x42, 0x82, 0x02, 0x00, 0x43, 0xAA, 0xBB])?, rows)
+}
+
+test "a packet that is not a tree is refused at the packet with the problem" {
+    let cases: Vec<(Vec<u8>, u64, Reason)> = [
+        // Whole frames, as `frame.read` sees them, with a body that is wrong.
+        ([0x44, 0x01, 0x58, 0x00], 3, .NoFirstChild),
+        ([0x44, 0x02, 0x58, 0x00, 0xFF], 3, .NoFirstChild),
+        ([0x44, 0x04, 0x58, 0x44, 0x01, 0x42, 0x00], 6, .NoFirstChild),
+        ([0x44, 0x01, 0x58, 0x40], 3, .Child { reason: .HeaderCutShort }),
+        ([0x44, 0x03, 0x58, 0x40, 0x01, 0x41], 3, .Child { reason: .BodyCutShort { missing: 1 } }),
+        // C would take the first byte of A, which is outside B.
+        ([0x44, 0x08, 0x58, 0x44, 0x03, 0x42, 0x40, 0x01, 0x43, 0x04, 0x41], 6, .Child { reason: .BodyCutShort { missing: 1 } }),
+        ([0x44, 0x02, 0x58, 0x05, 0x41], 3, .Child { reason: .ReservedBit }),
+        ([0x44, 0x02, 0x58, 0x04, 0x00], 3, .Child { reason: .ZeroInName }),
+        ([0x44, 0x04, 0x58, 0x04, 0x41, 0x04, 0x00], 5, .Child { reason: .ZeroInName }),
+        ([0x44, 0x05, 0x58, 0xC0, 0x01, 0x00, 0x01, 0x41], 3, .Child { reason: .BodyTooLong { length: 65537 } }),
+    ]
+    for row in cases {
+        assert (try g2ctl.frame.read(row.0)) is .Ok(_)
+        assert problem_of(row.0) == .Some(Problem { at: row.1, reason: row.2 })
+    }
+}
+
+test "a problem of the root is the one that the frame reader gives" {
+    let cases: Vec<(Vec<u8>, u64, g2ctl.frame.Refusal)> = [
+        ([], 0, .HeaderCutShort),
+        ([0x00, 0x41], 0, .ZeroControlByte),
+        ([0x44, 0x05, 0x58, 0x40], 0, .BodyCutShort { missing: 4 }),
+        ([0x44, 0x02, 0x58, 0x04, 0x41, 0x40], 5, .TrailingBytes { count: 1 }),
+        // The frame of the root comes before anything inside it.
+        ([0x44, 0x02, 0x58, 0x00], 0, .BodyCutShort { missing: 1 }),
+    ]
+    for row in cases {
+        assert problem_of(row.0) == .Some(Problem { at: row.1, reason: .Root { reason: row.2 } })
+    }
+}
+
+/// A chain of compound packets: `depth` levels under the root, one child each.
+fn chain_to(depth: u64, last: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for level in 0..depth {
+        out.push_bytes([0x44, (last.len() + 3 * (depth - 1 - level)).to_u8(), 0x58])
+    }
+    out.push_bytes(last)
+    out
+}
+
+fn chain(depth: u64) -> Vec<u8> {
+    chain_to(depth, [0x04, 0x41])
+}
+
+test "sixteen levels under the root are read, and seventeen are not" {
+    for depth in [15u64, 16] {
+        let nodes = read(chain(depth))?
+        assert nodes.len() == depth + 1
+        assert nodes[depth].depth == depth
+        assert std.bytes.eq(nodes[depth].form.name, "A")
+    }
+    // The seventeenth level starts after seventeen headers of three bytes.
+    assert problem_of(chain(17)) == .Some(Problem { at: 51, reason: .TooDeep })
+}
+
+/// A root with three children, and `leaves` packets `04 41` under each, of which
+/// the last child has `more` of them more.
+fn wide(leaves: u64, more: u64) -> Vec<u8> {
+    let body = 3 * 4 + 2 * (3 * leaves + more)
+    let out: Vec<u8> = [0x84, (body & 0xFF).to_u8(), (body >> 8).to_u8(), 0x58]
+    for branch in 0..3 {
+        let count = if branch == 2 { leaves + more } else { leaves }
+        out.push_bytes([0x84, (2 * count & 0xFF).to_u8(), (2 * count >> 8).to_u8(), 0x42])
+        for _ in 0..count {
+            out.push_bytes([0x04, 0x41])
+        }
+    }
+    out
+}
+
+test "1024 nodes are read, counted over all branches, and 1025 are not" {
+    // A root, three children, and 1019, 1020 or 1021 leaves.
+    assert read(wide(339, 2))?.len() == 1023
+    assert read(wide(340, 0))?.len() == 1024
+    let over = wide(340, 1)
+    assert problem_of(over) == .Some(Problem { at: over.len() - 2, reason: .TooManyNodes })
+}
+
+test "with several problems at one child, the first in the documented order is given" {
+    // A zero byte before any child, one level under the deepest.
+    assert problem_of(chain_to(16, [0x44, 0x01, 0x41, 0x00])) == .Some(Problem { at: 51, reason: .NoFirstChild })
+    // Too deep, with the reserved bit set.
+    assert problem_of(chain_to(17, [0x05, 0x41])) == .Some(Problem { at: 51, reason: .TooDeep })
+    // One packet too many, with the reserved bit set.
+    let over = wide(340, 1)
+    over[over.len() - 2] = 0x05
+    assert problem_of(over) == .Some(Problem { at: over.len() - 2, reason: .TooManyNodes })
+    // Too deep and one packet too many: seventeen levels after 1007 leaves.
+    let both: Vec<u8> = [0x84, 0x10, 0x08, 0x58]
+    for _ in 0..1007 {
+        both.push_bytes([0x04, 0x41])
+    }
+    both.push_bytes(chain(16))
+    assert problem_of(both) == .Some(Problem { at: both.len() - 2, reason: .TooDeep })
+}
+
+/// A node with a length field of one byte, in little-endian order.
+priv fn node(depth: u64, name: str, compound: bool, has_terminator: bool, payload: [u8]) -> Node {
+    let form = g2ctl.frame.Form { name, length_octets: 1, byte_order: .Little, compound }
+    Node { depth, form, has_terminator, payload }
+}
+
+test "V5 built from its fields gives the published bytes" {
+    let c: Vec<u8> = [0x05]
+    let b: Vec<u8> = [0x06]
+    let a: Vec<u8> = [0x01, 0x02]
+    let nodes = [
+        node(0, "X", true, false, a[0..0]),
+        node(1, "B", true, true, b),
+        node(2, "C", false, false, c),
+        node(1, "A", false, false, a),
+    ]
+    assert write(nodes)? == V5
+}
+
+test "the places of V5 are those of its bytes" {
+    assert layout(read(V5)?)? == [
+        Place { at: 0, children: 2, body_length: 14 },
+        Place { at: 3, children: 1, body_length: 6 },
+        Place { at: 6, children: 0, body_length: 1 },
+        Place { at: 12, children: 0, body_length: 2 },
+    ]
+}
+
+test "a longer payload changes the length of its packet and of every ancestor" {
+    let nodes = read(V5)?
+    let longer: Vec<u8> = [0x05, 0x07]
+    nodes[2].payload = longer
+    // C, B and X: 1 to 2, 6 to 7, 14 to 15. A is as before.
+    assert write(nodes)? == [0x44, 0x0F, 0x58, 0x44, 0x07, 0x42, 0x40, 0x02, 0x43, 0x05, 0x07, 0x00, 0x06, 0x40, 0x02, 0x41, 0x01, 0x02]
+}
+
+test "a length field that has become too small is not widened" {
+    let payload: Vec<u8> = []
+    for _ in 0..256 {
+        payload.push(0x05)
+    }
+    let nodes = read(V5)?
+    nodes[2].payload = payload
+    assert (try write(nodes)) == .Err(Unwritable { node: 2, reason: .Header { reason: .LengthFieldTooSmall { octets: 1, length: 256 } } })
+    // C and B still fit in one byte: 250 and 255. X would need 263.
+    nodes[2].payload = payload[0..250]
+    assert (try write(nodes)) == .Err(Unwritable { node: 0, reason: .Header { reason: .LengthFieldTooSmall { octets: 1, length: 263 } } })
+}
+
+test "a tree that is read and written again keeps every byte" {
+    let inputs: Vec<Vec<u8>> = [
+        [0x40, 0x02, 0x41, 0x01, 0x02],
+        [0x44, 0x05, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02],
+        [0x44, 0x08, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02, 0x00, 0x03, 0x04],
+        [0x04, 0x41],
+        [0x44, 0x0E, 0x58, 0x44, 0x06, 0x42, 0x40, 0x01, 0x43, 0x05, 0x00, 0x06, 0x40, 0x02, 0x41, 0x01, 0x02],
+        [0x08, 0x50, 0x49],
+        [0x48, 0x00, 0x50, 0x49],
+        [0x08, 0x50, 0x4F],
+        [0x48, 0x00, 0x50, 0x4F],
+        [0x44, 0x07, 0x58, 0x40, 0x04, 0x41, 0x00, 0x00, 0x00, 0x00],
+        // The zero byte that ends the children, with and without a payload.
+        [0x44, 0x06, 0x58, 0x40, 0x02, 0x41, 0x01, 0x02, 0x00],
+        [0x44, 0x04, 0x58, 0x04, 0x41, 0x00, 0x00],
+        [0x44, 0x06, 0x58, 0x44, 0x03, 0x42, 0x04, 0x41, 0x00],
+        [0x44, 0x06, 0x58, 0x40, 0x01, 0x41, 0x00, 0x04, 0x42],
+        [0x44, 0x04, 0x58, 0x04, 0x41, 0x04, 0x41],
+        [0x40, 0x05, 0x58, 0x04, 0x41, 0x00, 0x04, 0x42],
+        // A compound child without a body, with and without a length field.
+        [0x44, 0x05, 0x58, 0x44, 0x00, 0x41, 0x04, 0x42],
+        // Byte-order flags that differ, and length fields wider than needed.
+        [0x46, 0x05, 0x58, 0x80, 0x00, 0x01, 0x41, 0xAA],
+        [0x44, 0x05, 0x58, 0x82, 0x01, 0x00, 0x41, 0xAA],
+        [0x46, 0x09, 0x58, 0x44, 0x06, 0x42, 0x80, 0x00, 0x02, 0x43, 0xAA, 0xBB],
+        [0x44, 0x09, 0x58, 0x46, 0x06, 0x42, 0x82, 0x02, 0x00, 0x43, 0xAA, 0xBB],
+        [0xC6, 0x00, 0x00, 0x06, 0x58, 0xC0, 0x00, 0x00, 0x01, 0x41, 0xAA],
+        chain(16),
+        wide(340, 0),
+    ]
+    for input in inputs {
+        assert write(read(input)?)? == input
+    }
+}
+
+test "nodes that no packet can hold are not written" {
+    let some: Vec<u8> = [0x01]
+    let none = some[0..0]
+    let root = node(0, "X", true, false, none)
+    let leaf = node(1, "A", false, false, none)
+    let cases: Vec<(Vec<Node>, u64, Flaw)> = [
+        ([], 0, .NoParent),
+        ([leaf], 0, .NoParent),
+        ([root, leaf, root], 2, .NoParent),
+        ([root, node(2, "A", false, false, none)], 1, .NoParent),
+        ([node(0, "X", false, false, none), leaf], 0, .ChildrenWithoutFlag),
+        ([node(0, "X", true, true, none)], 0, .TerminatorWithoutChildren),
+        ([node(0, "X", false, true, some)], 0, .TerminatorWithoutChildren),
+        ([node(0, "X", true, false, some)], 0, .PayloadWithoutChildren),
+        ([node(0, "X", true, false, some), leaf], 0, .PayloadWithoutTerminator),
+        ([root, node(1, "", false, false, none)], 1, .Header { reason: .NameSize { octets: 0 } }),
+        // The last node with a problem comes first.
+        ([node(0, "", true, false, none), leaf, node(1, "B", false, true, none)], 2, .TerminatorWithoutChildren),
+    ]
+    for row in cases {
+        assert (try write(row.0)) == .Err(Unwritable { node: row.1, reason: row.2 })
+    }
+}
+
+test "the writer has the limits of the reader" {
+    let none: Vec<u8> = []
+    let line: Vec<Node> = []
+    for depth in 0..17 {
+        line.push(node(depth, "X", true, false, none))
+    }
+    assert write(line)?.len() == 51
+    line.push(node(17, "X", true, false, none))
+    assert (try write(line)) == .Err(Unwritable { node: 17, reason: .TooDeep })
+
+    let full = read(wide(340, 0))?
+    assert write(full)?.len() == 2056
+    full.push(node(1, "A", false, false, none))
+    assert (try write(full)) == .Err(Unwritable { node: 1024, reason: .TooManyNodes })
+
+    let large = std.bytes.Bytes.zeroed(65535)
+    let form = g2ctl.frame.Form { name: "X", length_octets: 3, byte_order: .Little, compound: true }
+    let tree = [Node { depth: 0, form, has_terminator: true, payload: large.view_of()[0..65533] }, node(1, "A", true, false, none)]
+    assert (try write(tree)) == .Err(Unwritable { node: 0, reason: .Header { reason: .BodyTooLong { length: 65537 } } })
+    tree[0].payload = large.view_of()[0..65532]
+    assert write(tree)?.len() == 5 + 65536
+}
+
+@budget(max_heap_allocs: 10)
+fn nodes_read(input: [u8]) -> u64 fails { Problem } {
+    read(input)?.len()
+}
+
+@budget(max_heap_allocs: 6)
+fn bytes_written(nodes: [Node]) -> u64 fails { Unwritable } {
+    write(nodes)?.len()
+}
+
+// Both numbers were measured with Blood 0.0.26. The list of nodes grows as they
+// are found, and the writer reserves its six buffers at their final size.
+test "the largest tree takes ten allocations to read and six to write" {
+    let input = wide(340, 0)
+    assert nodes_read(input)? == 1024
+    assert bytes_written(read(input)?)? == input.len()
+    assert nodes_read(chain(16))? == 17
+    assert bytes_written(read(chain(16))?)? == 50
+}
