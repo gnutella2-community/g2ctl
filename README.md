@@ -10,17 +10,28 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research plan](docs/research.md) has the two questions and the first experiment.
+[Research](docs/research.md) has the two questions, and the first experiment with its results.
 
 ## What works today
 
 | State | Functions |
 |---|---|
-| Available | `--help`, `--version`, and an error with exit code 2 for any other argument |
-| Planned | An offline comparison of the two encodings of an empty ping and pong ([first experiment](docs/research.md#first-experiment)) |
+| Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `--help` and `--version` |
+| Planned | Nothing beyond the [first experiment](docs/research.md#first-experiment) has a plan yet |
 | Out of scope for now | Handshakes, GWebCache, UDP, searches, transfers and any test on a public network |
 
-g2ctl has no G2 function yet: it cannot read, write or send a packet. No interoperability result follows from this version. Nothing has been released, and there are no binaries to download.
+The command takes the bytes as one argument, in hexadecimal pairs with one space between them:
+
+```console
+$ ./g2ctl packet decode "08 50 49"
+name=/PI length_octets=0 payload_length=0 reencoded=08 50 49
+$ ./g2ctl packet decode "48 00 50 49"
+name=/PI length_octets=1 payload_length=0 reencoded=48 00 50 49
+```
+
+Both lines are the same ping, `/PI`. The first form leaves out the length field, and the second has a length field of one zero byte. The same two forms of the pong, `/PO`, are the only other input that the command reads. For anything else it writes an error to stderr and exits with code 2. The error names the first problem met: text that is not hexadecimal pairs, bytes that are not a valid packet, or something outside this experiment.
+
+g2ctl reads no other packet, and it cannot send or receive one. The experiment uses synthetic bytes, so no interoperability result follows from it. Nothing has been released, and there are no binaries to download.
 
 ## Build and run it
 
@@ -54,7 +65,7 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The argument handling, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The packet codec, in [`packet_tests.blood`](packet_tests.blood), and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
@@ -66,7 +77,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-Run the [first experiment](docs/research.md#first-experiment): read the four synthetic byte strings, and show that both encodings of a message have the same meaning while their difference is kept.
+Choose and plan the second experiment. The [deferred work](docs/research.md#deferred) lists the candidates.
 
 ## Related work
 

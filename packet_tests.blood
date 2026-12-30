@@ -1,0 +1,124 @@
+/// Tests of the packet codec. The expected bytes are literals from
+/// gnutella2-spec, commit 12672e51: tests/framing.json, entries F2 and F3.
+namespace g2ctl.packet
+
+test "F2-PI: 08 50 49 is a ping with no length field" {
+    assert decode([0x08, 0x50, 0x49])? == Packet { message: .Ping, length_field: .Omitted }
+}
+
+test "F2-PO: 08 50 4F is a pong with no length field" {
+    assert decode([0x08, 0x50, 0x4F])? == Packet { message: .Pong, length_field: .Omitted }
+}
+
+test "F3-PI: 48 00 50 49 is a ping with a length field of one zero byte" {
+    assert decode([0x48, 0x00, 0x50, 0x49])? == Packet { message: .Ping, length_field: .ZeroByte }
+}
+
+test "F3-PO: 48 00 50 4F is a pong with a length field of one zero byte" {
+    assert decode([0x48, 0x00, 0x50, 0x4F])? == Packet { message: .Pong, length_field: .ZeroByte }
+}
+
+test "each packet built from its fields gives the published bytes" {
+    assert encode(Packet { message: .Ping, length_field: .Omitted }) == [0x08, 0x50, 0x49]
+    assert encode(Packet { message: .Pong, length_field: .Omitted }) == [0x08, 0x50, 0x4F]
+    assert encode(Packet { message: .Ping, length_field: .ZeroByte }) == [0x48, 0x00, 0x50, 0x49]
+    assert encode(Packet { message: .Pong, length_field: .ZeroByte }) == [0x48, 0x00, 0x50, 0x4F]
+}
+
+test "every proper prefix of the four forms is truncated" {
+    let forms: Vec<Vec<u8>> = [
+        [0x08, 0x50, 0x49],
+        [0x08, 0x50, 0x4F],
+        [0x48, 0x00, 0x50, 0x49],
+        [0x48, 0x00, 0x50, 0x4F],
+    ]
+    for form in forms {
+        for size in 0..form.len() {
+            assert (try decode(form[0..size])) == .Err(.Invalid { reason: .Truncated })
+        }
+    }
+}
+
+// The byte strings in the next test are other examples in the same revision of
+// gnutella2-spec, or the first bytes of one. Each is a legal start of a packet
+// that this experiment does not read.
+test "a packet outside the experiment is refused as such, not as invalid" {
+    // tests/khl.json V1: a body of four bytes.
+    assert (try decode([0x48, 0x04, 0x54, 0x53])) == .Err(.OutOfScope { reason: .Body { length: 4 } })
+    // tests/ping-pong.json V1: a ping with a child.
+    assert (try decode([0x4C, 0x0B, 0x50, 0x49])) == .Err(.OutOfScope { reason: .Flags })
+    // tests/packet-structure.json V6: a length field of two bytes.
+    assert (try decode([0x80, 0x2C, 0x01, 0x41])) == .Err(.OutOfScope { reason: .LengthOctets { octets: 2 } })
+    // tests/tls.json V1 and tests/packet-structure.json V1: names of three bytes and of one.
+    assert (try decode([0x10, 0x54, 0x4C, 0x53])) == .Err(.OutOfScope { reason: .NameSize { octets: 3 } })
+    assert (try decode([0x40, 0x02, 0x41])) == .Err(.OutOfScope { reason: .NameSize { octets: 1 } })
+}
+
+test "a two-byte name other than PI and PO is outside the experiment" {
+    assert (try decode([0x08, 0x58, 0x59])) == .Err(.OutOfScope { reason: .Name })
+    assert (try decode([0x48, 0x00, 0x58, 0x59])) == .Err(.OutOfScope { reason: .Name })
+}
+
+test "bytes after the packet are refused, not ignored" {
+    assert (try decode([0x08, 0x50, 0x49, 0x08])) == .Err(.OutOfScope { reason: .TrailingBytes })
+}
+
+test "input over the limit is refused, also two packets in a row" {
+    assert (try decode([0x08, 0x50, 0x49, 0x08, 0x50, 0x4F])) == .Err(.OutOfScope { reason: .InputTooLong })
+    let huge = std.bytes.Bytes.zeroed(1000000)
+    assert (try decode(huge.view_of())) == .Err(.OutOfScope { reason: .InputTooLong })
+}
+
+// specifications/packet-structure.md, claim H6: no byte of a name is zero.
+test "a zero byte in the name is invalid" {
+    assert (try decode([0x08, 0x50, 0x00])) == .Err(.Invalid { reason: .ZeroInName })
+}
+
+// specifications/packet-structure.md, claim H5.
+test "a control byte of zero is invalid" {
+    assert (try decode([0x00, 0x50])) == .Err(.Invalid { reason: .ZeroControlByte })
+}
+
+// Tries every string of zero to four bytes over the bytes that the four forms
+// use and some others, and expects four packets.
+test "only the four forms are read, and each is rebuilt byte for byte" {
+    let alphabet: Vec<u8> = [0x00, 0x01, 0x08, 0x09, 0x0A, 0x0C, 0x48, 0x49, 0x4C, 0x4F, 0x50, 0x58, 0x69, 0x88, 0xC8, 0xFF]
+    let read: u64 = 0
+    let layer: Vec<Vec<u8>> = [[]]
+    for size in 0..=4 {
+        let longer: Vec<Vec<u8>> = []
+        for input in layer {
+            if (try decode(input)) is .Ok(packet) {
+                read += 1
+                assert encode(packet) == input
+            }
+            if size < 4 {
+                for byte in alphabet {
+                    let next = input.clone()
+                    next.push(byte)
+                    longer.push(next)
+                }
+            }
+        }
+        layer = longer
+    }
+    assert read == 4
+}
+
+test "both forms of a message mean the same and stay distinct" {
+    let omitted = [decode([0x08, 0x50, 0x49])?, decode([0x08, 0x50, 0x4F])?]
+    let zero_byte = [decode([0x48, 0x00, 0x50, 0x49])?, decode([0x48, 0x00, 0x50, 0x4F])?]
+    for i in 0..2 {
+        assert omitted[i].message == zero_byte[i].message
+        assert omitted[i] != zero_byte[i]
+    }
+    assert omitted[0].message != omitted[1].message
+    assert zero_byte[0].message != zero_byte[1].message
+}
+
+test "changing only the length field turns one form into the other" {
+    let ping = decode([0x08, 0x50, 0x49])?
+    assert encode(Packet { length_field: .ZeroByte, ..ping }) == [0x48, 0x00, 0x50, 0x49]
+    let pong = decode([0x48, 0x00, 0x50, 0x4F])?
+    assert encode(Packet { length_field: .Omitted, ..pong }) == [0x08, 0x50, 0x4F]
+}
