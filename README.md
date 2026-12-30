@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and three experiments with their results.
+[Research](docs/research.md) has the two questions, and four experiments with their results.
 
 ## What works today
 
@@ -89,11 +89,11 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
-To run a step alone, put `mise exec --` before the `blood` command.
+To run a step alone, put `mise exec --` before the `blood` command. A longer run of the generated packets, and how to repeat a failure, are in [Research](docs/research.md#run-it).
 
 ## The maturity of Blood
 
@@ -101,7 +101,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-Choose and plan the fourth experiment. The [deferred work](docs/research.md#deferred) lists the candidates.
+Choose and plan the fifth experiment. The [deferred work](docs/research.md#deferred) lists the candidates.
 
 ## Related work
 

@@ -1,0 +1,715 @@
+/// Properties of the readers and writers, checked on generated packets.
+///
+/// `blood test` runs each one on the seeds 0 to 7. docs/research.md says how to
+/// run more seeds and how to replay a failure. The properties use `assert` and
+/// not `?`, because Blood 0.0.26 makes only a failed `assert` or a trap smaller.
+namespace g2ctl.properties
+
+/// A packet as a test describes it: a tree, where the program has a list.
+struct Packet {
+    name: Vec<u8>,
+    /// The size of the length field.
+    width: u64,
+    big: bool,
+    compound: bool,
+    children: Vec<Packet>,
+    terminator: bool,
+    payload: Vec<u8>,
+}
+
+/// What the readers and `layout` should say about one packet.
+struct Expected {
+    depth: u64,
+    at: u64,
+    name: Vec<u8>,
+    width: u64,
+    big: bool,
+    compound: bool,
+    children: u64,
+    terminator: bool,
+    payload: Vec<u8>,
+    body_length: u64,
+}
+
+struct Built { bytes: Vec<u8>, nodes: Vec<Expected> }
+
+/// Builds the bytes and the expected nodes, with no code of the program. It joins
+/// the finished bytes of the children, and does arithmetic where the program
+/// shifts bits.
+fn build(root: Packet) -> Built {
+    let nodes: Vec<Expected> = []
+    let bytes = build_at(root, 0, 0, root.big, mut nodes)
+    Built { bytes, nodes }
+}
+
+fn build_at(packet: Packet, depth: u64, at: u64, root_big: bool, mut nodes: Vec<Expected>) -> Vec<u8> {
+    let index = nodes.len()
+    nodes.push(Expected {
+        depth,
+        at,
+        name: packet.name.clone(),
+        width: packet.width,
+        big: packet.big,
+        compound: packet.compound,
+        children: packet.children.len(),
+        terminator: packet.terminator,
+        payload: packet.payload.clone(),
+        body_length: 0,
+    })
+    let body: Vec<u8> = []
+    for child in packet.children {
+        body.push_bytes(build_at(child, depth + 1, at + header_size(packet) + body.len(), root_big, mut nodes))
+    }
+    if packet.terminator {
+        body.push(0)
+    }
+    body.push_bytes(packet.payload)
+    nodes[index].body_length = body.len()
+
+    let control = 64 * packet.width + 8 * (packet.name.len() - 1) + (if packet.compound { 4 } else { 0 }) + (if packet.big { 2 } else { 0 })
+    let out: Vec<u8> = [control.to_u8()]
+    out.push_bytes(digits(body.len(), packet.width, root_big))
+    out.push_bytes(packet.name)
+    out.push_bytes(body)
+    out
+}
+
+fn header_size(packet: Packet) -> u64 {
+    1 + packet.width + packet.name.len()
+}
+
+/// A number in base 256, in `width` digits.
+fn digits(number: u64, width: u64, big: bool) -> Vec<u8> {
+    let little: Vec<u8> = []
+    let rest = number
+    for _ in 0..width {
+        little.push((rest % 256).to_u8())
+        rest = rest / 256
+    }
+    if !big {
+        return little
+    }
+    let out: Vec<u8> = []
+    for i in 0..width {
+        out.push(little[width - 1 - i])
+    }
+    out
+}
+
+/// Makes each length field at least as wide as its body needs, with `room` more
+/// bytes of body, and avoids a control byte of zero. Returns the size.
+fn fit(mut packet: Packet, room: u64) -> u64 {
+    let body = packet.payload.len() + (if packet.terminator { 1 } else { 0 })
+    for i in 0..packet.children.len() {
+        body += fit(mut packet.children[i], room)
+    }
+    let needed: u64 = 0
+    let rest = body + room
+    while rest > 0 {
+        needed += 1
+        rest = rest / 256
+    }
+    if packet.width < needed {
+        packet.width = needed
+    }
+    if packet.width == 0 && packet.name.len() == 1 && !packet.compound && !packet.big {
+        packet.width = 1
+    }
+    header_size(packet) + body
+}
+
+// The draws. Zero is the simplest choice of each, because Blood makes a failing
+// case smaller by lowering its draws.
+
+fn draw_name(mut t: std.Tape) -> Vec<u8> {
+    match t.pick(4) {
+        0 => [0x41 + t.pick(2).to_u8()],
+        1 => [0x50, 0x49 + t.pick(8).to_u8()],
+        2 => [t.uint_span(1, 255).to_u8()],
+        _ => draw_long_name(mut t),
+    }
+}
+
+fn draw_long_name(mut t: std.Tape) -> Vec<u8> {
+    let name: Vec<u8> = []
+    for _ in 0..8 {
+        name.push(t.uint_span(1, 255).to_u8())
+    }
+    name
+}
+
+/// Bytes that are often zero or look like a part of a packet.
+fn draw_payload(mut t: std.Tape, size: u64) -> Vec<u8> {
+    let common: Vec<u8> = [0x00, 0x04, 0x41, 0x44, 0x40, 0x01]
+    let out: Vec<u8> = []
+    for _ in 0..size {
+        let choice = t.pick(8)
+        out.push(if choice < 6 { common[choice] } else { t.pick(256).to_u8() })
+    }
+    out
+}
+
+/// A long payload takes two draws, whatever its size.
+fn long_payload(mut t: std.Tape, size: u64) -> Vec<u8> {
+    let first = t.pick(256)
+    let step = t.pick(3)
+    let out: Vec<u8> = []
+    for i in 0..size {
+        out.push(((first + step * i) % 256).to_u8())
+    }
+    out
+}
+
+fn draw_leaf(mut t: std.Tape, size: u64) -> Packet {
+    let compound = size == 0 && t.bool()
+    Packet {
+        name: draw_name(mut t),
+        width: t.pick(4),
+        big: t.bool(),
+        compound,
+        children: [],
+        terminator: false,
+        payload: draw_payload(mut t, size),
+    }
+}
+
+/// A packet around at least one child.
+fn draw_parent(mut t: std.Tape, move children: Vec<Packet>) -> Packet {
+    let size = t.pick(4)
+    let ends = t.bool()
+    Packet {
+        name: draw_name(mut t),
+        width: t.pick(4),
+        big: t.bool(),
+        compound: true,
+        children,
+        terminator: size > 0 || ends,
+        payload: draw_payload(mut t, size),
+    }
+}
+
+fn draw_packet(mut t: std.Tape, levels: u64) -> Packet {
+    let count = if levels == 0 { 0 } else { t.pick(4) }
+    if count == 0 {
+        let size = t.pick(4)
+        return draw_leaf(mut t, size)
+    }
+    let children: Vec<Packet> = []
+    for _ in 0..count {
+        children.push(draw_packet(mut t, levels - 1))
+    }
+    draw_parent(mut t, move children)
+}
+
+const SHAPES: u64 = 8
+
+/// One valid packet. The seed gives the shape, so eight seeds in a row have all
+/// of them, and the draws give the rest.
+fn draw_shape(seed: u64, mut t: std.Tape) -> Packet {
+    let packet = match seed % SHAPES {
+        0 => draw_packet(mut t, 3),
+        1 => draw_family(mut t).root,
+        // A grandchild with an asymmetric length of two bytes, then a sibling.
+        2 => {
+            let long = draw_long_leaf(mut t)
+            let after = draw_leaf(mut t, 1)
+            let branch = draw_parent(mut t, [move long, move after])
+            let last = draw_leaf(mut t, 0)
+            draw_parent(mut t, [move branch, move last])
+        }
+        // Compound packets without a body.
+        3 => {
+            let children: Vec<Packet> = []
+            for _ in 0..1 + t.pick(3) {
+                let child = draw_leaf(mut t, 0)
+                child.compound = true
+                children.push(move child)
+            }
+            draw_parent(mut t, move children)
+        }
+        // A body of 255 or 256 bytes in the narrowest length field.
+        4 => {
+            let child = draw_leaf(mut t, 0)
+            child.compound = false
+            child.width = 0
+            let size = 255 + t.pick(2)
+            child.payload = long_payload(mut t, size)
+            draw_parent(mut t, [move child])
+        }
+        // Two names of eight bytes, the second the same as the first.
+        5 => {
+            let twin = draw_leaf(mut t, 2)
+            twin.name = draw_long_name(mut t)
+            let other = draw_leaf(mut t, 1)
+            other.name = twin.name.clone()
+            draw_parent(mut t, [move twin, move other])
+        }
+        // One packet in the other.
+        6 => {
+            let packet = draw_leaf(mut t, 1)
+            for _ in 0..3 + t.pick(6) {
+                packet = draw_parent(mut t, [move packet])
+            }
+            packet
+        }
+        // No compound flag, and a payload that can look like packets.
+        _ => {
+            let size = 1 + t.pick(12)
+            draw_leaf(mut t, size)
+        }
+    }
+    fit(mut packet, 0)
+    packet
+}
+
+/// 258 to 509 bytes: the two bytes of the length differ in every case.
+fn draw_long_leaf(mut t: std.Tape) -> Packet {
+    let leaf = draw_leaf(mut t, 0)
+    leaf.compound = false
+    let size = 258 + t.pick(252)
+    leaf.payload = long_payload(mut t, size)
+    leaf
+}
+
+/// A tree with a known place for the packet that a property changes:
+///
+///     root
+///       elder
+///       branch
+///         first
+///         subject
+///         last
+///       younger
+struct Family { root: Packet, branch: u64, subject: u64 }
+
+fn draw_family(mut t: std.Tape) -> Family {
+    let elder = draw_packet(mut t, 1)
+    let first = draw_packet(mut t, 1)
+    let size = t.pick(4)
+    let subject = draw_leaf(mut t, size)
+    let last = draw_packet(mut t, 1)
+    let younger = draw_packet(mut t, 1)
+    let branch_at = 1 + count(elder)
+    let subject_at = branch_at + 1 + count(first)
+    let branch = draw_parent(mut t, [move first, move subject, move last])
+    let root = draw_parent(mut t, [move elder, move branch, move younger])
+    Family { root, branch: branch_at, subject: subject_at }
+}
+
+fn count(packet: Packet) -> u64 {
+    let total: u64 = 1
+    for child in packet.children {
+        total += count(child)
+    }
+    total
+}
+
+/// The first difference between the nodes that were read and the expected ones,
+/// with the bytes of the packet, or an empty text.
+fn difference(nodes: [g2ctl.tree.Node], built: Built) -> str {
+    let field = differing_field(nodes, built.nodes)
+    if field == "" { "" } else { "$field, in ${g2ctl.hex.format(built.bytes)}" }
+}
+
+fn differing_field(nodes: [g2ctl.tree.Node], expected: [Expected]) -> str {
+    if nodes.len() != expected.len() {
+        return "${nodes.len()} nodes, not ${expected.len()}"
+    }
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let want = expected[i]
+        if node.depth != want.depth { return "node $i: depth" }
+        if !std.bytes.eq(node.form.name, want.name) { return "node $i: name" }
+        if node.form.length_octets != want.width { return "node $i: width" }
+        if (node.form.byte_order is .Big) != want.big { return "node $i: byte-order flag" }
+        if node.form.compound != want.compound { return "node $i: compound flag" }
+        if node.has_terminator != want.terminator { return "node $i: terminator" }
+        if !std.bytes.eq(node.payload, want.payload) { return "node $i: payload" }
+    }
+    ""
+}
+
+/// Why a packet is not read, with its bytes, or an empty text.
+fn refusal(input: [u8]) -> str {
+    match try g2ctl.tree.read(input) {
+        .Ok(_) => "",
+        .Err(problem) => "$problem, in ${g2ctl.hex.format(input)}",
+    }
+}
+
+fn place_difference(places: [g2ctl.tree.Place], expected: [Expected]) -> str {
+    if places.len() != expected.len() {
+        return "${places.len()} places, not ${expected.len()}"
+    }
+    for i in 0..places.len() {
+        if places[i].at != expected[i].at { return "node $i: offset ${places[i].at}, not ${expected[i].at}" }
+        if places[i].children != expected[i].children { return "node $i: number of children" }
+        if places[i].body_length != expected[i].body_length { return "node $i: body of ${places[i].body_length}, not ${expected[i].body_length}" }
+    }
+    ""
+}
+
+test "the test builder gives the published bytes" {
+    let leaf = Packet { name: [0x43], width: 1, big: false, compound: false, children: [], terminator: false, payload: [0x05] }
+    let a = Packet { name: [0x41], width: 1, big: false, compound: false, children: [], terminator: false, payload: [0x01, 0x02] }
+    let b = Packet { name: [0x42], width: 1, big: false, compound: true, children: [move leaf], terminator: true, payload: [0x06] }
+    let x = Packet { name: [0x58], width: 1, big: false, compound: true, children: [move b, move a], terminator: false, payload: [] }
+    let v5 = build(x)
+    assert v5.bytes == [0x44, 0x0E, 0x58, 0x44, 0x06, 0x42, 0x40, 0x01, 0x43, 0x05, 0x00, 0x06, 0x40, 0x02, 0x41, 0x01, 0x02]
+    let offsets: Vec<u64> = [0, 3, 6, 12]
+    for i in 0..4 {
+        assert v5.nodes[i].at == offsets[i]
+    }
+}
+
+test "P1, P3: a generated packet has the described nodes and its own bytes again" (seed: u64, mut t: std.Tape) {
+    let built = build(draw_shape(seed, mut t))
+    let .Ok(frame) = try g2ctl.frame.read(built.bytes) else { assert refusal(built.bytes) == ""; return }
+    assert frame.body.len() == built.nodes[0].body_length
+    assert (try g2ctl.frame.write(frame)) == .Ok(built.bytes.clone())
+    let .Ok(nodes) = try g2ctl.tree.read(built.bytes) else { assert refusal(built.bytes) == ""; return }
+    assert difference(nodes, built) == ""
+    assert (try g2ctl.tree.write(nodes)) == .Ok(built.bytes.clone())
+}
+
+test "P4: every packet lies where its parent says, and the parts add up" (seed: u64, mut t: std.Tape) {
+    let built = build(draw_shape(seed, mut t))
+    let .Ok(nodes) = try g2ctl.tree.read(built.bytes) else { assert refusal(built.bytes) == ""; return }
+    let .Ok(places) = try g2ctl.tree.layout(nodes) else { assert false; return }
+    assert place_difference(places, built.nodes) == ""
+    // The same again from the places alone, without the test builder.
+    for i in 0..nodes.len() {
+        let next = places[i].at + nodes[i].form.header_size()
+        let end = next + places[i].body_length
+        let children: u64 = 0
+        let j = i + 1
+        while j < nodes.len() && nodes[j].depth > nodes[i].depth {
+            if nodes[j].depth == nodes[i].depth + 1 {
+                // No gap and no overlap between one child and the next.
+                assert places[j].at == next
+                next += nodes[j].form.header_size() + places[j].body_length
+                assert next <= end
+                children += 1
+            }
+            j += 1
+        }
+        assert children == places[i].children
+        assert next + (if nodes[i].has_terminator { 1 } else { 0 }) + nodes[i].payload.len() == end
+    }
+    assert nodes[0].form.header_size() + places[0].body_length == built.bytes.len()
+}
+
+test "P5: a zero byte after the last child changes only itself and the lengths" (seed: u64, mut t: std.Tape) {
+    let family = draw_family(mut t)
+    // On the branch, or on the root for every other seed.
+    let on_branch = seed % 2 == 0
+    let index = if on_branch { family.branch } else { 0 }
+    let root = move family.root
+    if on_branch { end_with(mut root.children[1], false) } else { end_with(mut root, false) }
+    fit(mut root, 1)
+    let without = build(root)
+    if on_branch { end_with(mut root.children[1], true) } else { end_with(mut root, true) }
+    let with = build(root)
+    assert with.bytes.len() == without.bytes.len() + 1
+
+    let .Ok(nodes) = try g2ctl.tree.read(without.bytes) else { assert refusal(without.bytes) == ""; return }
+    assert difference(nodes, without) == ""
+    let .Ok(ended) = try g2ctl.tree.read(with.bytes) else { assert refusal(with.bytes) == ""; return }
+    assert difference(ended, with) == ""
+    // The nodes differ in that one field, and changing it gives the other bytes.
+    assert !nodes[index].has_terminator && ended[index].has_terminator
+    nodes[index].has_terminator = true
+    assert nodes == ended
+    assert (try g2ctl.tree.write(nodes)) == .Ok(with.bytes.clone())
+    ended[index].has_terminator = false
+    assert (try g2ctl.tree.write(ended)) == .Ok(without.bytes.clone())
+}
+
+/// Takes the payload away, and puts a zero byte after the last child or none.
+fn end_with(mut parent: Packet, terminator: bool) {
+    parent.payload = []
+    parent.terminator = terminator
+}
+
+test "P6: the byte-order flag of a descendant changes no length and no boundary" (seed: u64, mut t: std.Tape) {
+    let family = draw_family(mut t)
+    let root = move family.root
+    root.children[1].children[1] = draw_long_leaf(mut t)
+    fit(mut root, 0)
+    let before = build(root)
+    root.children[1].children[1].big = !root.children[1].children[1].big
+    let after = build(root)
+    // One byte differs, the control byte of the subject.
+    let at = before.nodes[family.subject].at
+    for i in 0..before.bytes.len() {
+        assert (before.bytes[i] == after.bytes[i]) == (i != at)
+    }
+
+    let .Ok(nodes) = try g2ctl.tree.read(before.bytes) else { assert refusal(before.bytes) == ""; return }
+    let .Ok(changed) = try g2ctl.tree.read(after.bytes) else { assert refusal(after.bytes) == ""; return }
+    assert difference(changed, after) == ""
+    assert changed[family.subject].payload.len() >= 258
+    assert (try g2ctl.tree.layout(changed)) == (try g2ctl.tree.layout(nodes))
+    assert (try g2ctl.tree.write(changed)) == .Ok(after.bytes.clone())
+}
+
+test "P7: a changed payload moves only what comes after it" (seed: u64, mut t: std.Tape) {
+    let family = draw_family(mut t)
+    let root = move family.root
+    let size = 1 + t.pick(4)
+    root.children[1].children[1] = if t.pick(4) == 3 { draw_long_leaf(mut t) } else { draw_leaf(mut t, size) }
+    fit(mut root, 1)
+    let before = build(root)
+    let .Ok(nodes) = try g2ctl.tree.read(before.bytes) else { assert refusal(before.bytes) == ""; return }
+
+    // Another byte, the same size.
+    let payload = root.children[1].children[1].payload.clone()
+    let place = t.pick(payload.len())
+    payload[place] = ((payload[place].to_u64() + 1 + t.pick(255)) % 256).to_u8()
+    root.children[1].children[1].payload = payload.clone()
+    let same_size = build(root)
+    nodes[family.subject].payload = payload
+    assert (try g2ctl.tree.write(nodes)) == .Ok(same_size.bytes.clone())
+    assert same_size.bytes != before.bytes
+
+    // One byte more.
+    let longer = payload.clone()
+    longer.push(t.pick(256).to_u8())
+    root.children[1].children[1].payload = longer.clone()
+    let one_more = build(root)
+    nodes[family.subject].payload = longer
+    let .Ok(written) = try g2ctl.tree.write(nodes) else { assert false; return }
+    assert written == one_more.bytes
+    let .Ok(places) = try g2ctl.tree.layout(nodes) else { assert false; return }
+    for i in 0..places.len() {
+        let was = before.nodes[i]
+        let grows = i == 0 || i == family.branch || i == family.subject
+        assert places[i].body_length == was.body_length + (if grows { 1 } else { 0 })
+        assert places[i].at == was.at + (if i > family.subject { 1 } else { 0 })
+        if i > family.subject {
+            // A later packet has the same bytes in its new place.
+            let packet_size = nodes[i].form.header_size() + was.body_length
+            assert std.bytes.eq(written[places[i].at..places[i].at + packet_size], before.bytes[was.at..was.at + packet_size])
+        }
+    }
+}
+
+test "P7: a body that outgrows its length field is refused, at the packet that has it" (seed: u64, mut t: std.Tape) {
+    let family = draw_family(mut t)
+    let root = move family.root
+    root.children[1].children[1] = draw_leaf(mut t, 0)
+    root.children[1].children[1].compound = false
+    // The full body is that of the branch around the subject, for every other seed.
+    let on_branch = seed % 2 == 1
+    root.children[1].children[1].width = if on_branch { 3 } else { 0 }
+    root.children[1].width = 0
+    fit(mut root, 0)
+    let index = if on_branch { family.branch } else { family.subject }
+    // The subject is still empty, so this is what its payload has to fill.
+    let payload = long_payload(mut t, 255 - build(root).nodes[index].body_length)
+    root.children[1].children[1].payload = payload.clone()
+    fit(mut root, 0)
+    let full = build(root)
+    assert full.nodes[index].width == 1 && full.nodes[index].body_length == 255
+    let .Ok(nodes) = try g2ctl.tree.read(full.bytes) else { assert refusal(full.bytes) == ""; return }
+    payload.push(0x01)
+    nodes[family.subject].payload = payload
+    let reason = g2ctl.frame.Unwritable.LengthFieldTooSmall { octets: 1, length: 256 }
+    assert (try g2ctl.tree.write(nodes)) == .Err(g2ctl.tree.Unwritable { node: index, reason: .Header { reason } })
+}
+
+test "P8: a packet cut short anywhere, or with bytes after it, is refused with the count" (seed: u64, mut t: std.Tape) {
+    let built = build(draw_shape(seed, mut t))
+    let whole = built.bytes.len()
+    let header = whole - built.nodes[0].body_length
+    for size in 0..whole {
+        let reason = if size < header { g2ctl.frame.Refusal.HeaderCutShort } else { g2ctl.frame.Refusal.BodyCutShort { missing: whole - size } }
+        assert frame_refusal(built.bytes[0..size]) == .Some(reason)
+        assert tree_problem(built.bytes[0..size]) == .Some(g2ctl.tree.Problem { at: 0, reason: .Root { reason } })
+    }
+    let extra = 1 + t.pick(4)
+    let more = built.bytes.clone()
+    more.push_bytes(draw_payload(mut t, extra))
+    let reason = g2ctl.frame.Refusal.TrailingBytes { count: extra }
+    assert frame_refusal(more) == .Some(reason)
+    assert tree_problem(more) == .Some(g2ctl.tree.Problem { at: whole, reason: .Root { reason } })
+}
+
+test "P8: a child that passes the end of its parent is refused, in a frame that is whole" (seed: u64, mut t: std.Tape) {
+    let family = draw_family(mut t)
+    let root = move family.root
+    // Two bytes can state any length that this tree needs.
+    root.children[1].children[1].width = 2
+    // More levels above, so that the subject is at a depth of two to four.
+    let above = t.pick(3)
+    for _ in 0..above {
+        root = draw_parent(mut t, [move root])
+    }
+    fit(mut root, 0)
+    let built = build(root)
+    let subject = built.nodes[above + family.subject]
+    let branch = built.nodes[above + family.branch]
+    let body_at = subject.at + 3 + subject.name.len()
+    let left = branch.at + 1 + branch.width + branch.name.len() + branch.body_length - body_at
+    // One byte more than the branch has left. The root still has it, or it is the
+    // end of the input.
+    let bytes = built.bytes.clone()
+    let length = digits(left + 1, 2, root.big)
+    bytes[subject.at + 1] = length[0]
+    bytes[subject.at + 2] = length[1]
+    assert frame_refusal(bytes) == .None
+    let reason = g2ctl.frame.Refusal.BodyCutShort { missing: 1 }
+    assert tree_problem(bytes) == .Some(g2ctl.tree.Problem { at: subject.at, reason: .Child { reason } })
+}
+
+fn frame_refusal(input: [u8]) -> Option<g2ctl.frame.Refusal> {
+    match try g2ctl.frame.read(input) {
+        .Ok(_) => .None,
+        .Err(reason) => .Some(reason),
+    }
+}
+
+fn tree_problem(input: [u8]) -> Option<g2ctl.tree.Problem> {
+    match try g2ctl.tree.read(input) {
+        .Ok(_) => .None,
+        .Err(problem) => .Some(problem),
+    }
+}
+
+/// Bytes that can be a packet or not: a few likely bytes, the same inside a whole
+/// frame, an empty ping or pong, or a valid packet with one byte replaced.
+fn draw_bytes(mut t: std.Tape) -> Vec<u8> {
+    match t.pick(4) {
+        0 => {
+            let size = t.pick(8)
+            draw_payload(mut t, size)
+        }
+        1 => {
+            let size = t.pick(12)
+            let out: Vec<u8> = [0x44, size.to_u8(), 0x58]
+            out.push_bytes(draw_payload(mut t, size))
+            out
+        }
+        2 => {
+            let out: Vec<u8> = if t.bool() { [0x48, 0x00, 0x50] } else { [0x08, 0x50] }
+            out.push(if t.bool() { 0x4F } else { 0x49 })
+            out
+        }
+        _ => {
+            let packet = draw_packet(mut t, 2)
+            fit(mut packet, 0)
+            let out = build(packet).bytes
+            let place = t.pick(out.len())
+            out[place] = draw_payload(mut t, 1)[0]
+            out
+        }
+    }
+}
+
+// These bytes come without an expected result, so this checks only that the
+// readers and writers agree with each other.
+test "P1, P2: what a reader accepts it writes back, and the readers agree" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        assert disagreement(draw_bytes(mut t)) == ""
+    }
+}
+
+fn disagreement(input: [u8]) -> str {
+    let whole = try g2ctl.frame.read(input)
+    let tree = try g2ctl.tree.read(input)
+    match whole {
+        .Ok(frame) => {
+            if !((try g2ctl.frame.write(frame)) is .Ok(out) && std.bytes.eq(out, input)) { return "frame.write gives other bytes" }
+            if !frame.form.compound && !(tree is .Ok(_)) { return "a frame without the compound flag is no tree" }
+        }
+        .Err(reason) => {
+            if !(tree is .Err(problem) && problem.reason == .Root { reason }) { return "the tree has another reason than the frame" }
+        }
+    }
+    if tree is .Ok(nodes) {
+        if !(whole is .Ok(_)) { return "a tree that is no frame" }
+        if !((try g2ctl.tree.write(nodes)) is .Ok(out) && std.bytes.eq(out, input)) { return "tree.write gives other bytes" }
+    }
+    if (try g2ctl.packet.decode(input)) is .Ok(packet) {
+        if !(whole is .Ok(frame) && std.bytes.eq(frame.form.name, packet.message.name()) && frame.body.len() == 0) { return "a ping or pong that is no such frame" }
+        if !(tree is .Ok(nodes) && nodes.len() == 1 && !nodes[0].form.compound) { return "a ping or pong that is no such tree" }
+        if !std.bytes.eq(g2ctl.packet.encode(packet), input) { return "packet.encode gives other bytes" }
+    }
+    ""
+}
+
+/// Something that the generated packets should have in them.
+struct Feature { name: str, holds: bool }
+
+/// The features of one node, always in the same order. They are read from the
+/// description of the packet, not from what the program says about it.
+fn features(nodes: [Expected], index: u64) -> Vec<Feature> {
+    let node = nodes[index]
+    let root = nodes[0]
+    let foreign = node.big != root.big
+    let uneven = digits(node.body_length, node.width, false) != digits(node.body_length, node.width, true)
+    let twin = false
+    for j in index + 1..nodes.len() {
+        if nodes[j].depth < node.depth { break }
+        twin = twin || (nodes[j].depth == node.depth && nodes[j].name == node.name)
+    }
+    let binary = false
+    for byte in node.name { binary = binary || byte >= 0x80 }
+    let zero = false
+    for byte in node.payload { zero = zero || byte == 0 }
+    let smallest: [u64; 4] = [0, 1, 256, 65536]
+    [
+        Feature { name: "a little-endian root", holds: index == 0 && !root.big },
+        Feature { name: "a big-endian root", holds: index == 0 && root.big },
+        Feature { name: "a name of 1 byte", holds: node.name.len() == 1 },
+        Feature { name: "a name of 8 bytes", holds: node.name.len() == 8 },
+        Feature { name: "a name with a byte that is not ASCII", holds: binary },
+        Feature { name: "a length field of 0 bytes", holds: node.width == 0 },
+        Feature { name: "a length field of 1 byte", holds: node.width == 1 },
+        Feature { name: "a length field of 2 bytes", holds: node.width == 2 },
+        Feature { name: "a length field of 3 bytes", holds: node.width == 3 },
+        Feature { name: "a length field wider than needed", holds: node.width > 0 && node.body_length < smallest[node.width] },
+        Feature { name: "a descendant with another flag than the root", holds: foreign },
+        Feature { name: "the same, with a length that its own flag would misread", holds: foreign && uneven },
+        Feature { name: "the same, two levels down or more", holds: foreign && uneven && node.depth >= 2 },
+        Feature { name: "two siblings with one name", holds: twin },
+        Feature { name: "a compound packet without a body", holds: node.compound && node.body_length == 0 },
+        Feature { name: "children without a zero byte after them", holds: node.children > 0 && !node.terminator },
+        Feature { name: "children and a zero byte, without a payload", holds: node.terminator && node.payload.len() == 0 },
+        Feature { name: "children and a payload", holds: node.terminator && node.payload.len() > 0 },
+        Feature { name: "children and a payload that has a zero byte", holds: node.terminator && zero },
+        Feature { name: "a leaf with a zero byte in its payload", holds: node.children == 0 && zero },
+        Feature { name: "a body of 255 bytes", holds: node.body_length == 255 },
+        Feature { name: "a body of 256 bytes", holds: node.body_length == 256 },
+        Feature { name: "four levels or more", holds: node.depth >= 3 },
+    ]
+}
+
+test "the generated packets have every feature that the properties are for" {
+    let names: Vec<str> = []
+    let packets: Vec<u64> = []
+    for seed in 0..64 {
+        let t = std.tape.fresh(seed)
+        let nodes = build(draw_shape(seed, mut t)).nodes
+        let seen: Vec<bool> = Vec.filled(64, false)
+        for index in 0..nodes.len() {
+            let found = features(nodes, index)
+            for i in 0..found.len() {
+                if names.len() == i {
+                    names.push(found[i].name.clone())
+                    packets.push(0)
+                }
+                if found[i].holds && !seen[i] {
+                    seen[i] = true
+                    packets[i] += 1
+                }
+            }
+        }
+    }
+    let missing: Vec<str> = []
+    for i in 0..names.len() {
+        if packets[i] == 0 { missing.push(names[i].clone()) }
+    }
+    assert names.len() == 23
+    assert missing == []
+}
