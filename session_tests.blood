@@ -14,7 +14,7 @@ const PING: [u8; 4] = [0x48, 0x00, 0x50, 0x49]
 const PONG: [u8; 3] = [0x08, 0x50, 0x4F]
 
 fn leaf() -> Identity {
-    Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+    Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid: .None }
 }
 
 /// What the hub does next. `Await` holds the script until the hub has that many
@@ -46,10 +46,13 @@ fn cut(sizes: Vec<u64>, turn: u64) -> u64 {
 /// Runs the session against the script until it ends, or until it has made no end
 /// after many turns. One turn is a write, the hub, a read and a millisecond.
 /// The session hears of a pause only with the next event.
-fn simulate(acts: Vec<Act>, cuts: Cuts) -> Run {
+fn simulate(acts: Vec<Act>, cuts: Cuts) -> Run { simulate_with([], acts, cuts) }
+
+/// The same with a session that sends this greeting.
+fn simulate_with(greeting: [u8], acts: Vec<Act>, cuts: Cuts) -> Run {
     let run = Run { delivered: [], packets: [], connected_at: [], end: .None }
     let now: u64 = 0
-    let session = open(REQUEST, now)
+    let session = open(REQUEST, greeting, now)
     let wire: Vec<u8> = []
     let act: u64 = 0
     let closed = false
@@ -267,14 +270,31 @@ fn draw_writes(mut t: std.Tape) -> Vec<u64> {
     sizes
 }
 
+/// The same bytes from a leaf that sends `LNI` before its first pong.
+fn sent_and_greeted(pongs: u64) -> Vec<u8> {
+    let all = sent_with(0)
+    all.push_bytes(LNI)
+    all.push_bytes(repeated(PONG, pongs))
+    all
+}
+
 test "P9: the cuts of the reads and writes change nothing in the session" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let cuts = Cuts { reads: draw_sizes(mut t), writes: draw_writes(mut t) }
+    let run_reads = cuts.reads.clone()
+    let run_writes = cuts.writes.clone()
     let run = simulate(mixed_packets(), cuts)
     assert std.bytes.eq(run.delivered, sent_with(5))
     assert run.packets == [.Ping, .Pong, .Ping, .Other, .Ping, .Other, .Ping, .Ping, .Pong]
     assert run.connected_at == [OPENED]
     assert run.end == .Some(End { reason: .Closed, unread: 0, unsent: 0 })
+
+    let greeted = simulate_with(LNI, mixed_packets(), Cuts { reads: run_reads, writes: run_writes })
+    assert std.bytes.eq(greeted.delivered[0..OPENED + LNI.len()], sent_and_greeted(0))
+    assert std.bytes.eq(greeted.delivered, sent_and_greeted(5))
+    assert greeted.packets == run.packets
+    assert greeted.connected_at == [OPENED]
+    assert greeted.end == run.end
 
     let reference = simulate(mixed_packets(), whole())
     assert std.bytes.eq(run.delivered, reference.delivered)

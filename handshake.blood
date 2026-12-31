@@ -6,8 +6,14 @@
 namespace g2ctl.session
 
 /// What a leaf says about itself and about the other end. Without `listen_ip` it
-/// does not listen, and the request has no `Listen-IP`.
-pub struct Identity { pub listen_ip: Option<str>, pub remote_ip: str, pub user_agent: str }
+/// does not listen, and the request has no `Listen-IP`. Without `guid` it sends no
+/// `/LNI` after the blocks.
+pub struct Identity {
+    pub listen_ip: Option<str>,
+    pub remote_ip: str,
+    pub user_agent: str,
+    pub guid: Option<[u8; 16]>,
+}
 
 /// A value has a character that is not printable ASCII, or is empty, or makes the
 /// request too long.

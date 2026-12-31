@@ -3,5 +3,5 @@
 namespace g2ctl.loopback
 
 priv fn identity() -> g2ctl.session.Identity {
-    g2ctl.session.Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+    g2ctl.session.Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid: .None }
 }

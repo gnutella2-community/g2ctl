@@ -33,7 +33,7 @@ fn write_all(mut s: Session) -> Vec<u8> {
 
 /// A session that has sent its request at this time.
 fn awaiting(now: u64) -> Session {
-    let s = open(REQUEST, now)
+    let s = open(REQUEST, [], now)
     let request = write_all(mut s)
     assert std.bytes.eq(request, REQUEST)
     assert steps(mut s).len() == 0
@@ -102,7 +102,7 @@ test "a packet and the start of the next: the rest completes it" {
 // Bytes out of turn.
 
 test "the answer can arrive before the request is out" {
-    let s = open(REQUEST, 0)
+    let s = open(REQUEST, [], 0)
     wrote(mut s, 0, 10)
     assert give(mut s, ANSWER).len() == 0
     assert std.bytes.eq(write_all(mut s), REQUEST[10..REQUEST.len()])
@@ -128,7 +128,7 @@ test "packet bytes before the last byte of the confirmation are refused" {
 }
 
 test "an answer that arrives while the request goes out waits for its last byte" {
-    let s = open(REQUEST, 0)
+    let s = open(REQUEST, [], 0)
     wrote(mut s, 0, 10)
     assert give(mut s, "GNUTELLA/0.6 503 Full\r\n\r\n").len() == 0
     let _ = write_all(mut s)
@@ -250,7 +250,7 @@ test "the end of the input before the session is active" {
 }
 
 test "a hub that closed before the request was out gets no confirmation" {
-    let s = open(REQUEST, 0)
+    let s = open(REQUEST, [], 0)
     wrote(mut s, 0, 10)
     assert give(mut s, ANSWER).len() == 0
     peer_closed(mut s)
@@ -311,7 +311,7 @@ test "a session can be cancelled in any phase, and stays ended" {
     peer_closed(mut draining)
     let _ = steps(mut draining)
     let phases: Vec<(Session, u64)> = [
-        (open(REQUEST, 0), REQUEST.len()),
+        (open(REQUEST, [], 0), REQUEST.len()),
         (awaiting(0), 0),
         (confirming(0), CONFIRMED.len()),
         (active(0), 0),
@@ -366,9 +366,9 @@ fn ends_at(make: fn() -> Session, time: u64, on: Timeout, unread: u64, unsent: u
 }
 
 test "the request has 4000 ms, and a part of it moves nothing" {
-    assert ends_at({ => open(REQUEST, 100) }, 4100, .Request, 0, REQUEST.len())
+    assert ends_at({ => open(REQUEST, [], 100) }, 4100, .Request, 0, REQUEST.len())
     assert ends_at({ =>
-        let s = open(REQUEST, 100)
+        let s = open(REQUEST, [], 100)
         let _ = at(mut s, 3000)
         wrote(mut s, 0, 10)
         s
@@ -435,7 +435,7 @@ test "a pong that cannot go out after the end of the input" {
 }
 
 test "the timer of a finished phase does not end the next one" {
-    let s = open(REQUEST, 0)
+    let s = open(REQUEST, [], 0)
     assert at(mut s, 3999).len() == 0
     let _ = write_all(mut s)
     assert at(mut s, 4000).len() == 0
@@ -626,4 +626,107 @@ test "compound pings wait in the input when the output is full" {
     assert std.bytes.eq(write_all(mut s), repeated(PONG, 170))
     assert steps(mut s).len() == 30
     assert std.bytes.eq(write_all(mut s), repeated(PONG, 30))
+}
+
+// The one packet that a leaf with a GUID sends by itself. `LNI` is the literal of
+// node_information_tests.blood.
+
+fn confirming_with_greeting() -> Session {
+    let s = open(REQUEST, LNI, 0)
+    let _ = write_all(mut s)
+    assert steps(mut s).len() == 0
+    assert receive(mut s, 0, ANSWER) == ANSWER.len()
+    assert steps(mut s).len() == 0
+    s
+}
+
+fn greeting() -> Session {
+    let s = confirming_with_greeting()
+    let _ = write_all(mut s)
+    assert steps(mut s) == [.Connected]
+    s
+}
+
+test "the greeting goes out once, and only after the last byte of the confirmation" {
+    let s = confirming_with_greeting()
+    for left in 1..CONFIRMED.len() {
+        assert std.bytes.eq(pending(s), CONFIRMED[left - 1..CONFIRMED.len()])
+        wrote(mut s, 0, 1)
+        assert steps(mut s).len() == 0
+    }
+    wrote(mut s, 0, 1)
+    assert pending(s).len() == 0
+    assert steps(mut s) == [.Connected]
+    assert std.bytes.eq(write_all(mut s), LNI)
+    // Nothing more goes out by itself, and no timer runs.
+    for seconds in [1u64, 60, 180, 360, 3600] {
+        assert at(mut s, seconds * 1000).len() == 0
+        assert pending(s).len() == 0 && deadline(s).is_none()
+        assert give(mut s, PING) == [.Read { packet: .Ping }]
+        assert std.bytes.eq(write_all(mut s), PONG)
+    }
+}
+
+test "a session that does not get active sends no greeting" {
+    let refused = open(REQUEST, LNI, 0)
+    let _ = write_all(mut refused)
+    assert steps(mut refused).len() == 0
+    assert give(mut refused, "GNUTELLA/0.6 503 Full\r\n\r\n") == ended(.Refused { code: 503 }, 0, 0)
+    assert pending(refused).len() == 0
+
+    let closed = confirming_with_greeting()
+    assert std.bytes.eq(pending(closed), CONFIRMED)
+    peer_closed(mut closed)
+    assert steps(mut closed) == ended(.CutShort, 0, CONFIRMED.len())
+    assert pending(closed).len() == 0
+
+    let early = confirming_with_greeting()
+    wrote(mut early, 0, CONFIRMED.len() - 1)
+    assert give(mut early, PING) == ended(.EarlyData, 4, 1)
+}
+
+test "a ping while the greeting goes out gets its pong after the last byte of it" {
+    for cut in 0..LNI.len() {
+        let s = greeting()
+        let sent = std.slice.to_vec(pending(s)[0..cut])
+        wrote(mut s, 0, cut)
+        assert steps(mut s).len() == 0
+        assert give(mut s, [0x4C, 0x00, 0x50, 0x49]) == [.Read { packet: .Ping }]
+        while pending(s).len() > 0 {
+            sent.push(pending(s)[0])
+            wrote(mut s, 0, 1)
+            assert steps(mut s).len() == 0
+        }
+        assert std.bytes.eq(sent[0..LNI.len()], LNI)
+        assert std.bytes.eq(sent[LNI.len()..sent.len()], PONG)
+    }
+}
+
+test "a ping does not put off the end of a greeting that the transport does not take" {
+    let s = greeting()
+    assert deadline(s) == .Some(5000)
+    assert at(mut s, 4999).len() == 0
+    assert give(mut s, PING) == [.Read { packet: .Ping }]
+    assert deadline(s) == .Some(5000)
+    assert at(mut s, 5000) == ended(.TimedOut { on: .Write }, 0, LNI.len() + PONG.len())
+
+    // Each byte that the transport takes gives it the same time again.
+    let slow = greeting()
+    let _ = at(mut slow, 4000)
+    wrote(mut slow, 4000, 1)
+    assert deadline(slow) == .Some(9000)
+    assert at(mut slow, 9000) == ended(.TimedOut { on: .Write }, 0, LNI.len() - 1)
+}
+
+test "the end of the hub lets the greeting go out, and a cancel does not" {
+    let s = greeting()
+    peer_closed(mut s)
+    assert steps(mut s).len() == 0
+    assert std.bytes.eq(write_all(mut s), LNI)
+    assert steps(mut s) == ended(.Closed, 0, 0)
+
+    let stopped = greeting()
+    wrote(mut stopped, 0, 10)
+    cancel(mut stopped)
+    assert steps(mut stopped) == ended(.Cancelled, 0, LNI.len() - 10)
 }

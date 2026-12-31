@@ -36,10 +36,15 @@ fn with_pongs(count: u64) -> Vec<u8> {
 struct Ran { report: Report, seen: Seen }
 
 /// Runs the adapter against this script, and checks that it closed what it opened.
-fn play_all(move world: World) -> Ran needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity } {
+fn play_all(move world: World) -> Ran needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    play_as(.None, move world)?
+}
+
+/// The same for a leaf with this GUID.
+fn play_as(guid: Option<[u8; 16]>, move world: World) -> Ran needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let sockets: u64 = if world.dial == .Fails { 0 } else { 1 }
     provide { WireOf(move world), WireClock, WirePoll, WireNet } {
-        let identity = Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+        let identity = Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid }
         let report = run(4242, STOP_FD, identity)?
         let seen = Wire.seen()
         std.test.assert_eq("sockets closed", seen.sockets_closed, sockets)
@@ -283,4 +288,57 @@ test "stop ends an attempt to connect" {
     let ran = play_all(World { opens_at: .None, stop_at: .Some(100) })?
     std.test.assert_eq("outcome", ran.report.outcome, .ConnectCancelled)
     std.test.assert_eq("time", ran.seen.now, 100)
+}
+
+// A leaf with a GUID. The packet is written out here, in the form of V1 in the reference,
+// commit 12672e51, tests/neighbour-information.json.
+
+const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
+const LNI: [u8; 25] = [
+    0x54, 0x14, 'L', 'N', 'I',
+    0x48, 0x10, 'G', 'U', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+]
+
+fn greeted(pongs: u64) -> Vec<u8> {
+    joined(joined(joined(REQUEST, CONFIRMED), LNI), times(pongs, PONG))
+}
+
+test "a leaf with a GUID sends one /LNI right after the confirmation" {
+    // The hub is quiet for six minutes after the packet, then sends the ping with the flag.
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened() + LNI.len(), 360000, [0x4C, 0x00, 0x50, 0x49]), close(opened() + LNI.len() + PONG.len(), 0)]
+    let ran = play_as(.Some(GUID), World { cues: move cues })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Closed, 0, 0))
+    std.test.assert_eq("pings", ran.report.pings, 1)
+    std.test.assert_eq("bytes at the hub", ran.seen.got, greeted(1))
+}
+
+test "a ping that is there at once, and writes of one byte or none, leave the /LNI whole" {
+    for block in [false, true] {
+        let writes: Vec<u64> = [REQUEST.len(), CONFIRMED.len()]
+        if block {
+            for _ in 0..LNI.len() {
+                writes.push(1)
+                writes.push(0)
+            }
+        }
+        let ran = play_as(.Some(GUID), World { cues: hub(times(5, PING), 5), writes: move writes, write_cap: 1 })?
+        std.test.assert_eq("outcome", ran.report.outcome, over(.Closed, 0, 0))
+        std.test.assert_eq("bytes at the hub", ran.seen.got, greeted(5))
+    }
+}
+
+test "a hub that refuses, or closes instead of an answer, gets no /LNI" {
+    let refused = play_as(.Some(GUID), World { cues: [send(REQUEST.len(), 0, "GNUTELLA/0.6 503 Full\r\n\r\n")] })?
+    std.test.assert_eq("refused", refused.report.outcome, over(.Refused { code: 503 }, 0, 0))
+    std.test.assert_eq("bytes at the hub", refused.seen.got, std.bytes.of_str(REQUEST))
+    let closed = play_as(.Some(GUID), World { cues: [close(REQUEST.len(), 0)] })?
+    std.test.assert_eq("closed", closed.report.outcome, over(.CutShort, 0, 0))
+    std.test.assert_eq("bytes at the hub", closed.seen.got, std.bytes.of_str(REQUEST))
+}
+
+test "stop while the hub takes nothing leaves the /LNI unsent" {
+    let ran = play_as(.Some(GUID), World { cues: [send(REQUEST.len(), 0, ANSWER)], room: opened(), stop_at: .Some(3000) })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Cancelled, 0, LNI.len()))
+    let late = play_as(.Some(GUID), World { cues: [send(REQUEST.len(), 0, ANSWER)], room: opened() })?
+    std.test.assert_eq("outcome", late.report.outcome, over(.TimedOut { on: .Write }, 0, LNI.len()))
 }

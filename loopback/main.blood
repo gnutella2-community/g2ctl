@@ -22,7 +22,7 @@ pub fn parse_port(text: str) -> Option<u16> {
     if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity, g2ctl.tree.Unwritable } {
     let args = std.os.args()
     let port: Option<u16> = if args.len() == 1 { parse_port(args[0]) } else { .None }
     let .Some(port) = port else {

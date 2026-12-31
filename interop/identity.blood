@@ -1,9 +1,12 @@
-/// What the leaf says of itself to a hub that this project did not write. All of it is
-/// true: the name and the state of this program, the address at which it sees the hub,
-/// and no `Listen-IP`, because it does not listen. scripts/build-leaf.sh puts this file
-/// in the place of ../loopback/identity.blood.
+/// What the leaf says of itself to a hub that this project did not write. The name and
+/// the state of this program and the address at which it sees the hub are true. It sends
+/// no `Listen-IP`, because it does not listen. The GUID is invented for the laboratory, and
+/// with it the leaf sends one `/LNI`. scripts/build-leaf.sh puts this file in the place of
+/// ../loopback/identity.blood.
 namespace g2ctl.loopback
 
+const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
+
 priv fn identity() -> g2ctl.session.Identity {
-    g2ctl.session.Identity { listen_ip: .None, remote_ip: "127.0.0.1", user_agent: "g2ctl (alpha, unreleased)" }
+    g2ctl.session.Identity { listen_ip: .None, remote_ip: "127.0.0.1", user_agent: "g2ctl (alpha, unreleased)", guid: .Some(GUID) }
 }

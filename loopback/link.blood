@@ -64,8 +64,12 @@ struct Waiter {
 /// Opens a connection to 127.0.0.1 and runs one session on it to its end. No other
 /// address is possible here. The session stops when the descriptor `stop` can be
 /// read, or its other end closes.
-pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity } {
+pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let first = request(identity)?
+    let greeting: Vec<u8> = []
+    if identity.guid is .Some(guid) {
+        greeting = node_information(guid)?
+    }
     let report = Report { outcome: .ConnectTimedOut, connected: 0, pings: 0, pongs: 0, others: 0, held: 0, waits: 0 }
     let w = Waiter { poller: std.sys.Poll.open()?, events: Vec.with_capacity(2), start: std.sys.Clock.now(), waits: 0 }
     defer { let _ = try std.sys.Poll.close(mut w.poller) }
@@ -90,7 +94,7 @@ pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.N
         return report
     }
     let link = Link {
-        session: open(first, now_ms(w)),
+        session: open(first, greeting, now_ms(w)),
         chunk: std.bytes.Bytes.with_capacity(READ_BYTES),
         input_ended: false,
         report,
