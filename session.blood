@@ -271,11 +271,21 @@ priv fn look(input: [u8]) -> Look {
     if input.len() < size {
         return .Partial
     }
-    let packet: Received = match try g2ctl.packet.decode(input[0..size]) {
-        .Ok(packet) => if packet.message is .Ping { .Ping } else { .Pong },
-        .Err(_) => .Other,
+    .Whole { packet: meaning(header), size }
+}
+
+/// Reads a packet as a ping or a pong if it is empty, little-endian and has at most one
+/// length byte: the forms of `packet.decode`, and the same with the compound flag. The
+/// flag says nothing on a packet without a body (H7 of the page on packets).
+priv fn meaning(header: g2ctl.frame.Header) -> Received {
+    let form = header.form
+    if header.body_length != 0 || form.length_octets > 1 || form.byte_order is .Big {
+        return .Other
     }
-    .Whole { packet, size }
+    if std.bytes.eq(form.name, g2ctl.packet.Message.Ping.name()) {
+        return .Ping
+    }
+    if std.bytes.eq(form.name, g2ctl.packet.Message.Pong.name()) { .Pong } else { .Other }
 }
 
 priv fn read_packet(mut s: Session) -> Step {

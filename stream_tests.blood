@@ -514,3 +514,116 @@ test "the rest of a packet is late once an earlier event had its deadline" {
         }
     }
 }
+
+// H7 of specifications/packet-structure.md: on a packet without a body, the compound
+// flag is ignored.
+
+test "an empty ping with the compound flag gets one pong" {
+    let s = active(0)
+    assert give(mut s, [0x4C, 0x00, 0x50, 0x49]) == [.Read { packet: .Ping }]
+    assert std.bytes.eq(write_all(mut s), PONG)
+    assert steps(mut s).len() == 0
+}
+
+test "the compound flag changes no meaning of an empty packet, and adds no other" {
+    // Every control byte for a name of two bytes, with an empty length field.
+    let compound: u64 = 0
+    for control in 0..256 {
+        if control >> 3 & 7 != 1 || control & 1 != 0 {
+            continue
+        }
+        for name in ["PI", "PO", "pi", "PX"] {
+            let packet: Vec<u8> = [control.to_u8()]
+            for _ in 0..control >> 6 { packet.push(0) }
+            packet.push_bytes(name)
+            let s = active(0)
+            let seen = give(mut s, packet)
+            let wide = control >> 6 > 1
+            let big = control & 2 != 0
+            let expected: Received = if wide || big { .Other } else if name == "PI" { .Ping } else if name == "PO" { .Pong } else { .Other }
+            assert seen == [.Read { packet: expected }]
+            assert pending(s).len() == if expected is .Ping { 3 } else { 0 }
+            // Without the flag, the session and `packet decode` agree.
+            if control & 4 == 0 {
+                assert (try g2ctl.packet.decode(packet)).is_ok() == (expected is .Ping | .Pong)
+            } else {
+                compound += 1
+            }
+        }
+    }
+    assert compound == 32
+}
+
+test "a ping or a pong with a body, or inside another packet, gets nothing" {
+    let packets: Vec<Vec<u8>> = [
+        // A ping with a child, and one with a payload, with and without the flag.
+        [0x4C, 0x02, 0x50, 0x49, 0x00, 0x41],
+        [0x48, 0x01, 0x50, 0x49, 0xFF],
+        [0x4C, 0x03, 0x50, 0x49, 0x40, 0x00, 0x41],
+        // The whole ping of the hub as the body of another packet.
+        [0x40, 0x04, 0x41, 0x4C, 0x00, 0x50, 0x49],
+        [0x44, 0x04, 0x41, 0x4C, 0x00, 0x50, 0x49],
+    ]
+    for bytes in packets {
+        let s = active(0)
+        assert give(mut s, bytes) == [.Read { packet: .Other }]
+        assert pending(s).len() == 0
+    }
+}
+
+test "every cut of a compound ping waits for the rest and gives one pong" {
+    let packets: Vec<Vec<u8>> = [[0x4C, 0x00, 0x50, 0x49], [0x0C, 0x50, 0x49]]
+    for packet in packets {
+        for cut in 1..packet.len() {
+            let s = active(0)
+            assert give(mut s, packet[0..cut]).len() == 0
+            assert pending(s).len() == 0
+            assert give(mut s, packet[cut..packet.len()]) == [.Read { packet: .Ping }]
+            assert std.bytes.eq(pending(s), PONG)
+            peer_closed(mut s)
+            assert steps(mut s).len() == 0
+
+            let cut_short = active(0)
+            assert give(mut cut_short, packet[0..cut]).len() == 0
+            peer_closed(mut cut_short)
+            assert steps(mut cut_short) == ended(.CutShort, cut, 0)
+        }
+    }
+}
+
+test "a compound ping before the last byte of the confirmation is refused" {
+    let s = confirming(0)
+    wrote(mut s, 0, CONFIRMED.len() - 1)
+    assert steps(mut s).len() == 0
+    assert give(mut s, [0x4C, 0x00, 0x50, 0x49]) == ended(.EarlyData, 4, 1)
+}
+
+test "the start of a hub: other packets, then a compound ping, in one read" {
+    // The names and the order of the first packets in the seventh experiment. The bodies are synthetic.
+    let bytes: Vec<u8> = []
+    bytes.push_bytes([0x54, 0x04, 'L', 'N', 'I', 0x48, 0x00, 'Q', 'K'])
+    bytes.push_bytes([0x54, 0x04, 'K', 'H', 'L', 0x48, 0x00, 'T', 'S'])
+    bytes.push_bytes([0x20, 'U', 'P', 'R', 'O', 'C'])
+    bytes.push_bytes([0x4C, 0x00, 0x50, 0x49])
+    bytes.push_bytes(PING)
+    let s = active(0)
+    assert give(mut s, bytes) == [.Read { packet: .Other }, .Read { packet: .Other }, .Read { packet: .Other }, .Read { packet: .Ping }, .Read { packet: .Ping }]
+    // The transport takes one byte at a time.
+    let sent: Vec<u8> = []
+    while pending(s).len() > 0 {
+        sent.push(pending(s)[0])
+        wrote(mut s, 0, 1)
+        assert steps(mut s).len() == 0
+    }
+    assert std.bytes.eq(sent, repeated(PONG, 2))
+}
+
+test "compound pings wait in the input when the output is full" {
+    let s = active(0)
+    let pings = repeated([0x4C, 0x00, 0x50, 0x49], 200)
+    assert receive(mut s, 0, pings) == pings.len()
+    assert steps(mut s).len() == 170
+    assert std.bytes.eq(write_all(mut s), repeated(PONG, 170))
+    assert steps(mut s).len() == 30
+    assert std.bytes.eq(write_all(mut s), repeated(PONG, 30))
+}
