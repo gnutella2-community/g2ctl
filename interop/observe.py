@@ -5,8 +5,8 @@
 
 The record comes from a relay between the two programs, apart from both. It has one JSON
 object on each line: "t", the seconds since the connection opened on a monotonic clock,
-"dir", "leaf>hub" or "hub>leaf", and "hex", the bytes that passed, or "end", how that
-direction ended.
+"dir", "leaf>hub" or "hub>leaf", and one of these: "hex", the bytes that arrived at the
+relay, "end", how that direction ended, or "lost", if the relay could not pass bytes on.
 
 The reader first takes the three text blocks, and then goes from packet to packet by the
 lengths in their headers. It does not search for bytes, so a ping inside another packet is
@@ -83,7 +83,7 @@ def media(headers, name):
 def observe(records):
     leaf, hub = Stream(records, LEAF), Stream(records, HUB)
     blocks = [leaf.block(), hub.block(), leaf.block()]
-    seen = {"blocks": blocks, "ends": {LEAF: leaf.end, HUB: hub.end}, "handshake": False, "packets": [], "left": {}}
+    seen = {"blocks": blocks, "ends": {LEAF: leaf.end, HUB: hub.end}, "handshake": False, "packets": [], "left": {}, "lost": sum("lost" in record for record in records)}
     if None in blocks:
         return seen
     (_, first, offer), (answered, second, answer), (confirmed, third, confirmation) = blocks
@@ -109,17 +109,22 @@ def observe(records):
 
 def exchanges(packets):
     """Pairs each plain empty ping of the hub with the next pong of the leaf. A pair counts only
-    if no other ping came between the two, else it is not known which ping the pong answers."""
-    pairs, unclear, waiting = [], 0, []
+    if no other ping came between the two and no plain ping before it still waits, else it is
+    not known which ping the pong answers. Gives the pairs, the number of pongs in no pair, and
+    the number of plain pings after the last pong."""
+    pairs, unclear, waiting, blurred = [], 0, [], False
     for t, direction, name, _, form in packets:
-        if direction == HUB and name == "PI" and form in ("F2", "F3"):
-            waiting.append((t, form))
+        if direction == HUB and name == "PI":
+            if form in ("F2", "F3"):
+                waiting.append((t, form))
+            else:
+                blurred = blurred or len(waiting) > 0
         elif direction == LEAF and name == "PO" and form:
-            if len(waiting) == 1:
+            if len(waiting) == 1 and not blurred:
                 pairs.append((*waiting[0], t, form))
             else:
                 unclear += 1
-            waiting = []
+            waiting, blurred = [], False
     return pairs, unclear, len(waiting)
 
 
@@ -142,9 +147,12 @@ def report(seen):
             print(f"exchange: ping {ping_form} at {ping - zero:.3f} s, pong {pong_form} {1000 * (pong - ping):.1f} ms later")
         accepted = [t for t, direction, *_ in seen["packets"] if direction == HUB and t >= zero]
         print(f"first packet of the hub after the confirmation: {f'{accepted[0] - zero:.3f} s' if accepted else 'none'}")
-        print(f"exchanges: {len(pairs)}, unclear pongs: {unclear}, pings without a pong: {open_pings}")
+        print(f"exchanges: {len(pairs)}, unclear pongs: {unclear}, plain pings after the last pong: {open_pings}")
+        others = sum(direction == HUB and name == "PI" and form not in ("F2", "F3") for _, direction, name, _, form in seen["packets"])
+        print(f"other pings of the hub: {others}")
         for direction, left in seen["left"].items():
             print(f"left over {direction}: {left or 'nothing'}")
+    print(f"times that the relay lost bytes: {seen['lost']}")
     for direction, end in seen["ends"].items():
         print(f"end of {direction}: {end[1]} at {end[0]:.3f} s" if end else f"end of {direction}: not seen")
 
@@ -179,6 +187,12 @@ def self_test():
     assert names(hidden)[0] == (HUB, "X", "") and exchanges(hidden["packets"]) == ([], 1, 0)
     compound = observe(record(*opening, (HUB, bytes.fromhex("4c005049")), (LEAF, pong)))
     assert names(compound)[0] == (HUB, "PI", "F3 with the compound flag") and exchanges(compound["packets"]) == ([], 1, 0)
+    # Another kind of ping between the two, or before the plain one.
+    blurred = observe(record(*opening, (HUB, ping), (HUB, bytes.fromhex("4c005049")), (LEAF, pong)))
+    assert exchanges(blurred["packets"]) == ([], 1, 0)
+    earlier = observe(record(*opening, (HUB, bytes.fromhex("4c005049")), (HUB, ping), (LEAF, pong)))
+    assert len(exchanges(earlier["packets"])[0]) == 1
+    assert observe(record(*opening) + [{"t": 9.0, "dir": HUB, "lost": "BrokenPipeError"}])["lost"] == 1
     # A pong before the ping, and two pings before one pong.
     assert exchanges(observe(record(*opening, (LEAF, pong), (HUB, ping)))["packets"]) == ([], 1, 1)
     assert exchanges(observe(record(*opening, (HUB, ping), (HUB, ping), (LEAF, pong)))["packets"]) == ([], 1, 0)
