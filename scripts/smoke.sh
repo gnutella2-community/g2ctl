@@ -124,6 +124,14 @@ inspect_ok "F2-PO" "08 50 4F" \
   "name_hex=504F length_octets=0 byte_order=little compound=false header_length=3 body_length=0"
 inspect_ok "F3-PO" "48 00 50 4F" \
   "name_hex=504F length_octets=1 byte_order=little compound=false header_length=4 body_length=0"
+# The session of the experimental leaf takes these for a ping and a pong. The commands
+# keep the bytes and the flag, and `packet decode` still takes four forms only.
+inspect_ok "F3-PI with the compound flag" "4C 00 50 49" \
+  "name_hex=5049 length_octets=1 byte_order=little compound=true header_length=4 body_length=0"
+inspect_ok "F2-PO with the compound flag" "0C 50 4F" \
+  "name_hex=504F length_octets=0 byte_order=little compound=true header_length=3 body_length=0"
+expect "decode, F3-PI with the compound flag" 2 "" "g2ctl: outside this experiment: the control byte has a flag set
+" packet decode "4C 00 50 49"
 
 # A body of 300 bytes, in both byte orders, built here.
 zeros="$(printf '00 %.0s' $(seq 299))"
@@ -179,6 +187,8 @@ depth=1 offset=3 name_hex=42 children=1 terminator=true payload_length=1
 depth=2 offset=6 name_hex=43 children=0 terminator=false payload_length=1
 depth=1 offset=12 name_hex=41 children=0 terminator=false payload_length=2"
 tree_ok "F3-PI" "48 00 50 49" \
+  "depth=0 offset=0 name_hex=5049 children=0 terminator=false payload_length=0"
+tree_ok "F3-PI with the compound flag" "4C 00 50 49" \
   "depth=0 offset=0 name_hex=5049 children=0 terminator=false payload_length=0"
 tree_ok "zero byte after the last child" "44 06 58 40 02 41 01 02 00" \
   "depth=0 offset=0 name_hex=58 children=1 terminator=true payload_length=0

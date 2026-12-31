@@ -97,13 +97,16 @@ pub struct Session {
     priv input_ended: bool,
     /// The bytes that the transport has not taken yet.
     priv output: Vec<u8>,
+    /// What this leaf sends once, as soon as its confirmation is out. It can be empty.
+    priv greeting: Vec<u8>,
     priv read_timer: Option<Timer>,
     priv write_timer: Option<Timer>,
 }
 
 /// Starts a session on a connection that is already open. `request` makes the
-/// first block.
-priv fn open(first: str, now: u64) -> Session {
+/// first block, and `node_information` the greeting, if the leaf has one. The greeting
+/// must leave room for a pong in the output.
+priv fn open(first: str, greeting: [u8], now: u64) -> Session {
     let s = Session {
         phase: .SendingRequest,
         now,
@@ -111,6 +114,7 @@ priv fn open(first: str, now: u64) -> Session {
         used: 0,
         input_ended: false,
         output: Vec.with_capacity(MAX_PENDING_BYTES),
+        greeting: std.slice.to_vec(greeting),
         read_timer: .None,
         write_timer: .None,
     }
@@ -212,6 +216,14 @@ priv fn step(mut s: Session) -> Step {
                 return wait(mut s)
             }
             s.phase = .Active
+            // The output is empty here, so the greeting goes out before any pong. Both
+            // have the one timer of the output, which starts again only when the
+            // transport takes a byte: a ping does not put it off, and the greeting puts a
+            // pong off by its own bytes at most.
+            if s.greeting.len() > 0 {
+                s.output.push_bytes(s.greeting)
+                s.write_timer = .Some(Timer { on: .Write, at: s.now + WRITE_MS })
+            }
             .Connected
         }
         .Active => read_packet(mut s),
@@ -271,11 +283,21 @@ priv fn look(input: [u8]) -> Look {
     if input.len() < size {
         return .Partial
     }
-    let packet: Received = match try g2ctl.packet.decode(input[0..size]) {
-        .Ok(packet) => if packet.message is .Ping { .Ping } else { .Pong },
-        .Err(_) => .Other,
+    .Whole { packet: meaning(header), size }
+}
+
+/// Reads a packet as a ping or a pong if it is empty, little-endian and has at most one
+/// length byte: the forms of `packet.decode`, and the same with the compound flag. The
+/// flag says nothing on a packet without a body (H7 of the page on packets).
+priv fn meaning(header: g2ctl.frame.Header) -> Received {
+    let form = header.form
+    if header.body_length != 0 || form.length_octets > 1 || form.byte_order is .Big {
+        return .Other
     }
-    .Whole { packet, size }
+    if std.bytes.eq(form.name, g2ctl.packet.Message.Ping.name()) {
+        return .Ping
+    }
+    if std.bytes.eq(form.name, g2ctl.packet.Message.Pong.name()) { .Pong } else { .Other }
 }
 
 priv fn read_packet(mut s: Session) -> Step {
