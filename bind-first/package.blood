@@ -1,0 +1,9 @@
+// The manifest of the bind-first experiment. It takes the place of ../loopback/package.blood
+// in the build, with the same capabilities, and keeps this directory out of the package of
+// the command line. `.Net` is wider than the experiment: it allows any address, and only
+// bound.blood and ../loopback/link.blood keep it to 127.0.0.1.
+Package {
+    name: "g2ctl-bind-first"
+    entry: "g2ctl.loopback.main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+}

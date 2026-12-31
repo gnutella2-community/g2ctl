@@ -3,5 +3,6 @@
 namespace g2ctl.loopback
 
 priv fn identity() -> g2ctl.session.Identity {
-    g2ctl.session.Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid: .None }
+    let elsewhere = g2ctl.session.Endpoint { ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), port: 6346 }
+    g2ctl.session.Identity { listen: .Some(elsewhere), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid: .None }
 }

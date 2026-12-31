@@ -1,19 +1,34 @@
 /// The one packet that the leaf sends about itself, if it has a GUID to give.
 namespace g2ctl.session
 
-/// Builds an `/LNI` with the children `GU` and `FW` and nothing else.
+/// Builds one `/LNI` without a payload: `NA` if the leaf listens, then `GU`, then `FW` if
+/// the identity says so. A leaf without a GUID sends none, and the result is empty.
 ///
-/// It is a packet for one experiment, and incomplete: the reference also requires `NA`,
-/// the address of the node (H2 of specifications/neighbour-information.md, commit
-/// 8fbcbfca). This leaf does not listen, and what `NA` holds then is an open question
-/// there. `FW` marks a node as firewalled. Nobody can reach this leaf, and a hub that logs
-/// the child shows that it read it.
-priv fn node_information(guid: [u8]) -> Vec<u8> fails { g2ctl.tree.Unwritable } {
-    g2ctl.tree.write([
-        node(0, "LNI", true, []),
-        node(1, "GU", false, guid),
-        plain(1, "FW", []),
-    ])?
+/// The reference requires `NA` and `GU` (H2 of specifications/neighbour-information.md,
+/// commit 8fbcbfca). A packet without `NA` is incomplete, and only for the ninth
+/// experiment of docs/research.md. What a node writes there when it does not listen is an
+/// open question of the reference.
+priv fn node_information(identity: Identity) -> Vec<u8> fails { g2ctl.tree.Unwritable } {
+    let .Some(guid) = identity.guid else { return [] }
+    let nodes: Vec<g2ctl.tree.Node> = [node(0, "LNI", true, [])]
+    if identity.listen is .Some(at) {
+        nodes.push(node(1, "NA", false, node_address(at, .Little)))
+    }
+    nodes.push(node(1, "GU", false, guid))
+    if identity.firewalled {
+        nodes.push(plain(1, "FW", []))
+    }
+    g2ctl.tree.write(nodes)?
+}
+
+/// An IPv4 node address: the four bytes in the order in which people write them, then the
+/// port in the byte order of the packet (H3 of specifications/data-types.md, same commit).
+priv fn node_address(at: Endpoint, order: g2ctl.frame.ByteOrder) -> Vec<u8> {
+    let low = (at.port & 0xFF).to_u8()
+    let high = (at.port >> 8u16).to_u8()
+    let bytes: Vec<u8> = std.slice.to_vec(at.ip.octets())
+    if order is .Little { bytes.push(low); bytes.push(high) } else { bytes.push(high); bytes.push(low) }
+    bytes
 }
 
 priv fn node(depth: u64, name: str, compound: bool, payload: [u8]) -> g2ctl.tree.Node {

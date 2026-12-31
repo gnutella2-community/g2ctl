@@ -7,6 +7,11 @@ namespace g2ctl.session
 
 const SOCKET_FD: i32 = 100
 const STOP_FD: i32 = 101
+const LISTENER_FD: i32 = 102
+const DATAGRAMS_FD: i32 = 103
+const VISITOR_FD: i32 = 104
+/// The port that the system picks for a listener, plus one for each attempt before it.
+const PICKED_PORT: u16 = 40001
 
 /// A test fails after this many waits, so an adapter that spins does not hang it.
 const MOST_WAITS: u64 = 30000
@@ -14,7 +19,16 @@ const MOST_WAITS: u64 = 30000
 /// What an attempt to connect gives at once.
 @derive(Copy, Eq) enum Dial { InProgress, Connected, Fails }
 
-enum Act { Send { bytes: Vec<u8> }, Close, Reset }
+enum Act {
+    Send { bytes: Vec<u8> },
+    Close,
+    Reset,
+    /// Somebody connects to the listener of the leaf, sends bytes, and ends them.
+    Visit,
+    VisitSends { bytes: Vec<u8> },
+    VisitEnds,
+    Datagram { bytes: Vec<u8> },
+}
 
 /// The hub does this so many milliseconds after it has received so many bytes, and
 /// after the cue before it.
@@ -43,7 +57,18 @@ struct World {
     stop_at: Option<u64> = .None,
     /// Reads that fail once with an interruption.
     interrupted_reads: u64 = 0,
+    /// The errors of the first attempts to open each of the two sockets. Zero is none.
+    listen_errors: Vec<i32> = [],
+    bind_errors: Vec<i32> = [],
 
+    /// What the adapter asked of its sockets, in order, apart from reads and writes.
+    calls: Vec<str> = [],
+    listens: u64 = 0,
+    binds: u64 = 0,
+    visits: u64 = 0,
+    visitor_inbox: Vec<u8> = [],
+    visitor_ended: bool = false,
+    datagrams: Vec<Vec<u8>> = [],
     now_ns: u64 = 0,
     next_cue: u64 = 0,
     cue_at: Option<u64> = .None,
@@ -63,7 +88,10 @@ struct World {
     address: str = "",
 }
 
-@derive(Copy) struct Woke { readable: bool, writable: bool, error: bool, stop: bool }
+@derive(Copy) struct Woke { readable: bool, writable: bool, error: bool, stop: bool, listener: bool = false, visitor: bool = false, datagrams: bool = false }
+
+/// What the adapter waits for on each socket.
+@derive(Copy) struct Wanted { session: std.sys.Interest, listener: bool, visitor: bool, datagrams: bool }
 
 /// What a test looks at afterwards.
 struct Seen {
@@ -74,6 +102,7 @@ struct Seen {
     sockets_closed: u64,
     queues_closed: u64,
     address: str,
+    calls: Vec<str>,
 }
 
 fn world_ms(w: World) -> u64 { w.now_ns / 1000000 }
@@ -94,6 +123,10 @@ fn play(mut w: World) {
             .Send { bytes } => w.inbox.push_bytes(bytes),
             .Close => { w.closed = true }
             .Reset => { w.reset = true }
+            .Visit => { w.visits += 1 }
+            .VisitSends { bytes } => w.visitor_inbox.push_bytes(bytes),
+            .VisitEnds => { w.visitor_ended = true }
+            .Datagram { bytes } => w.datagrams.push(bytes.clone()),
         }
         w.next_cue += 1
         w.cue_at = .None
@@ -104,7 +137,8 @@ fn is_open(w: World) -> bool { w.opens_at is .Some(at) && world_ms(w) >= at }
 
 fn has_room(w: World) -> bool { w.room > 0 || (w.drains_at is .Some(at) && world_ms(w) >= at) }
 
-fn look_at(w: World, interest: std.sys.Interest) -> Woke {
+fn look_at(w: World, wanted: Wanted) -> Woke {
+    let interest = wanted.session
     let read = interest.contains(.Readable)
     let write = interest.contains(.Writable)
     let open = is_open(w)
@@ -115,6 +149,9 @@ fn look_at(w: World, interest: std.sys.Interest) -> Woke {
         writable: error || (open && write && has_room(w)),
         error,
         stop: w.stop_at is .Some(at) && world_ms(w) >= at,
+        listener: wanted.listener && w.visits > 0,
+        visitor: wanted.visitor && (w.visitor_inbox.len() > 0 || w.visitor_ended),
+        datagrams: wanted.datagrams && w.datagrams.len() > 0,
     }
 }
 
@@ -126,7 +163,7 @@ fn sooner(best: Option<u64>, other: Option<u64>, now: u64) -> Option<u64> {
 
 /// Moves the clock to the next event or to the end of the wait. A wait that nothing
 /// can end fails.
-fn wait_in(mut w: World, interest: std.sys.Interest, timeout_ns: Option<u64>) -> Result<Woke, i32> {
+fn wait_in(mut w: World, wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> {
     w.waits += 1
     if w.waits > MOST_WAITS {
         return .Err(std.os.EIO)
@@ -140,13 +177,13 @@ fn wait_in(mut w: World, interest: std.sys.Interest, timeout_ns: Option<u64>) ->
     let limit: Option<u64> = if timeout_ns is .Some(ns) { .Some(w.now_ns + ns) } else { .None }
     loop {
         play(mut w)
-        let woke = look_at(w, interest)
-        if woke.readable || woke.writable || woke.stop {
+        let woke = look_at(w, wanted)
+        if woke.readable || woke.writable || woke.stop || woke.listener || woke.visitor || woke.datagrams {
             if w.late_by > 0 && world_ms(w) >= w.late_after {
                 w.now_ns += w.late_by * 1000000
                 w.late_by = 0
                 play(mut w)
-                return .Ok(look_at(w, interest))
+                return .Ok(look_at(w, wanted))
             }
             return .Ok(woke)
         }
@@ -210,14 +247,62 @@ fn read_in(mut w: World, most: u64) -> Result<Vec<u8>, i32> {
     .Ok(bytes)
 }
 
+/// Opens the listener at this port, or at one that the world picks for zero.
+fn listen_in(mut w: World, port: u16) -> Result<(), i32> {
+    let code = if w.listens < w.listen_errors.len() { w.listen_errors[w.listens] } else { 0 }
+    w.listens += 1
+    w.calls.push("listen 127.0.0.1:${port}")
+    if code == 0 { .Ok(()) } else { .Err(code) }
+}
+
+fn bind_in(mut w: World, address: str) -> Result<(), i32> {
+    let code = if w.binds < w.bind_errors.len() { w.bind_errors[w.binds] } else { 0 }
+    w.binds += 1
+    w.calls.push("bind ${address}")
+    if code == 0 { .Ok(()) } else { .Err(code) }
+}
+
+fn accept_in(mut w: World) -> Result<(), i32> {
+    if w.visits == 0 { return .Err(std.os.EAGAIN) }
+    w.visits -= 1
+    w.calls.push("accept")
+    .Ok(())
+}
+
+fn read_visitor_in(mut w: World, most: u64) -> Result<Vec<u8>, i32> {
+    if w.visitor_inbox.len() == 0 {
+        return if w.visitor_ended { .Ok([]) } else { .Err(std.os.EAGAIN) }
+    }
+    let count = std.num.min(w.visitor_inbox.len(), most)
+    let bytes = w.visitor_inbox.slice(0, count)
+    w.visitor_inbox.consume(count)
+    .Ok(bytes)
+}
+
+/// Gives the next datagram. One that is too long is lost, as on Linux.
+fn datagram_in(mut w: World, most: u64) -> Result<Vec<u8>, i32> {
+    let bytes = w.datagrams.remove(0) catch { std.NotFound { .. } => return .Err(std.os.EAGAIN) }
+    if bytes.len() > most { .Err(std.os.EMSGSIZE) } else { .Ok(bytes) }
+}
+
+fn name_of(fd: i32) -> str {
+    if fd == LISTENER_FD { "listener" } else if fd == DATAGRAMS_FD { "datagrams" } else if fd == VISITOR_FD { "visitor" } else { "session" }
+}
+
 shareable service Wire {
     fn now_ns() -> u64;
     fn dial(address: str) -> Dial;
     fn finish() -> bool;
-    fn wait(interest: std.sys.Interest, timeout_ns: Option<u64>) -> Result<Woke, i32>;
+    fn listen(port: u16) -> Result<(), i32>;
+    fn picked() -> u16;
+    fn bind(address: str) -> Result<(), i32>;
+    fn accept() -> Result<(), i32>;
+    fn read_visitor(most: u64) -> Result<Vec<u8>, i32>;
+    fn datagram(most: u64) -> Result<Vec<u8>, i32>;
+    fn wait(wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32>;
     fn write(bytes: Vec<u8>) -> Result<u64, i32>;
     fn read(most: u64) -> Result<Vec<u8>, i32>;
-    fn count_closed(socket: bool) -> ();
+    fn count_closed(fd: Option<i32>) -> ();
     fn seen() -> Seen;
 }
 
@@ -230,12 +315,29 @@ layer WireOf(move world: World): Wire {
     fn dial(address: str) -> Dial {
         std.sync.Shared.with_mutex<World, Dial>(state, |mut w: World| -> Dial {
             w.address = address.clone()
+            w.calls.push("connect ${address}")
             w.dial
         })
     }
     fn finish() -> bool { std.sync.Shared.with_mutex<World, bool>(state, |mut w: World| -> bool { !w.refuses }) }
-    fn wait(interest: std.sys.Interest, timeout_ns: Option<u64>) -> Result<Woke, i32> {
-        std.sync.Shared.with_mutex<World, Result<Woke, i32>>(state, |mut w: World| -> Result<Woke, i32> { wait_in(mut w, interest, timeout_ns) })
+    fn listen(port: u16) -> Result<(), i32> {
+        std.sync.Shared.with_mutex<World, Result<(), i32>>(state, |mut w: World| -> Result<(), i32> { listen_in(mut w, port) })
+    }
+    fn picked() -> u16 { std.sync.Shared.with_mutex<World, u16>(state, |mut w: World| -> u16 { PICKED_PORT + w.listens.to_u16() - 1 }) }
+    fn bind(address: str) -> Result<(), i32> {
+        std.sync.Shared.with_mutex<World, Result<(), i32>>(state, |mut w: World| -> Result<(), i32> { bind_in(mut w, address) })
+    }
+    fn accept() -> Result<(), i32> {
+        std.sync.Shared.with_mutex<World, Result<(), i32>>(state, |mut w: World| -> Result<(), i32> { accept_in(mut w) })
+    }
+    fn read_visitor(most: u64) -> Result<Vec<u8>, i32> {
+        std.sync.Shared.with_mutex<World, Result<Vec<u8>, i32>>(state, |mut w: World| -> Result<Vec<u8>, i32> { read_visitor_in(mut w, most) })
+    }
+    fn datagram(most: u64) -> Result<Vec<u8>, i32> {
+        std.sync.Shared.with_mutex<World, Result<Vec<u8>, i32>>(state, |mut w: World| -> Result<Vec<u8>, i32> { datagram_in(mut w, most) })
+    }
+    fn wait(wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> {
+        std.sync.Shared.with_mutex<World, Result<Woke, i32>>(state, |mut w: World| -> Result<Woke, i32> { wait_in(mut w, wanted, timeout_ns) })
     }
     fn write(bytes: Vec<u8>) -> Result<u64, i32> {
         std.sync.Shared.with_mutex<World, Result<u64, i32>>(state, |mut w: World| -> Result<u64, i32> { write_in(mut w, bytes) })
@@ -243,14 +345,19 @@ layer WireOf(move world: World): Wire {
     fn read(most: u64) -> Result<Vec<u8>, i32> {
         std.sync.Shared.with_mutex<World, Result<Vec<u8>, i32>>(state, |mut w: World| -> Result<Vec<u8>, i32> { read_in(mut w, most) })
     }
-    fn count_closed(socket: bool) -> () {
+    fn count_closed(fd: Option<i32>) -> () {
         std.sync.Shared.with_mutex<World, ()>(state, |mut w: World| {
-            if socket { w.sockets_closed += 1 } else { w.queues_closed += 1 }
+            if fd is .Some(raw) {
+                w.sockets_closed += 1
+                w.calls.push("close ${name_of(raw)}")
+            } else {
+                w.queues_closed += 1
+            }
         })
     }
     fn seen() -> Seen {
         std.sync.Shared.with_mutex<World, Seen>(state, |mut w: World| -> Seen {
-            Seen { got: w.got.clone(), now: world_ms(w), waits: w.waits, left_when_full: w.left_when_full, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: w.address.clone() }
+            Seen { got: w.got.clone(), now: world_ms(w), waits: w.waits, left_when_full: w.left_when_full, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: w.address.clone(), calls: w.calls.clone() }
         })
     }
 }
@@ -275,8 +382,13 @@ layer WirePoll: std.sys.Poll needs { Wire } {
         provide { std.sys.Poll.Test } { std.sys.Poll.deregister(mut p, fd)? }
     }
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
-        let interest = std.sys.test_poll_interest(p, SOCKET_FD) ?? std.sys.Interest.empty()
-        let woke = match Wire.wait(interest, timeout_ns) {
+        let wanted = Wanted {
+            session: std.sys.test_poll_interest(p, SOCKET_FD) ?? std.sys.Interest.empty(),
+            listener: std.sys.test_poll_interest(p, LISTENER_FD) is .Some(_),
+            visitor: std.sys.test_poll_interest(p, VISITOR_FD) is .Some(_),
+            datagrams: std.sys.test_poll_interest(p, DATAGRAMS_FD) is .Some(_),
+        }
+        let woke = match Wire.wait(wanted, timeout_ns) {
             .Ok(woke) => woke,
             .Err(code) => fail std.sys.io_of(code, "wait"),
         }
@@ -286,10 +398,13 @@ layer WirePoll: std.sys.Poll needs { Wire } {
         if woke.error { ready = ready.with(.Failed) }
         if !ready.is_empty() { std.sys.test_poll_ready(mut p, SOCKET_FD, ready)? }
         if woke.stop { std.sys.test_poll_ready(mut p, STOP_FD, std.sys.ReadySet.of(.Readable))? }
+        if woke.listener { std.sys.test_poll_ready(mut p, LISTENER_FD, std.sys.ReadySet.of(.Readable))? }
+        if woke.visitor { std.sys.test_poll_ready(mut p, VISITOR_FD, std.sys.ReadySet.of(.Readable))? }
+        if woke.datagrams { std.sys.test_poll_ready(mut p, DATAGRAMS_FD, std.sys.ReadySet.of(.Readable))? }
         provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
     }
     fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
-        Wire.count_closed(false)
+        Wire.count_closed(.None)
         provide { std.sys.Poll.Test } { std.sys.Poll.close(mut p)? }
     }
 }
@@ -315,31 +430,57 @@ layer WireNet: std.sys.Net needs { Wire } {
             .Err(code) => fail std.sys.io_of(code, ""),
         }
     }
-    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        match Wire.read(max_bytes) {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let read = if fd.borrow().raw_fd() == VISITOR_FD { Wire.read_visitor(max_bytes) } else { Wire.read(max_bytes) }
+        match read {
             .Ok(bytes) => { into.push_bytes(bytes); bytes.len() }
             .Err(code) => fail std.sys.io_of(code, ""),
         }
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let _ = std.os.into_raw(move fd)
-        Wire.count_closed(true)
+        Wire.count_closed(.Some(std.os.into_raw(move fd)))
     }
 
-    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
-    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    /// Any address but 127.0.0.1, and any option that could hide a conflict, is no part of
+    /// the script.
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        let .V4 { ip, port } = addr else { fail unused() }
+        if ip != std.sys.Ipv4Addr.LOCALHOST || options.reuse_addr || options.reuse_port { fail unused() }
+        if Wire.listen(port) is .Err(code) { fail std.sys.io_of(code, "") }
+        std.os.from_raw(LISTENER_FD)
+    }
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if family != .V4 || kind != .Datagram { fail unused() }
+        std.os.from_raw(DATAGRAMS_FD)
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() != DATAGRAMS_FD { fail unused() }
+        if Wire.bind(addr.text()) is .Err(code) { fail std.sys.io_of(code, "") }
+    }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { Wire.picked() }
+    fn set_nonblocking(_fd: std.os.Fd, on: bool) fails { std.sys.IoError } { if !on { fail unused() } }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if listener.borrow().raw_fd() != LISTENER_FD { fail unused() }
+        if Wire.accept() is .Err(code) { fail std.sys.io_of(code, "") }
+        std.os.from_raw(VISITOR_FD)
+    }
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        match Wire.datagram(max) {
+            .Ok(bytes) => {
+                into.push_bytes(bytes)
+                std.sys.DatagramInfo { addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 1 }, len: bytes.len() }
+            }
+            .Err(code) => fail std.sys.io_of(code, ""),
+        }
+    }
+
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
-    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
     fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
-    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { fail unused() }
-    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail unused() }
     fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail unused() }
     fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail unused() }
     fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { fail unused() }
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unused() }
     fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
-    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail unused() }
     fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
-    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unused() }
 }

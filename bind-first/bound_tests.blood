@@ -1,0 +1,203 @@
+/// Tests of the two sockets of a leaf that listens, with the scripted ones of
+/// ../loopback/wire_tests.blood. The script takes no address but 127.0.0.1, and writes down the order
+/// of the calls.
+namespace g2ctl.session
+
+const PICKED_REQUEST: str = "GNUTELLA CONNECT/0.6\r\nListen-IP: 127.0.0.1:40001\r\nRemote-IP: 127.0.0.1\r\nUser-Agent: ExampleLeaf 1.0\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+/// Port 40001 is 0x9C41.
+const PICKED_LNI: [u8; 35] = [
+    0x54, 0x1E, 'L', 'N', 'I',
+    0x48, 0x06, 'N', 'A', 127, 0, 0, 1, 0x41, 0x9C,
+    0x48, 0x10, 'G', 'U', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+]
+
+struct RanBound { bound: Result<Bound, NotBound>, seen: Seen }
+
+/// Runs a leaf that listens on this port, or on one that the script picks for zero.
+fn play_bound(listen_port: u16, move world: World) -> RanBound fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    provide { WireOf(move world), WireClock, WirePoll, WireNet } {
+        let about = Identity { listen: .None, remote_ip: "127.0.0.1", user_agent: "ExampleLeaf 1.0", guid: .Some(GUID) }
+        let bound: Result<Bound, NotBound> = try { .Ok(run_bound(4242, listen_port, STOP_FD, move about)?) } catch { NotBound { on, reason, tries } => .Err(NotBound { on, reason, tries }), _ => ? }
+        RanBound { bound, seen: Wire.seen() }
+    }
+}
+
+/// The bytes at the hub when the leaf has said all that it says by itself.
+fn announced() -> u64 { PICKED_REQUEST.len() + CONFIRMED.len() + PICKED_LNI.len() }
+
+fn told(pongs: u64) -> Vec<u8> {
+    joined(joined(joined(PICKED_REQUEST, CONFIRMED), PICKED_LNI), times(pongs, PONG))
+}
+
+test "both sockets are open before the leaf connects, and close after the session" {
+    let ran = play_bound(0, World { cues: [send(PICKED_REQUEST.len(), 0, ANSWER), send(announced(), 0, PING), close(announced() + PONG.len(), 0)] })?
+    std.test.assert_eq("calls", ran.seen.calls, [
+        "listen 127.0.0.1:0", "bind 127.0.0.1:40001", "connect 127.0.0.1:4242",
+        "close session", "close datagrams", "close listener",
+    ])
+    std.test.assert_eq("bytes at the hub", ran.seen.got, told(1))
+    let .Ok(bound) = ran.bound else { assert false }
+    assert bound.endpoint == Endpoint { ip: std.sys.Ipv4Addr.LOCALHOST, port: 40001 } && bound.tries == 1
+    std.test.assert_eq("outcome", bound.report.outcome, over(.Closed, 0, 0))
+}
+
+// Attempts that fail.
+
+fn check_unbound(ran: RanBound, want: NotBound, calls: Vec<str>) needs { std.test.Asserts } {
+    assert ran.bound is .Err(got) && got == want
+    std.test.assert_eq("calls", ran.seen.calls, calls)
+    std.test.assert_eq("bytes at the hub", ran.seen.got.len(), 0)
+}
+
+test "a UDP port that is taken closes the listener, and nothing connects" {
+    let ran = play_bound(5000, World { bind_errors: [std.os.EADDRINUSE] })?
+    let want = NotBound { on: .Udp, reason: .Other { code: std.os.EADDRINUSE }, tries: 1 }
+    check_unbound(ran, want, ["listen 127.0.0.1:5000", "bind 127.0.0.1:40001", "close datagrams", "close listener"])
+}
+
+test "a TCP port that is taken opens nothing, and nothing connects" {
+    for port in [0u16, 5000] {
+        let ran = play_bound(port, World { listen_errors: [std.os.EADDRINUSE] })?
+        check_unbound(ran, NotBound { on: .Tcp, reason: .Other { code: std.os.EADDRINUSE }, tries: 1 }, ["listen 127.0.0.1:${port}"])
+    }
+}
+
+test "a taken UDP port is worth four tries in all when the system picks the port" {
+    let taken = std.os.EADDRINUSE
+    let third = play_bound(0, World { bind_errors: [taken, taken] })?
+    std.test.assert_eq("calls", third.seen.calls, [
+        "listen 127.0.0.1:0", "bind 127.0.0.1:40001", "close datagrams", "close listener",
+        "listen 127.0.0.1:0", "bind 127.0.0.1:40002", "close datagrams", "close listener",
+        "listen 127.0.0.1:0", "bind 127.0.0.1:40003", "connect 127.0.0.1:4242",
+        "close session", "close datagrams", "close listener",
+    ])
+    assert third.bound is .Ok(bound) && bound.tries == 3 && bound.endpoint.port == 40003
+    let never = play_bound(0, World { bind_errors: [taken, taken, taken, taken] })?
+    assert never.bound is .Err(got) && got == NotBound { on: .Udp, reason: .Other { code: taken }, tries: 4 }
+    std.test.assert_eq("sockets closed", never.seen.sockets_closed, 8)
+    std.test.assert_eq("address", never.seen.address, "")
+}
+
+test "another error of the UDP socket is not tried again" {
+    let ran = play_bound(0, World { bind_errors: [std.os.EACCES] })?
+    check_unbound(ran, NotBound { on: .Udp, reason: .Denied, tries: 1 }, ["listen 127.0.0.1:0", "bind 127.0.0.1:40001", "close datagrams", "close listener"])
+}
+
+// Sessions that end early. Each closes both sockets, and none says where the leaf is after
+// a refusal.
+
+fn check_released(ran: RanBound, outcome: Outcome, got: [u8]) needs { std.test.Asserts } {
+    assert ran.bound is .Ok(bound) && bound.report.outcome == outcome
+    std.test.assert_eq("bytes at the hub", ran.seen.got, std.slice.to_vec(got))
+    let calls = ran.seen.calls
+    std.test.assert_eq("last calls", calls[calls.len() - 2..calls.len()].to_vec(), ["close datagrams", "close listener"])
+}
+
+test "a refusal, an early end, silence, a broken connection and a stop close both sockets" {
+    let size = PICKED_REQUEST.len()
+    check_released(play_bound(0, World { cues: [send(size, 0, "GNUTELLA/0.6 503 Full\r\n\r\n")] })?, over(.Refused { code: 503 }, 0, 0), PICKED_REQUEST)
+    check_released(play_bound(0, World { cues: [close(size, 0)] })?, over(.CutShort, 0, 0), PICKED_REQUEST)
+    check_released(play_bound(0, World {})?, over(.TimedOut { on: .Answer }, 0, 0), PICKED_REQUEST)
+    check_released(play_bound(0, World { cues: [send(size, 0, ANSWER), Cue { after: announced(), delay: 0, act: .Reset }] })?, over(.Failed, 0, 0), told(0))
+    check_released(play_bound(0, World { cues: [send(size, 0, ANSWER)], stop_at: .Some(3000) })?, over(.Cancelled, 0, 0), told(0))
+}
+
+test "a hub that cannot be reached closes both sockets" {
+    check_released(play_bound(0, World { refuses: true })?, .NotConnected { reason: .Other { code: std.os.ECONNREFUSED } }, "")
+    check_released(play_bound(0, World { dial: .Fails })?, .NotConnected { reason: .Other { code: std.os.ENETUNREACH } }, "")
+    check_released(play_bound(0, World { opens_at: .None })?, .ConnectTimedOut, "")
+}
+
+// What comes to the two sockets.
+
+/// Something comes to a socket of the leaf, so long after the cue before it.
+fn comes(delay: u64, move act: Act) -> Cue { Cue { after: 0, delay, act } }
+
+/// A session with a ping before and a ping after these cues.
+fn around(move middle: Vec<Cue>) -> World {
+    let before = announced() + PONG.len()
+    let cues: Vec<Cue> = [send(PICKED_REQUEST.len(), 0, ANSWER), send(announced(), 0, [0x4C, 0x00, 0x50, 0x49])]
+    for cue in middle { cues.push(Cue { after: before, delay: cue.delay, act: cue.act.clone() }) }
+    cues.push(send(before, 10, PING))
+    cues.push(close(before + PONG.len(), 0))
+    World { cues }
+}
+
+/// Checks that the session went as if nothing had come, and returns both checks.
+fn check_probes(ran: RanBound, visit: Probe, datagram: Probe) needs { std.test.Asserts } {
+    std.test.assert_eq("bytes at the hub", ran.seen.got, told(2))
+    let .Ok(bound) = ran.bound else { assert false }
+    std.test.assert_eq("outcome", bound.report.outcome, over(.Closed, 0, 0))
+    std.test.assert_eq("pings", bound.report.pings, 2)
+    std.test.assert_eq("others", bound.report.others, 0)
+    std.test.assert_eq("visit", bound.visit, visit)
+    std.test.assert_eq("datagram", bound.datagram, datagram)
+}
+
+fn whole(bytes: [u8]) -> Probe { .Whole { bytes: std.slice.to_vec(bytes) } }
+
+test "a connection and a datagram are taken in either order, and the session goes on" {
+    let visit: Vec<Cue> = [comes(5, .Visit), comes(5, .VisitSends { bytes: std.slice.to_vec("tcp ") }), comes(5, .VisitSends { bytes: std.slice.to_vec("one") }), comes(5, .VisitEnds)]
+    let datagram: Cue = comes(5, .Datagram { bytes: std.slice.to_vec("udp one") })
+    let tcp_first = visit.clone()
+    tcp_first.push(datagram.clone())
+    let udp_first: Vec<Cue> = [datagram]
+    for cue in visit { udp_first.push(cue.clone()) }
+    for cues in [tcp_first, udp_first] {
+        let ran = play_bound(0, around(cues.clone()))?
+        check_probes(ran, whole("tcp one"), whole("udp one"))
+        std.test.assert_eq("calls after the connect", ran.seen.calls[3..8].to_vec(), ["accept", "close visitor", "close session", "close datagrams", "close listener"])
+    }
+}
+
+test "a check of 64 bytes is whole, and one of 65 is too long" {
+    for size in [0u64, 64, 65] {
+        let bytes: Vec<u8> = Vec.filled(size, 'x')
+        let ran = play_bound(0, around([comes(5, .Visit), comes(0, .VisitSends { bytes: bytes.clone() }), comes(0, .VisitEnds), comes(5, .Datagram { bytes: bytes.clone() })]))?
+        let want: Probe = if size > 64 { .TooLong } else { whole(bytes) }
+        check_probes(ran, want, want)
+    }
+}
+
+test "only the first connection and the first datagram are taken, and the rest costs no waits" {
+    let ran = play_bound(0, around([
+        comes(5, .Visit), comes(0, .Visit), comes(5, .VisitEnds), comes(5, .Visit),
+        comes(5, .Datagram { bytes: std.slice.to_vec("one") }), comes(5, .Datagram { bytes: std.slice.to_vec("two") }),
+    ]))?
+    check_probes(ran, whole(""), whole("one"))
+    std.test.assert_eq("calls after the connect", ran.seen.calls[3..6].to_vec(), ["accept", "close visitor", "close session"])
+    assert ran.seen.waits < 20
+}
+
+test "a connection that does not end has five seconds, and the session goes on" {
+    let ran = play_bound(0, World { cues: [
+        send(PICKED_REQUEST.len(), 0, ANSWER), send(announced(), 0, PING),
+        Cue { after: announced() + PONG.len(), delay: 0, act: .Visit }, Cue { after: 0, delay: 100, act: .VisitSends { bytes: std.slice.to_vec("half") } },
+        send(0, 4899, PING), send(0, 1000, PING), close(announced() + 3 * PONG.len(), 0),
+    ] })?
+    std.test.assert_eq("bytes at the hub", ran.seen.got, told(3))
+    assert ran.bound is .Ok(bound) && bound.visit == .TimedOut && bound.datagram == .Nothing && bound.report.outcome == over(.Closed, 0, 0)
+    std.test.assert_eq("calls after the connect", ran.seen.calls[3..5].to_vec(), ["accept", "close visitor"])
+    assert ran.seen.waits < 20
+}
+
+test "a stop while a connection is open closes all four sockets" {
+    let ran = play_bound(0, World { cues: [send(PICKED_REQUEST.len(), 0, ANSWER), Cue { after: announced(), delay: 0, act: .Visit }], stop_at: .Some(1000) })?
+    assert ran.bound is .Ok(bound) && bound.visit == .Open && bound.report.outcome == over(.Cancelled, 0, 0)
+    std.test.assert_eq("calls after the connect", ran.seen.calls[3..8].to_vec(), ["accept", "close session", "close visitor", "close datagrams", "close listener"])
+}
+
+test "checks that never come are missing, and the end of the session does not say so" {
+    check_probes(play_bound(0, around([]))?, .Nothing, .Nothing)
+}
+
+test "a connection that comes before the leaf has reached the hub is taken after that" {
+    let ran = play_bound(0, World { cues: [
+        Cue { after: 0, delay: 0, act: .Visit }, Cue { after: 0, delay: 0, act: .VisitEnds },
+        send(PICKED_REQUEST.len(), 0, ANSWER), close(announced(), 0),
+    ], opens_at: .Some(100) })?
+    assert ran.bound is .Ok(bound) && bound.visit == whole("") && bound.report.outcome == over(.Closed, 0, 0)
+    std.test.assert_eq("third and fourth call", ran.seen.calls[2..4].to_vec(), ["connect 127.0.0.1:4242", "accept"])
+    let never = play_bound(0, World { cues: [Cue { after: 0, delay: 0, act: .Visit }], opens_at: .None })?
+    std.test.assert_eq("calls without a hub", never.seen.calls[2..4].to_vec(), ["connect 127.0.0.1:4242", "close session"])
+}

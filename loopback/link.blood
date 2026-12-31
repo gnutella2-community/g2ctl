@@ -15,6 +15,9 @@ const READ_BYTES: u64 = MAX_PACKET_BYTES
 
 const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
 const STOP: std.sys.Token = std.sys.Token { raw: 2 }
+const LISTENER: std.sys.Token = std.sys.Token { raw: 3 }
+const VISITOR: std.sys.Token = std.sys.Token { raw: 4 }
+const DATAGRAMS: std.sys.Token = std.sys.Token { raw: 5 }
 
 /// How the attempt ended.
 @derive(Copy, Eq, Show) pub enum Outcome {
@@ -51,7 +54,14 @@ struct Link {
 }
 
 /// What a wait found. With all of them false, only time has passed.
-@derive(Copy) struct Ready { stop: bool, readable: bool, writable: bool }
+@derive(Copy) struct Ready {
+    stop: bool = false,
+    readable: bool = false,
+    writable: bool = false,
+    listener: bool = false,
+    visitor: bool = false,
+    datagrams: bool = false,
+}
 
 struct Waiter {
     poller: std.sys.Poller,
@@ -63,15 +73,13 @@ struct Waiter {
 
 /// Opens a connection to 127.0.0.1 and runs one session on it to its end. No other
 /// address is possible here. The session stops when the descriptor `stop` can be
-/// read, or its other end closes.
-pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+/// read, or its other end closes. While it runs, what comes to `door` is taken too.
+/// The door stays open, and is the caller's to close.
+pub fn run(port: u16, stop: i32, identity: Identity, mut door: Door) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let first = request(identity)?
-    let greeting: Vec<u8> = []
-    if identity.guid is .Some(guid) {
-        greeting = node_information(guid)?
-    }
+    let greeting = node_information(identity)?
     let report = Report { outcome: .ConnectTimedOut, connected: 0, pings: 0, pongs: 0, others: 0, held: 0, waits: 0 }
-    let w = Waiter { poller: std.sys.Poll.open()?, events: Vec.with_capacity(2), start: std.sys.Clock.now(), waits: 0 }
+    let w = Waiter { poller: std.sys.Poll.open()?, events: Vec.with_capacity(5), start: std.sys.Clock.now(), waits: 0 }
     defer { let _ = try std.sys.Poll.close(mut w.poller) }
     std.sys.Poll.register(mut w.poller, stop, STOP, std.sys.Interest.of(.Readable))?
 
@@ -99,6 +107,7 @@ pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.N
         input_ended: false,
         report,
     }
+    watch(door, mut w)?
     let interest = std.sys.Interest.of(.Writable)
     loop {
         let wanted = wants(link)
@@ -106,7 +115,8 @@ pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.N
             std.sys.Poll.modify_fd(mut w.poller, fd.borrow(), SOCKET, wanted)?
             interest = wanted
         }
-        let ready = wait_until(mut w, deadline(link.session))?
+        let ready = wait_until(mut w, sooner_of(deadline(link.session), visit_deadline(door)))?
+        if !ready.stop { serve(mut door, mut w, ready)? }
         if turn(mut link, w, fd, ready) is .Some(end) {
             link.report.outcome = .Over { end }
             link.report.held = link.chunk.len()
@@ -159,16 +169,28 @@ priv fn wait_until(mut w: Waiter, at_ms: Option<u64>) -> Ready needs { std.sys.P
     }
     w.waits += 1
     let _ = std.sys.Poll.wait(mut w.poller, mut w.events, timeout)?
-    let ready = Ready { stop: false, readable: false, writable: false }
+    let ready = Ready {}
     for event in w.events {
         if event.token == STOP {
             ready.stop = true
+        } else if event.token == LISTENER {
+            ready.listener = true
+        } else if event.token == VISITOR {
+            ready.visitor = true
+        } else if event.token == DATAGRAMS {
+            ready.datagrams = true
         } else {
             ready.readable = ready.readable || event.readable
             ready.writable = ready.writable || event.writable
         }
     }
     ready
+}
+
+priv fn sooner_of(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(first) = a else { return b }
+    let .Some(second) = b else { return a }
+    .Some(std.num.min(first, second))
 }
 
 priv fn now_ms(w: Waiter) -> u64 needs { std.sys.Clock } {

@@ -8,5 +8,5 @@ namespace g2ctl.loopback
 const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
 
 priv fn identity() -> g2ctl.session.Identity {
-    g2ctl.session.Identity { listen_ip: .None, remote_ip: "127.0.0.1", user_agent: "g2ctl (alpha, unreleased)", guid: .Some(GUID) }
+    g2ctl.session.Identity { listen: .None, remote_ip: "127.0.0.1", user_agent: "g2ctl (alpha, unreleased)", guid: .Some(GUID), firewalled: true }
 }

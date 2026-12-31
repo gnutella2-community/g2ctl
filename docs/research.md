@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Nine experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c) and the [children of the `/LNI`](#ninth-experiment) (M7b). The results of the first six are synthetic only. The last three are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Ten experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b) and the [address of a leaf that listens](#tenth-experiment) (M7c). The results of the first six and of the tenth are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -691,7 +691,7 @@ It is the leaf of the sixth experiment, with the same session, adapter, capabili
 
 The wiki says that `Listen-IP` should be there (H2 of the page on opening a connection). Two of the inspected clients also leave it out when they have no address to give (W1, W9). The leaf offers no compression, and it still refuses an answer that announces one.
 
-[`loopback/identity.blood`](../loopback/identity.blood) and [`interop/identity.blood`](../interop/identity.blood) hold the two sets of values, and [`scripts/build-leaf.sh`](../scripts/build-leaf.sh) builds the leaf with one of them. The address and the port argument are those of the sixth experiment.
+[`loopback/identity.blood`](../loopback/identity.blood) and [`interop/identity.blood`](../interop/identity.blood) hold the two sets of values of these experiments, and [`scripts/build-leaf.sh`](../scripts/build-leaf.sh) builds the leaf with one of them. The address and the port argument are those of the sixth experiment.
 
 ### The laboratory
 
@@ -823,7 +823,7 @@ Both checks close with the same text, "lack of traffic", so the log does not say
 
 **B, the ping.** The session reads the meaning of a packet from its header: name `PI` or `PO`, no body, at most one length byte, little-endian. The compound flag does not count. Other flags, wider length fields and packets with a body are what they were. The commands do not change: `packet decode` still takes four forms, and `packet inspect` and `packet tree` give the same bytes back, with the flag.
 
-**C, the `/LNI`.** A leaf with a GUID in its identity sends one `/LNI` as soon as the transport has taken the last byte of the confirmation. The packet waits in the same output as the pongs and before them, so no packet can cut another. The output has one timer, which starts again only when the transport takes a byte. A ping does not move it, and the greeting delays a pong by its 25 bytes at most. Only [`interop/identity.blood`](../interop/identity.blood) has a GUID, an invented one.
+**C, the `/LNI`.** A leaf with a GUID in its identity sends one `/LNI` as soon as the transport has taken the last byte of the confirmation. The packet waits in the same output as the pongs and before them, so no packet can cut another. The output has one timer, which starts again only when the transport takes a byte. A ping does not move it, and the greeting delays a pong by its 25 bytes at most. Of the two leaves so far, only the one of [`interop/identity.blood`](../interop/identity.blood) has a GUID, an invented one.
 
 **The packet is incomplete, and only for this experiment.** It has the child `GU` and no `NA`. The leaf does not listen, and the reference has no form of the node address for that. A temporary port, the port of the relay or an invented one would say something false. So the result can say how this release treats this packet, and not that the packet is a good `/LNI`.
 
@@ -1017,6 +1017,113 @@ The two leaves of the runs were built before these commits were written. The com
 - Neither `/LNI` is a model for one: both lack `NA`, and K lacks `GU` too.
 - A session longer than the window was not seen.
 
+## Tenth experiment
+
+**Question.** Can a leaf in Blood 0.0.26 open a TCP listener and a UDP socket on one port of `127.0.0.1` before it connects to a test hub, say exactly that address in `Listen-IP` and in `/LNI/NA`, and release both sockets on every way out?
+
+The leaves of the earlier experiments never listened. This one opens its sockets first. Everything runs between processes of this project on one computer. The maintainer agreed to a TCP listener, a UDP socket, one connection and one datagram between them, on `127.0.0.1` only.
+
+### Source (M7c)
+
+The reference is still at commit `8fbcbfca6975d159c59f6192cf119e9348e8d1c6`, looked up on 2026-12-31.
+
+| Kind | Statement | Source |
+|---|---|---|
+| Advice of the community | A node binds its TCP and UDP sockets before it looks for hubs. This is not a rule of the wiki | [When the node does not listen](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#when-the-node-does-not-listen) |
+| Format | `Listen-IP` gives the address and port where the sender listens for TCP. It should listen for UDP on the same port | H2 of [opening a connection](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/tcp-connection.md#what-the-wiki-says) |
+| Format | `/LNI` needs the children `NA`, a node address, and `GU` | H2 of [neighbour information](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md) |
+| Format | An IPv4 node address has the four bytes of the address, then two for the port. The byte order of the packet affects only the port | H3 of [common data types](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/data-types.md#what-the-wiki-says) |
+| Choices of programs | Shareaza and gtk-gnutella wait for their sockets. GnucDNA, Quazaa and Sharelin can connect without a listener | W6 to W10 of neighbour information |
+
+### Design (M7c)
+
+The experiment is a third profile of the leaf, `bind-first`, beside `loopback` and `interop`. It has [a manifest of its own](../bind-first/package.blood), with the capabilities of the others: `.Env`, `.Stdio`, `.Net` and `.Clock`. The code that opens the two sockets is in [`bind-first/bound.blood`](../bind-first/bound.blood), which the other two profiles do not contain.
+
+1. **Open.** The leaf listens on `127.0.0.1` with port zero, asks for the port that it got, and binds a UDP socket to the same number. `reuse_addr` is off, so a port in use is an error. If that number is taken for UDP, the leaf closes the listener and starts again, with four attempts in all. It does not try again after any other error, or when it was given a port.
+2. **Describe.** One `Endpoint` comes from the open pair. `Listen-IP` and `NA` are both written from it, so they cannot differ. A port of zero is refused.
+3. **Connect.** Only then does the leaf start its connection to the hub.
+4. **Serve.** While the session runs, the leaf takes one connection and one datagram, of 64 bytes at most. The connection has five seconds to end. Each wait leads to one read of each at most, and nothing that arrives there is read as Gnutella2.
+5. **Release.** One function owns the pair, and closes the accepted connection, the UDP socket and the listener on every way out.
+
+The `/LNI` has `NA` and `GU`, and no `FW`: an open socket on `127.0.0.1` says nothing about whether another network could reach the leaf.
+
+| Service of Blood | Use |
+|---|---|
+| `std.sys.Net.listen` | A listener on an exact address, with `reuse_addr` off |
+| `std.sys.Net.local_port` | The port that the system chose. It does not give the address |
+| `std.sys.Net.socket`, `bind` | The UDP socket, on the same address and port |
+| `std.sys.Net.accept_nonblocking`, `recv_upto` | The one connection |
+| `std.sys.Net.recv_from` | The one datagram. A longer one is an error, and it is gone |
+| `std.sys.Net.set_nonblocking`, `std.sys.Poll` | No call waits outside the queue of the leaf |
+
+### The test hub
+
+[`bind-first/hub.py`](../bind-first/hub.py) does not take the leaf's word. It asks the kernel, through `/proc`, which sockets the process of the leaf holds, and goes on only if there is one listener and one UDP socket at the same address on `127.0.0.1`. That address, `Listen-IP` and `NA` have to be equal. Then it connects there and sends a datagram, each with a random token, and never tries another port.
+
+- **TCP.** The leaf closes the connection after it has read the token to its end. A connection that only the kernel took would stay open.
+- **UDP.** The hub waits until the kernel shows that the leaf has taken the datagram from its socket. The leaf does not answer it.
+- **Release.** The leaf stays for up to five seconds after its report. In that time the hub checks that the living process has no socket left.
+
+### Results (M7c)
+
+The answer is yes, for this computer and this hub.
+
+| Scenario | Runs | Result |
+|---|---|---|
+| Full path: handshake, `/LNI`, compound ping, connection with a ping inside it, datagram, plain ping | 12 of 12 | The two sockets, `Listen-IP` and `NA` agree, both tokens arrived, three pongs `08 50 4F` |
+| The same, datagram first | 12 of 12 | The same |
+| The UDP port is taken | 1 | `Address already in use`. The listener is closed, and the hub gets no connection |
+| The TCP port is taken | 1 | The same error, no UDP socket, no connection |
+| Code 503, the end of the input, a silent hub | 1 each | No `/LNI`, both sockets closed |
+| Nobody listens at the hub's port | 1 | Both sockets closed |
+| No datagram, or no connection | 1 each | The session ends well. Only the leaf's report shows that the check is missing |
+| The leaf is stopped with a connection open | 1 | `Cancelled`, and all four sockets closed |
+| The hub forgets to go on | 1 | The hub's time limit ends the wait. The session is still good, and answers a ping after it |
+
+Each of the 24 leaves got its pair at the first attempt, so a second attempt was seen only with the scripted socket. After each full path the system kept one connection with the leaf's port in `TIME_WAIT`. It belongs to no process and is no socket that the leaf left open.
+
+In the first run of the script, the scenario of a hub that forgets to go on failed for a fault of the test hub: it stopped the leaf in a way that made it exit before the hub could ask the kernel. The leaf did not change.
+
+**Offline.** The tests in [`bound_tests.blood`](../bind-first/bound_tests.blood) use the scripted socket of the sixth experiment, which now also writes down each call. They show the order that the stream does not: listen, bind, connect, and at the end the three closes. They have the second to fourth attempts, a connection that does not end, checks of 64 and 65 bytes, and a second connection and datagram that nobody takes. For port 4660, which is `0x1234`, `NA` is `7F 00 00 01 34 12` in a little-endian packet and `7F 00 00 01 12 34` in a big-endian one. The leaf writes only the first. The hub has a decoder of its own, and reads both.
+
+**Deliberate defects.** Three were chosen before the code was written, each alone in a temporary copy that compiled:
+
+| Defect | Scripted tests that fail | With the test hub |
+|---|---|---|
+| The leaf starts its one connection before it opens its sockets | 8 | A taken port no longer keeps the leaf from the hub. The full path passes |
+| The two bytes of the port are swapped | 9, and 2 of the packet | `NA` differs from the socket, and the hub contacts nothing |
+| The UDP socket is closed after the bind | 7 | No pair in the kernel, and the hub contacts nothing |
+
+The first row is from a second version of that defect. The first version opened an extra connection and closed it, and the full path failed for that connection and not for the order. With the version in the table, the full path passes: what the hub receives does not show which came first. The scenarios with a taken port and the scripted tests do.
+
+### Run it (M7c)
+
+```sh
+scripts/bind-first.sh
+```
+
+It needs Linux and Python 3.9 or later, and takes about 15 seconds. A number after the command changes how often the full path runs, 24 by default. `python3 -I bind-first/hub.py --self-test` checks the decoder without a socket.
+
+### What Blood was like to use for M7c
+
+These hold for version 0.0.26:
+
+- The standard library had all of it, without `ffi`. A listener takes an exact address, and address reuse can be turned off, although it is on by default.
+- `std.sys.Net` has no function for the local address of a socket, only for its port. The leaf knows the address because it asked for it, and the test hub checks it from outside.
+- A socket is a linear value, and so is a struct that has one. A path that forgets to close the pair does not compile.
+- What an `Option` holds cannot be changed in place, and a socket returned through `try` counted as borrowed from the argument of the call. Both cost a new shape for the code, not a workaround at run time.
+- A directory without a manifest belongs to the package above it. Without one, this experiment was compiled into the command line, and `blood check` stopped at two functions of one name.
+- `blood lint` reported public functions that a profile never reaches. That led to the code that listens being only in the profile that needs it.
+- No confirmed compiler defect was found.
+
+### Limits (M7c)
+
+- The address is checked only inside one network namespace. This shows nothing about reachability from another computer or network, about firewalls or about address translation.
+- It does not say what a node without a listener writes in `NA`. That stays an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference.
+- The leaf does not speak Gnutella2 on either socket. It answers no handshake there and no packet.
+- The leaf and the hub come from one author and one reading of the reference. No other client took part, so this is no evidence of interoperability.
+- One computer, Linux x86-64 under WSL2. CI does not run this experiment, not even its scripted tests.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -1031,4 +1138,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-A complete `/LNI`, with an answer to what a node that does not listen puts in `NA`, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the last three experiments, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+What a node that does not listen puts in `NA`, a handshake or a packet on the sockets of the leaf, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression, GWebCache, Gnutella2 over UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
