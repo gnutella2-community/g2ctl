@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Three experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2) and the [packets inside a packet](#third-experiment) (M3). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
+**Status.** Four experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3) and the [generated tests](#fourth-experiment) (M4). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -267,6 +267,121 @@ These have a whole frame, so `packet inspect` reads them, and `packet tree` refu
 - No confirmed compiler defect was found.
 
 **Limits.** These are synthetic expectations about one program. They do not show which of these forms another client writes or accepts.
+
+## Fourth experiment
+
+**Question.** Which errors of structure, length or kept bytes do generated tests tell apart that the examples of the first three experiments do not? Can a failure be repeated and made smaller with the pinned compiler?
+
+The program did not change. The source is still the revision of the reference that the third experiment names. Everything is in [`properties_tests.blood`](../properties_tests.blood).
+
+### Method
+
+Blood 0.0.26 has what this needs. A test with the parameters `(seed: u64, mut t: std.Tape)` draws its choices from `t`. The seed decides every draw, so a case can be repeated. The tests use no clock, network or system randomness.
+
+There are three kinds of input:
+
+- **Packets that are valid by construction.** A test draws a description, which is a tree of names, flags, sizes and payloads. A builder in the test gives its bytes, and the node, offset and body length expected of each packet. The builder shares no code with the program. It joins finished children and does arithmetic, where the program has a flat list and shifts bits. One test checks it on V5. A valid packet that is not read is a failure.
+- **One change to a valid packet**, with the result known before the program runs.
+- **Short byte strings** that can be a packet or not. There is no independent expectation for them, so only P1 and P2 use them, and those check that the readers and writers agree with each other.
+
+The seed also picks one of eight shapes for a valid packet, so any eight seeds in a row have all of them. A test counts 23 features over the seeds 0 to 63, such as a body of 255 or of 256 bytes, or a length two levels down that its own flag would misread. It fails if one never appears. No case is discarded: the generators build only cases that a property can use.
+
+### Properties
+
+| | Property | Input |
+|---|---|---|
+| P1 | What `frame.read` or `tree.read` accepts, its writer gives back byte for byte | Valid packets, byte strings |
+| P2 | A tree is also a frame, and a ping or pong of the first experiment is also both. A frame that is refused is refused as a tree for the same reason | Byte strings |
+| P3 | The nodes have the depth, name, flags, width, zero byte and payload of the description, in its order | Valid packets |
+| P4 | `layout` gives the offsets and lengths of the builder. The children, the zero byte and the payload fill each body, with no gap or overlap | Valid packets |
+| P5 | A zero byte added or removed after the last child, without a payload, changes only that field, the lengths around it and the bytes | One change |
+| P6 | The byte-order flag of a descendant with a length of 258 to 509 changes one byte and no boundary | One change |
+| P7 | A payload with another byte moves nothing. One byte more lengthens only the packets around it and moves only what comes after. A length field that is too small is refused at its own packet | One change |
+| P8 | Each proper prefix, and added bytes, are refused with the right count. A child that passes the end of its parent is refused at its own offset, while `frame.read` accepts the whole | One change |
+
+### Run it
+
+`blood test`, and so `scripts/verify.sh`, runs the nine generated tests on the seeds 0 to 7. That is 72 cases. The limits of 65,536 bytes, 16 levels and 1024 packets stay with the examples of the earlier experiments.
+
+The longer run has 20,000 seeds, 180,000 cases, and took about a minute:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test properties_tests.blood --engine native --seeds 0:20000
+```
+
+The variable makes Blood run every test, also one with a stored result.
+
+### Results (M4)
+
+**No defect was found in g2ctl.** All properties hold on the seeds 0 to 19,999. One property failed at first, because of an error in its generator: it filled a body before it chose the width of a length field inside it. The generator was corrected.
+
+A run of 2000 seeds, counted apart, gave 2000 different valid packets of 3 to 555 bytes, with 10,281 nodes. The 32,000 byte strings of the same seeds had 19,481 different ones. `frame.read` accepted 22,754 of the 32,000, `tree.read` 13,775 and `packet.decode` 7973.
+
+**Deliberate defects.** Ten defects were chosen before any of them was run. Each was put alone in a copy of the program that still compiled. The 85 tests of the first three experiments and the generated tests, on the seeds 0 to 7, then ran apart from each other. "Missed" means that all tests passed.
+
+| Defect | Earlier tests | Generated tests | Properties that fail |
+|---|---|---|---|
+| The reader loses a zero byte that no payload follows | Found | Found | P1, P3, P4, P5, P6, P7 |
+| The reader takes the byte order from the child's flag | Found | Found | P3 to P8 |
+| The place after a packet with children and a payload is too early | Found | Found | P4, P7 |
+| The writer takes the byte order from the node's flag | Found | Found | P1, P5, P6, P7 |
+| The reader clears the compound flag of an empty body | Found | Found | P1, P3, P5, P6, P7 |
+| Reader and writer both use the child's flag, for lengths of three bytes only | Found | Found | P3 to P8 |
+| The writer uses the node's flag from the second level down only | Found | Found | P1, P5, P6, P7 |
+| `layout` keeps the number of children of a branch that comes later in the packet | **Missed** | Found | P1, P4 to P7 |
+| Below the root, a payload that starts with a zero byte loses it | **Missed** | Found | P1, P3, P4 |
+| A child three levels down or more is not held to the end of its parent | **Missed** | Found | P1 and P2 by a trap, P8 |
+
+- For seven defects the two sets overlap. The generated tests add three. Each of these needs a combination that no earlier example has, such as a zero byte at the start of a payload below the root.
+- The defect that the reader and the writer share passes P1, because what they read wrong they write back the same. It shows when a packet that is known to be valid is refused.
+- P8 missed the last defect at first, because its child was always two levels down. Only a trap under P1 and P2 showed the defect. P8 now goes four levels down. This change came after the first result.
+- The table counts ten defects that one author chose. It is no measure of how many other defects the tests would find.
+
+### One failure, from start to end
+
+The defect is the second one that the earlier tests missed. In a copy, replace this line of `tree.blood`:
+
+```text
+            nodes[parent.node].payload = input[at + 1..parent.end]
+```
+
+with these:
+
+```text
+            let skip: u64 = if open.len() > 1 && at + 1 < parent.end && input[at + 1] == 0 { 2 } else { 1 }
+            nodes[parent.node].payload = input[at + skip..parent.end]
+```
+
+1. **Fail and reduce.** This fails at seed 0 with a packet of 78 bytes, reduced to one of 34:
+
+   ```sh
+   mise exec -- blood test -k 'P1, P3' --shrink-probes 5000
+   ```
+
+2. **Repeat.** The reduced case fails again. The message names the node and has the bytes, `44 1F 41 40 00 41 44 16 41 …`:
+
+   ```sh
+   mise exec -- blood test --engine vm --replay 'bt1_91_g2ctl.properties.P1, P3: a generated packet has the described nodes and its own bytes again_0_3_z7_2_3_z18_3_z8_1_z31'
+   ```
+
+3. **Reduce by hand.** Eleven bytes are enough: `44 08 41 44 05 41 40 00 41 00 00`. With the defect, `g2ctl packet tree` ends with an internal error and exit code 1, because the command compares the rebuilt bytes with its input.
+4. **Restore the line.** The same replay passes, and `packet tree` reads the eleven bytes and writes them back.
+
+The replay token holds the draws, not the bytes. It is good only for this version of the test and its generators.
+
+### What Blood was like to use for this
+
+These hold for version 0.0.26:
+
+- Seeds, draws, reduction and replay are built in and needed no dependency. A failure prints the command that repeats it.
+- Only a failed `assert` or a trap is reduced. An error that leaves the test through `?` is not, so the properties use `assert`.
+- Only the VM reduces a case. The native engine gives the seed. It ran 500 seeds in 2 to 2.5 s, against 15 to 16 s for the VM.
+- With the usual limit of 192 attempts, the case above only went from 78 bytes to 71.
+- The same command run again starts from the reduced case that Blood stored, and does not reduce it further. This is so with a higher limit and with `BLOOD_NO_VERDICT_CACHE=1` too. A new store, with `--db` and an empty directory, starts from the seed again.
+- A replay that passes after a correction is reported as `NON-DETERMINISTIC (if code is unchanged)`, with exit code 0. Here the code had changed, so that is the expected result.
+- No confirmed compiler defect was found.
+
+**Limits.** The builder and the program were written from the same reading of the reference by the same author, so an error in that reading would pass. The results are synthetic and say nothing about another client.
 
 ## Three kinds of evidence
 
