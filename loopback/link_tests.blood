@@ -39,7 +39,7 @@ struct Ran { report: Report, seen: Seen }
 fn play_all(move world: World) -> Ran needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity } {
     let sockets: u64 = if world.dial == .Fails { 0 } else { 1 }
     provide { WireOf(move world), WireClock, WirePoll, WireNet } {
-        let identity = Identity { listen_ip: "192.0.2.1:6346", remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+        let identity = Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
         let report = run(4242, STOP_FD, identity)?
         let seen = Wire.seen()
         std.test.assert_eq("sockets closed", seen.sockets_closed, sockets)

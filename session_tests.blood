@@ -14,7 +14,7 @@ const PING: [u8; 4] = [0x48, 0x00, 0x50, 0x49]
 const PONG: [u8; 3] = [0x08, 0x50, 0x4F]
 
 fn leaf() -> Identity {
-    Identity { listen_ip: "192.0.2.1:6346", remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+    Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
 }
 
 /// What the hub does next. `Await` holds the script until the hub has that many

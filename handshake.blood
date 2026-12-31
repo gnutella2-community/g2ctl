@@ -5,8 +5,9 @@
 /// specifications/tcp-connection.md. This leaf offers no compression.
 namespace g2ctl.session
 
-/// What a leaf says about itself and about the other end.
-pub struct Identity { pub listen_ip: str, pub remote_ip: str, pub user_agent: str }
+/// What a leaf says about itself and about the other end. Without `listen_ip` it
+/// does not listen, and the request has no `Listen-IP`.
+pub struct Identity { pub listen_ip: Option<str>, pub remote_ip: str, pub user_agent: str }
 
 /// A value has a character that is not printable ASCII, or is empty, or makes the
 /// request too long.
@@ -32,10 +33,17 @@ priv const CONFIRMATION: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application
 
 /// The first block.
 priv fn request(identity: Identity) -> str fails { BadIdentity } {
-    if !is_value(identity.listen_ip) || !is_value(identity.remote_ip) || !is_value(identity.user_agent) {
+    if !is_value(identity.remote_ip) || !is_value(identity.user_agent) {
         fail BadIdentity {}
     }
-    let text = "GNUTELLA CONNECT/0.6\r\nListen-IP: ${identity.listen_ip}\r\nRemote-IP: ${identity.remote_ip}\r\nUser-Agent: ${identity.user_agent}\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+    let listen = ""
+    if identity.listen_ip is .Some(address) {
+        if !is_value(address) {
+            fail BadIdentity {}
+        }
+        listen = "Listen-IP: ${address}\r\n"
+    }
+    let text = "GNUTELLA CONNECT/0.6\r\n${listen}Remote-IP: ${identity.remote_ip}\r\nUser-Agent: ${identity.user_agent}\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
     if text.len() > MAX_PENDING_BYTES {
         fail BadIdentity {}
     }
