@@ -72,7 +72,7 @@ priv fn shown_mail(mail: g2ctl.session.MailReport) -> str {
         kept.push(":")
         std.enc.push_hex_in(mut kept, packet.bytes, packet.bytes.len(), .Lower)
     }
-    " consumed=${mail.consumer.count}${kept} strangers=${mail.strangers} acks_sent=${mail.acks_sent} acks_failed=${mail.acks_failed} failed=${mail.failed} tally=${mail.tally}"
+    " consumed=${mail.consumer.count}${kept} strangers=${mail.strangers} acks_sent=${mail.acks_sent} acks_failed=${mail.acks_failed} unfinished=${mail.unfinished} failed=${mail.failed} tally=${mail.tally}"
 }
 
 /// Stays until the end of the input, for a short time. By now the leaf has closed all of

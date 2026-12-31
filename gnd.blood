@@ -5,7 +5,7 @@
 /// Nothing here has a socket or reads a clock. The command line does not use it. Tests and
 /// the experiment with datagrams do, from this same namespace.
 ///
-/// It is a part of the layer on purpose: it takes packets of one part that are not
+/// It is a part of the layer on purpose: it takes packets of 16 parts at most that are not
 /// compressed, and writes only plain acknowledgements. docs/research.md has the rules and
 /// the reasons for them.
 namespace g2ctl.session
@@ -24,31 +24,39 @@ const UNKNOWN_FLAGS: u8 = 0x0C
 const EXTENDED_FLAGS: u8 = 0x30
 const MORE_BYTES_FLAG: u8 = 0x20
 
-/// How long a packet is remembered, from its first arrival, in milliseconds.
+/// The most parts of one packet, which then has 7616 bytes at most.
+const MOST_PARTS: u8 = 16
+
+/// How long the parts of a packet can take to arrive, from the first one, and how long the
+/// packet is remembered after the last one, in milliseconds.
 const REMEMBER_MS: u64 = 30000
-/// How many packets are remembered. With the largest payload they hold 30464 bytes.
-const MOST_REMEMBERED: u64 = 64
+/// The places for parts, for all packets together. A packet takes one for each of its parts
+/// when the first arrives, and gives them back when it is forgotten. With the largest
+/// payload they hold 30464 bytes.
+const MOST_PLACES: u64 = 64
 
 /// What a datagram says. The two bytes of a sequence are never read as a number.
 @derive(Copy) enum Datagram {
-    Data { sequence: [u8; 2], part: u8, wants_ack: bool, payload: [u8] },
+    Data { sequence: [u8; 2], part: u8, count: u8, wants_ack: bool, payload: [u8] },
     /// The other end says that a part arrived. `extended` is the form with more flags.
     Ack { extended: bool },
 }
 
 /// Why a datagram is dropped before anything is looked up.
-@derive(Copy) enum Drop { Short, NoTag, UnknownFlag, BadPart, BadAck, Fragment, Compressed, TooLong }
+@derive(Copy) enum Drop { Short, NoTag, UnknownFlag, BadPart, BadAck, TooManyParts, EmptyPart, Compressed, TooLong }
 
 /// How often each thing happened with the datagrams of the sender. Only `too_long` counts
 /// those of anybody: such a datagram is lost before the leaf learns who sent it.
 @derive(Eq, Show) pub struct Tally {
-    /// Data that this leaf can take. Each is new, or a copy, or a conflict, or found no room.
+    /// Data that this leaf can take. Each is a new part, or a copy, or a conflict, or found
+    /// no room.
     pub data: u64 = 0,
     pub copies: u64 = 0,
-    /// A sequence came back with other bytes while its packet was remembered.
+    /// A sequence came back with another count, or a part with other bytes, while the packet
+    /// was remembered.
     pub conflicts: u64 = 0,
     pub full: u64 = 0,
-    /// New data that ../frame.blood does not read as exactly one whole packet.
+    /// All parts have arrived, and frame.blood does not read them as exactly one whole packet.
     pub bad_packets: u64 = 0,
     pub acks: u64 = 0,
     pub extended_acks: u64 = 0,
@@ -57,7 +65,8 @@ const MOST_REMEMBERED: u64 = 64
     pub unknown_flags: u64 = 0,
     pub bad_parts: u64 = 0,
     pub bad_acks: u64 = 0,
-    pub fragments: u64 = 0,
+    pub too_many_parts: u64 = 0,
+    pub empty_parts: u64 = 0,
     pub compressed: u64 = 0,
     pub too_long: u64 = 0,
 }
@@ -68,11 +77,19 @@ const MOST_REMEMBERED: u64 = 64
 /// What to do about one datagram: hand the packet on, then send the acknowledgement.
 struct Arrival { packet: Option<Packet> = .None, ack: Option<[u8; 8]> = .None }
 
-struct Remembered { sequence: [u8; 2], payload: Vec<u8>, since: u64 }
+/// A packet of which at least one part has arrived.
+struct Held {
+    sequence: [u8; 2],
+    /// A place for each part, in the order of the numbers.
+    parts: Vec<Option<Vec<u8>>>,
+    missing: u64,
+    /// When it is forgotten. The first part sets this, and the last one that was missing.
+    until: u64,
+}
 
 /// The memory for one sender. All its datagrams come from one IP address, so the sequence
 /// alone is the key.
-struct Receiver { remembered: Vec<Remembered> = [], tally: Tally = Tally {} }
+struct Receiver { held: Vec<Held> = [], tally: Tally = Tally {} }
 
 /// Reads a whole datagram. A count of zero marks an acknowledgement. Like data, it is
 /// dropped if it has an unknown flag, and one of the wrong form is dropped too.
@@ -90,10 +107,11 @@ priv fn read_datagram(input: [u8]) -> Datagram fails { Drop } {
         return .Ack { extended: flags & EXTENDED_FLAGS != 0 }
     }
     if part == 0 || part > count { fail .BadPart }
-    if count > 1 { fail .Fragment }
+    if count > MOST_PARTS { fail .TooManyParts }
     if flags & COMPRESSED_FLAG != 0 { fail .Compressed }
     if payload.len() > MAX_GND_PAYLOAD { fail .TooLong }
-    .Data { sequence: [input[4], input[5]], part, wants_ack: flags & WANTS_ACK_FLAG != 0, payload }
+    if count > 1 && payload.len() == 0 { fail .EmptyPart }
+    .Data { sequence: [input[4], input[5]], part, count, wants_ack: flags & WANTS_ACK_FLAG != 0, payload }
 }
 
 /// The plain acknowledgement of a part.
@@ -101,8 +119,9 @@ priv fn ack_of(sequence: [u8; 2], part: u8) -> [u8; 8] {
     ['G', 'N', 'D', 0, sequence[0], sequence[1], part, 0]
 }
 
-/// Takes one datagram of the sender. A packet is remembered before it is handed on, so
-/// nothing that happens to its acknowledgement can hand it on again.
+/// Takes one datagram of the sender. A part is kept before it is acknowledged, and a packet
+/// is remembered before it is handed on, so nothing that happens to an acknowledgement can
+/// lose a part or hand a packet on again.
 priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
     let datagram = match try read_datagram(input) {
         .Ok(datagram) => datagram,
@@ -111,32 +130,73 @@ priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
             return Arrival {}
         }
     }
-    let .Data { sequence, part, wants_ack, payload } = datagram else {
+    let .Data { sequence, part, count, wants_ack, payload } = datagram else {
         if datagram is .Ack { extended: true } { r.tally.extended_acks += 1 } else { r.tally.acks += 1 }
         return Arrival {}
     }
     r.tally.data += 1
-    r.remembered.retain(|old| now - old.since < REMEMBER_MS)
+    r.held.retain(|one| now < one.until)
+    let at = match place_for(mut r, now, sequence, count.to_u64()) {
+        .Some(at) => at,
+        .None => {
+            r.tally.full += 1
+            return Arrival {}
+        }
+    }
+    let index = part.to_u64() - 1
+    // An acknowledgement of a conflict would say that the other bytes have arrived.
+    if r.held[at].parts.len() != count.to_u64() {
+        r.tally.conflicts += 1
+        return Arrival {}
+    }
     let ack: Option<[u8; 8]> = if wants_ack { .Some(ack_of(sequence, part)) } else { .None }
-    if r.remembered.find_index(|old| old.sequence == sequence) is .Some(at) {
-        // An acknowledgement here would say that the other bytes have arrived.
-        if !std.slice.eq(r.remembered[at].payload, payload) {
+    if r.held[at].parts[index] is .Some(known) {
+        if !std.slice.eq(known, payload) {
             r.tally.conflicts += 1
             return Arrival {}
         }
         r.tally.copies += 1
         return Arrival { ack }
     }
-    if r.remembered.len() == MOST_REMEMBERED {
-        r.tally.full += 1
-        return Arrival {}
-    }
-    r.remembered.push(Remembered { sequence, payload: std.slice.to_vec(payload), since: now })
-    if try { g2ctl.frame.read(payload)? } is .Err(_) {
+    r.held[at].parts[index] = .Some(std.slice.to_vec(payload))
+    r.held[at].missing -= 1
+    if r.held[at].missing > 0 { return Arrival { ack } }
+    r.held[at].until = now + REMEMBER_MS
+    let bytes = joined_parts(r.held[at].parts)
+    if try { g2ctl.frame.read(bytes)? } is .Err(_) {
         r.tally.bad_packets += 1
         return Arrival { ack }
     }
-    Arrival { packet: .Some(Packet { sequence, bytes: std.slice.to_vec(payload) }), ack }
+    Arrival { packet: .Some(Packet { sequence, bytes }), ack }
+}
+
+/// Finds the packet with this sequence, or takes places for a new one of `count` parts.
+/// Nothing is given up early for it.
+priv fn place_for(mut r: Receiver, now: u64, sequence: [u8; 2], count: u64) -> Option<u64> {
+    if r.held.find_index(|one| one.sequence == sequence) is .Some(at) { return .Some(at) }
+    let taken: u64 = 0
+    for one in r.held { taken += one.parts.len() }
+    if taken + count > MOST_PLACES { return .None }
+    let parts: Vec<Option<Vec<u8>>> = Vec.with_capacity(count)
+    for _ in 0..count { parts.push(.None) }
+    r.held.push(Held { sequence, parts, missing: count, until: now + REMEMBER_MS })
+    .Some(r.held.len() - 1)
+}
+
+/// The bytes of all parts, in the order of the numbers.
+priv fn joined_parts(parts: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+    let size: u64 = 0
+    for part in parts { if part is .Some(bytes) { size += bytes.len() } }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for part in parts { if part is .Some(bytes) { out.push_bytes(bytes) } }
+    out
+}
+
+/// How many packets still miss a part.
+priv fn unfinished(r: Receiver) -> u64 {
+    let count: u64 = 0
+    for one in r.held { if one.missing > 0 { count += 1 } }
+    count
 }
 
 priv fn count_drop(mut t: Tally, why: Drop) {
@@ -146,7 +206,8 @@ priv fn count_drop(mut t: Tally, why: Drop) {
         .UnknownFlag => { t.unknown_flags += 1 }
         .BadPart => { t.bad_parts += 1 }
         .BadAck => { t.bad_acks += 1 }
-        .Fragment => { t.fragments += 1 }
+        .TooManyParts => { t.too_many_parts += 1 }
+        .EmptyPart => { t.empty_parts += 1 }
         .Compressed => { t.compressed += 1 }
         .TooLong => { t.too_long += 1 }
     }

@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Eleven experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c) and the [datagrams of that leaf](#eleventh-experiment) (M8a). The results of the first six and of the last two are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Twelve experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a) and the [packets in several parts](#twelfth-experiment) (M8b). The results of the first six and of the last three are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -1153,7 +1153,7 @@ The three byte strings are the fixtures of that page, [`tests/udp-header.json`](
 
 ### Rules of this leaf
 
-This is a part of the layer, on purpose, and not a complete implementation. It takes packets of one part that are not compressed. [`gnd.blood`](../gnd.blood) has the header and the memory, without a socket or a clock, and [`loopback/mail.blood`](../loopback/mail.blood) has the socket.
+This is a part of the layer, on purpose, and not a complete implementation. It takes packets of one part that are not compressed. The [twelfth experiment](#twelfth-experiment) adds packets of several parts, so the code that is linked here now does more than this table says. [`gnd.blood`](../gnd.blood) has the header and the memory, without a socket or a clock, and [`loopback/mail.blood`](../loopback/mail.blood) has the socket.
 
 | Case | What the leaf does | Origin |
 |---|---|---|
@@ -1245,6 +1245,147 @@ These hold for version 0.0.26:
 - The leaf and the hub come from one author and one reading of the reference. No other client took part, so this is no evidence of interoperability.
 - One computer, Linux x86-64 under WSL2.
 
+## Twelfth experiment
+
+**Question.** Can the same leaf take the parts of a divided Gnutella2 packet in any order, acknowledge each copy of a part that asks for it, and hand the whole packet on only once, with a fixed limit on its memory and with its TCP session going on?
+
+The leaf, the test hub, the sockets and the limits to `127.0.0.1` are those of the eleventh experiment. Only the test hub divides packets. The leaf still sends nothing but plain acknowledgements.
+
+### Source (M8b)
+
+The reference is still at commit `098393236812213d526205c2ecefee76bc201837`, and the links of the [eleventh experiment](#source-m8a) hold. This experiment uses these statements of the page on the UDP header:
+
+| Kind | Statement | Source |
+|---|---|---|
+| Rule of the wiki | The part is a number from 1 to the count. All parts of a packet have the same sequence | H1, H3 |
+| Rule of the wiki | The receiver acknowledges each part that asks for it, and passes the packet on once, when all parts have arrived. The key is the IP address and the sequence | H5 |
+| Advice of the wiki | A packet is remembered for 30 seconds. A note recommends at most 476 bytes after the header | H6 |
+
+All other numbers and rules below are choices of this experiment. They are no advice for another program.
+
+### Rules of this leaf (M8b)
+
+| Case | What the leaf does | Origin |
+|---|---|---|
+| A new part, 1 to 16 parts, 476 bytes at most | Keeps its bytes, then acknowledges it if it asks | H5. The limits are choices |
+| The last part that was missing | Puts the parts together in the order of their numbers, with the size that each one has. If that is exactly one whole packet, hands it on once | H1, H5 |
+| The parts together are not exactly one packet | Acknowledges the parts and remembers the packet, and hands nothing on | Choice, as in the eleventh experiment |
+| A copy: the same sequence, count, part and bytes | Acknowledges it if this copy asks. The first one need not have asked | H5 |
+| Another count, or other bytes for a part that is there, before or after the end | Does not answer. What was there stays, and so does its time | Choice |
+| More than 16 parts | Drops the datagram | Choice |
+| An empty part of a divided packet | Drops the datagram. An empty packet in one part is still acknowledged and not handed on | Choice |
+| No room for a new packet | Drops the datagram without an answer. Packets that were let in go on | Choice |
+
+The other rules of the eleventh experiment did not change: the flags, the count of zero, the one sender, the order of its steps. The reader of a packet runs only on the whole packet. A part that looks like a packet by itself is never handed on.
+
+**Two times, one after the other.** The parts have 30,000 ms, counted from the first one. When the last one arrives, 30,000 ms more start, in which the packet is remembered. Nothing else moves either limit. At the limit itself the packet is forgotten before the new datagram is looked at. A part that comes later starts a new packet: nothing in the datagram tells a late part from the first part of a new packet with the same sequence. Nothing runs at the limit: the leaf forgets when the next data comes, so its last report can still count an unfinished packet whose time is over.
+
+**Memory.** There are 64 places for parts, for finished and unfinished packets together. The first part of a packet takes a place for each part of its count, and the packet keeps them until it is forgotten. So a packet that was let in can always be finished. None is forgotten early.
+
+| What | Limit | Measured |
+|---|---|---|
+| Bytes of parts in the leaf | 64 places of 476 bytes: 30,464 | 30,464 with four packets of 16 full parts |
+| One packet | 16 parts of 476 bytes: 7616 | 7616 |
+| Records | 64 packets of 48 bytes and 64 places of 24: 4608, before what the allocator adds | 48 and 24 |
+| The read buffer | One datagram: 484 | Not measured |
+| Allocated for one datagram | Its part and the whole packet: 476 and 7616, which is 8092 | 8144, because the allocator gives 520 and 7624 for them |
+| The consumer of this experiment | 64 packets and 30,464 bytes | A test on the exact limit |
+| The report at the end | A copy of the consumer's list, and its text with two characters for each byte | Not measured |
+
+Tests in `gnd_tests.blood` check these numbers, except 520 and 7624.
+
+The consumer counts every packet, and keeps the bytes of those that fit. The first count is the evidence that a packet was handed on once, and the list shows which bytes it had.
+
+### The first case
+
+`/A` is again `40 02 41 01 02`. The hub cuts it inside its header into one, two and two bytes, with the sequence `12 A7`, and each part asks for an acknowledgement:
+
+| Datagram | Acknowledgement | Packets handed on so far |
+|---|---|---|
+| Part 3: `47 4E 44 02 12 A7 03 03 01 02` | `47 4E 44 00 12 A7 03 00` | 0 |
+| Part 1: `47 4E 44 02 12 A7 01 03 40` | `47 4E 44 00 12 A7 01 00` | 0 |
+| Part 3 again | `47 4E 44 00 12 A7 03 00` | 0 |
+| Part 2: `47 4E 44 02 12 A7 02 03 02 41` | `47 4E 44 00 12 A7 02 00` | 1 |
+| Part 2 again | `47 4E 44 00 12 A7 02 00` | 1 |
+
+The hub sees the middle column, one line at a time, and the source of each acknowledgement. The last column is only visible offline, in [`gnd_tests.blood`](../gnd_tests.blood). Of the leaf that runs, the hub knows only the list at the end.
+
+### Offline tests (M8b)
+
+- **All cuts and orders.** There are 16 ways to cut five bytes into parts that are not empty, and 261 pairs of a cut and an order. Each starts with an empty leaf. After every arrival, a test compares the acknowledgement and what was handed on.
+- **Generated packets.** A packet of 5 to 7616 bytes is cut into 1 to 16 parts, uneven except in one shape of eight. They arrive in a random order with copies and conflicts among them. Some ask for an acknowledgement and some do not. The packet is built with arithmetic only, and the test keeps its own list of the parts that have arrived. The generator discards no case.
+- **By example.** Two packets with the same part numbers, of which the second ends first. A part that is a whole ping by itself. Conflicts before and after the end. 16 and 17 parts, 476 and 477 bytes. Four packets of 16 parts, a fifth one, and a packet that ends when all places are taken. The times 29,999, 30,000 and 30,001 ms for the parts, and 59,998, 59,999 and 60,000 ms for a packet that ended at 29,999 ms.
+- **With scripted sockets**, in [`bind-first/mail_tests.blood`](../bind-first/mail_tests.blood). A stranger with the missing part, from another port and from another address. An acknowledgement that fails, for the first part and for the last. A stop between two parts. Both times with the clock of the leaf.
+
+`blood test` runs the generated test on eight seeds. The longer run has 20,000 and took two seconds:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gnd_tests.blood -k 'a packet in parts' --engine native --seeds 0:20000
+```
+
+It passed. A temporary test, which is not in the repository, counted the first 2000 seeds: 2000 different cases with 15,868 parts and 12,184 copies and conflicts. Another test fails if one of 14 features, such as a copy after the end, is missing from the first 64.
+
+**One failure, repeated.** With the first defect of the table below, this test fails. `--engine vm` reduces the case to a packet in two parts and prints a `--replay` command. The replay fails with the defect and passes without it. At first it could not run without the defect, because the test drew its times while it ran, and a failure ended the draws too soon. Now all draws come first.
+
+### Results on the wire (M8b)
+
+The answer is yes, for this computer and this hub. [`bind-first/gnd_hub.py`](../bind-first/gnd_hub.py) has six more scenarios:
+
+| Scenario | What the hub saw |
+|---|---|
+| The first case, with a ping while part 2 is missing and one after the end | Five exact acknowledgements, two pongs, one packet at the consumer |
+| Two divided packets between each other, a ping, then the last part of the first | Six acknowledgements. The consumer has the second packet and then the first, each with its own bytes |
+| Part 2 is never sent by the sender. A stranger sends it, and the sender sends conflicts | No answer to those. Nothing at the consumer, one packet unfinished |
+| Other bytes for part 3, then parts 1 and 2 | No answer to the conflict. The packet has the first bytes |
+| Four packets of 16 parts begin, a packet in one part comes, and the first of the four is finished | No answer to the packet in one part, before or after. The consumer has the 7616 bytes, and three packets are unfinished |
+| The leaf is stopped while part 2 is missing | Both sockets closed, nothing at the consumer |
+
+Each ran once and passed. The scenarios of the eleventh experiment passed too, with 24 of 24 full paths. Every pong was `08 50 4F`, no other byte came on TCP, and every acknowledgement came from the port in `NA`.
+
+**Left out and lost are different things.** The hub leaves parts out on purpose, and knows which. A datagram that is really lost would show as an acknowledgement that does not come, or in the kernel's count of dropped datagrams for the leaf's socket. Neither happened.
+
+**One error of the lab.** A run of the tenth experiment failed while the other scripts ran beside it, because the hub counted one socket twice. Linux can list a socket twice in `/proc/net/udp`, or leave it out, when other processes open and close sockets during the read. A separate check with such processes saw both. The hub now counts each socket once, and reads again if one is missing.
+
+**Two old expectations changed.** In the eleventh experiment, part 1 of 2 and part 2 of 2 were among the datagrams that the leaf drops. They are now taken. In their place are part 1 and part 17 of 17, and an empty part of 2.
+
+**Deliberate defects.** They were chosen before the code was written, with the place where each should be found, and each was alone in a temporary copy that compiled. The numbers are the tests or scenarios that failed. The hub ran the full path four times and each other scenario once, and the full path counts as one:
+
+| Defect | Tests in CI | Scripted tests of the leaf | Test hub |
+|---|---|---|---|
+| The parts are joined in the order of their arrival | 6 | 2 | 4 |
+| A copy counts as a new part | 4 | 1 | 2 |
+| No part is acknowledged before the packet is whole | 11 | 6 | 6 |
+| Every acknowledgement names part 1 | 12 | 3 | 5 |
+| A copy after the end hands the packet on again | 13 | 6 | 7 |
+| The time after the end is counted from the first part | 2 | 1 | 0 |
+| When all places are taken, no packet can be finished | 1 | 0 | 1 |
+
+All were found where the plan said. The hub cannot see the sixth, because it does not wait 30 seconds, and no scripted test has an unfinished packet when all places are taken.
+
+These are the first results. After the review, a test of the memory was added and the test with four packets of 16 parts became longer. With them, the first defect fails seven tests in CI, because its copy has a larger record, and the seventh fails two. The other numbers are the same.
+
+### Run it (M8b)
+
+`scripts/udp-gnd.sh` runs both experiments with datagrams. On the same computer, before and after this change, it took about 4.5 seconds, and `scripts/verify.sh` took 3.3 and then 3.5.
+
+### What Blood was like to use for M8b
+
+These hold for version 0.0.26:
+
+- The type `Vec<Option<Vec<u8>>>` is enough for parts with their own sizes. The bytes are copied out of the read buffer once, and a second time when the packet is put together. The whole packet then moves to the consumer without a copy.
+- `--replay` needs the same draws on both sides of a correction. A test that draws while it runs can lose that, as above.
+- `std.perf.heap_bytes()` and `std.mem.size_of` gave the numbers on memory without another tool. The first counts what was allocated, not what is still in use.
+- No confirmed compiler defect was found.
+
+### Limits (M8b)
+
+- No compression, and no divided packet that the leaf sends. At most 16 parts of 476 bytes, so a larger packet or a larger part is lost.
+- The generated test has one packet at a time. Several at once are examples only.
+- Both times were measured with a scripted clock, not with a real one.
+- Nothing was lost, repeated or reordered by a network. The hub chose every order.
+- The leaf and the hub come from one author and one reading of the reference. No other client took part, so this is no evidence of interoperability.
+- One computer, Linux x86-64 under WSL2.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -1259,4 +1400,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, compressed datagrams and packets of several parts, datagrams that the leaf sends on its own, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.
+What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, compressed datagrams, datagrams with data that the leaf sends, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.

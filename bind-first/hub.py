@@ -158,7 +158,14 @@ def held(pid):
             continue
         if target.startswith("socket:["):
             inodes.add(target[8:-1])
-    return [row for row in table("tcp") + table("udp") if row["inode"] in inodes], len(inodes)
+    # When other processes open or close sockets during a read, the kernel can list a socket
+    # twice or leave it out. One that is still missing after a few reads counts as not there.
+    rows = {}
+    for _ in range(5):
+        rows.update((row["inode"], row) for row in table("tcp") + table("udp") if row["inode"] in inodes)
+        if len(rows) == len(inodes):
+            break
+    return list(rows.values()), len(inodes)
 
 
 def reachable(pid):
