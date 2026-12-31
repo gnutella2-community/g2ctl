@@ -1,0 +1,176 @@
+/// Tests of a leaf that exchanges datagrams with one sender while its session runs, with the
+/// scripted sockets of ../loopback/wire_tests.blood. The header has tests of its own in
+/// ../gnd_tests.blood, so these are about the order of events, errors and the session.
+namespace g2ctl.session
+
+const SENDER: u16 = 5005
+
+const DATA_V1: [u8; 13] = [0x47, 0x4E, 0x44, 0x00, 0x00, 0x01, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02]
+const DATA_V2: [u8; 13] = [0x47, 0x4E, 0x44, 0x02, 0x00, 0x02, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02]
+const ACK_V3: [u8; 8] = [0x47, 0x4E, 0x44, 0x00, 0x00, 0x02, 0x01, 0x00]
+const FRAME_A: [u8; 5] = [0x40, 0x02, 0x41, 0x01, 0x02]
+
+/// Data that asks for an acknowledgement, with this sequence and the packet /A.
+fn asks(first: u8, second: u8) -> Vec<u8> {
+    [0x47, 0x4E, 0x44, 0x02, first, second, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02]
+}
+
+fn mail_from(port: u16, delay: u64, bytes: [u8]) -> Cue {
+    comes(delay, .Datagram { bytes: std.slice.to_vec(bytes), port })
+}
+
+fn mail(delay: u64, bytes: [u8]) -> Cue { mail_from(SENDER, delay, bytes) }
+
+/// Runs a session with a ping before and a ping after these cues, and checks that the hub
+/// saw nothing of them on TCP.
+fn play_mail(move middle: Vec<Cue>, mail_errors: Vec<i32>, send_errors: Vec<i32>) -> (Bound, Seen) needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    let ran = play_with(0, .Some(SENDER), World { mail_errors: mail_errors.clone(), send_errors: send_errors.clone(), ..around(move middle) })?
+    check_probes(RanBound { bound: ran.bound.clone(), seen: ran.seen.clone() }, .Nothing, .Nothing)
+    let .Ok(bound) = ran.bound else { assert false }
+    (bound.clone(), ran.seen.clone())
+}
+
+/// Checks the acknowledgements in their order, all of them to the sender.
+fn check_acks(seen: Seen, want: Vec<Vec<u8>>) needs { std.test.Asserts } {
+    let sent: Vec<Vec<u8>> = []
+    for letter in seen.letters {
+        std.test.assert_eq("receiver", letter.port, SENDER)
+        sent.push(letter.bytes.clone())
+    }
+    std.test.assert_eq("acknowledgements", sent, want)
+}
+
+/// Checks what the consumer got: the sequences in their order, each with the packet /A.
+fn check_consumer(bound: Bound, sequences: Vec<[u8; 2]>) needs { std.test.Asserts } {
+    let want: Vec<Packet> = []
+    for sequence in sequences { want.push(Packet { sequence, bytes: std.slice.to_vec(FRAME_A) }) }
+    std.test.assert_eq("packets at the consumer", bound.mail.consumer, Consumer { count: sequences.len(), kept: want })
+}
+
+test "V1, V2 and V2 again: two packets handed on, two acknowledgements" {
+    let (bound, seen) = play_mail([mail(5, DATA_V1), mail(5, DATA_V2), mail(5, DATA_V2)], [], [])?
+    check_acks(seen, [std.slice.to_vec(ACK_V3), std.slice.to_vec(ACK_V3)])
+    check_consumer(bound, [[0, 1], [0, 2]])
+    std.test.assert_eq("tally", bound.mail.tally, Tally { data: 3, copies: 1 })
+    std.test.assert_eq("sent", (bound.mail.acks_sent, bound.mail.acks_failed, bound.mail.strangers), (2u64, 0u64, 0u64))
+}
+
+test "an acknowledgement and an empty datagram get no answer, and the leaf goes on waiting" {
+    let (bound, seen) = play_mail([mail(5, ACK_V3), mail(5, ""), mail(5, asks(0x12, 0xA7))], [], [])?
+    check_acks(seen, [[0x47, 0x4E, 0x44, 0x00, 0x12, 0xA7, 0x01, 0x00]])
+    check_consumer(bound, [[0x12, 0xA7]])
+    std.test.assert_eq("tally", bound.mail.tally, Tally { data: 1, acks: 1, short: 1 })
+}
+
+test "another port or another address is a stranger, and the sender can still use the same sequence" {
+    let other_address: Cue = comes(5, .Datagram { bytes: std.slice.to_vec(DATA_V2), port: SENDER, ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]) })
+    let (bound, seen) = play_mail([mail_from(SENDER + 1, 5, DATA_V2), other_address, mail(5, DATA_V2)], [], [])?
+    check_acks(seen, [std.slice.to_vec(ACK_V3)])
+    check_consumer(bound, [[0, 2]])
+    std.test.assert_eq("strangers", bound.mail.strangers, 2)
+    std.test.assert_eq("tally", bound.mail.tally, Tally { data: 1 })
+}
+
+test "a datagram of 484 bytes is taken, and one of 485 is lost whole" {
+    // A packet of 476 bytes: control byte 80, 472 bytes of body, the name A.
+    let datagram: Vec<u8> = [0x47, 0x4E, 0x44, 0x02, 0x00, 0x07, 0x01, 0x01, 0x80, 0xD8, 0x01, 0x41]
+    for _ in 0..472u64 { datagram.push(0x55) }
+    let longer = datagram.clone()
+    longer[5] = 0x08
+    longer.push(0x55)
+    let (bound, seen) = play_mail([mail(5, longer), mail(5, datagram)], [], [])?
+    check_acks(seen, [[0x47, 0x4E, 0x44, 0x00, 0x00, 0x07, 0x01, 0x00]])
+    std.test.assert_eq("packets at the consumer", bound.mail.consumer, Consumer { count: 1, kept: [Packet { sequence: [0, 7], bytes: datagram.slice(8, 484) }] })
+    std.test.assert_eq("tally", bound.mail.tally, Tally { data: 1, too_long: 1 })
+}
+
+test "an acknowledgement that cannot be sent is not sent later, and its packet is handed on once" {
+    for code in [std.os.EAGAIN, std.os.EINTR, std.os.ENOBUFS, std.os.EPERM, CUT_SEND] {
+        let (bound, seen) = play_mail([mail(5, DATA_V2), mail(5, DATA_V2)], [], [code])?
+        // The first of the two is the attempt that failed.
+        check_acks(seen, [std.slice.to_vec(ACK_V3), std.slice.to_vec(ACK_V3)])
+        check_consumer(bound, [[0, 2]])
+        std.test.assert_eq("sent and failed for ${code}", (bound.mail.acks_sent, bound.mail.acks_failed), (1u64, 1u64))
+    }
+}
+
+test "a read that finds nothing or is interrupted is tried again" {
+    let (bound, seen) = play_mail([mail(5, DATA_V2)], [std.os.EAGAIN, std.os.EINTR], [])?
+    check_acks(seen, [std.slice.to_vec(ACK_V3)])
+    check_consumer(bound, [[0, 2]])
+    assert bound.mail.failed.is_none()
+}
+
+test "after a lasting error of the UDP socket the leaf reads no more datagrams, and the session goes on" {
+    let (bound, seen) = play_mail([mail(5, DATA_V1), mail(5, DATA_V2)], [std.os.EIO], [])?
+    check_acks(seen, [])
+    check_consumer(bound, [])
+    assert bound.mail.failed == .Some(.Other { code: std.os.EIO })
+    assert seen.waits < 20
+}
+
+test "a ping among many datagrams is answered before the third one" {
+    let before = announced() + PONG.len()
+    let cues: Vec<Cue> = [send(PICKED_REQUEST.len(), 0, ANSWER), send(announced(), 0, PING), send(before, 0, PING)]
+    for i in 0..50u8 { cues.push(mail(0, asks(1, i))) }
+    cues.push(close(before + PONG.len(), 10))
+    let ran = play_with(0, .Some(SENDER), World { cues })?
+    std.test.assert_eq("bytes at the hub", ran.seen.got, told(2))
+    std.test.assert_eq("acknowledgements", ran.seen.letters.len(), 50)
+    // One wait finds the ping, and the next one room for the pong. Each takes one datagram.
+    std.test.assert_eq("bytes at the hub before the second", ran.seen.letters[1].tcp, before)
+    std.test.assert_eq("bytes at the hub before the third", ran.seen.letters[2].tcp, before + PONG.len())
+    assert ran.bound is .Ok(bound) && bound.mail.consumer.count == 50 && bound.report.outcome == over(.Closed, 0, 0)
+    // One wait for each datagram, and a few for the session.
+    assert ran.seen.waits < 50 + 20
+}
+
+test "datagrams that keep coming do not move the time limit of a packet on TCP" {
+    let cues: Vec<Cue> = [send(PICKED_REQUEST.len(), 0, ANSWER), send(announced(), 0, [0x48, 0x00])]
+    for i in 0..12u8 { cues.push(Cue { after: announced(), delay: 1000, act: .Datagram { bytes: asks(1, i), port: SENDER } }) }
+    let ran = play_with(0, .Some(SENDER), World { cues })?
+    check_released(RanBound { bound: ran.bound.clone(), seen: ran.seen.clone() }, over(.TimedOut { on: .Packet }, 2, 0), told(0))
+    // The half packet came at 0 ms and has 8000 ms.
+    std.test.assert_eq("end", ran.seen.now, 8000)
+    assert ran.seen.letters.len() >= 7 && ran.seen.letters.len() <= 8
+}
+
+test "with the clock of the leaf a copy is known at 29999 ms and new at 30000 ms" {
+    for case in [(29999u64, 1u64), (30000, 2), (30001, 2)] {
+        let (bound, seen) = play_mail([mail(5, DATA_V2), mail(case.0, DATA_V2)], [], [])?
+        std.test.assert_eq("acknowledgements", seen.letters.len(), 2)
+        std.test.assert_eq("packets after ${case.0} ms", bound.mail.consumer.count, case.1)
+    }
+}
+
+test "the consumer keeps 64 packets and counts the others" {
+    let cues: Vec<Cue> = []
+    for i in 0..64u8 { cues.push(mail(1, asks(1, i))) }
+    cues.push(mail(30000, asks(2, 0)))
+    let (bound, seen) = play_mail(move cues, [], [])?
+    std.test.assert_eq("acknowledgements", seen.letters.len(), 65)
+    std.test.assert_eq("consumer", (bound.mail.consumer.count, bound.mail.consumer.kept.len()), (65u64, 64u64))
+}
+
+/// Checks a session that ended with some datagrams read and the others not.
+fn check_cut(ran: RanBound, reason: Reason, read: u64) needs { std.test.Asserts } {
+    check_released(RanBound { bound: ran.bound.clone(), seen: ran.seen.clone() }, over(reason, 0, 0), told(0))
+    std.test.assert_eq("acknowledgements", ran.seen.letters.len(), read)
+    assert ran.bound is .Ok(bound) && bound.mail.consumer.count == read
+}
+
+test "a stop and a hub that leaves close both sockets, and a datagram that waits stays unread" {
+    let answer = send(PICKED_REQUEST.len(), 0, ANSWER)
+    // The datagram and the stop come in the same wait, and the stop goes first.
+    let late = Cue { after: announced(), delay: 1000, act: .Datagram { bytes: std.slice.to_vec(DATA_V2), port: SENDER } }
+    check_cut(play_with(0, .Some(SENDER), World { cues: [answer.clone(), late.clone()], stop_at: .Some(1000) })?, .Cancelled, 0)
+    // Two datagrams and the end of the hub come in the same wait, which takes one of the two.
+    let again = mail(0, asks(0, 3))
+    check_cut(play_with(0, .Some(SENDER), World { cues: [answer, late, again, close(announced(), 0)] })?, .Closed, 1)
+}
+
+test "without a sender the leaf takes one datagram and answers nothing" {
+    let ran = play_with(0, .None, around([comes(5, .Datagram { bytes: std.slice.to_vec(DATA_V2), port: SENDER }), comes(5, .Datagram { bytes: std.slice.to_vec(DATA_V2), port: SENDER })]))?
+    std.test.assert_eq("letters", ran.seen.letters.len(), 0)
+    check_probes(ran, .Nothing, whole(DATA_V2))
+}

@@ -13,19 +13,21 @@ const MOST_TRIES: u64 = 4
 @derive(Copy, Eq, Show) pub struct NotBound { pub on: Transport, pub reason: std.sys.IoKind, pub tries: u64 }
 
 /// How the experiment went for the leaf.
-@derive(Eq) pub struct Bound { pub endpoint: Endpoint, pub tries: u64, pub visit: Probe, pub datagram: Probe, pub report: Report }
+@derive(Eq) pub struct Bound { pub endpoint: Endpoint, pub tries: u64, pub visit: Probe, pub datagram: Probe, pub mail: MailReport, pub report: Report }
 
 /// Opens the two sockets, says where they are in `Listen-IP` and in `/LNI/NA`, and only then
 /// connects to the hub at 127.0.0.1:`hub`. `listen_port` is the port to listen on, or zero
-/// for one that the system picks. `about` is the rest of the identity.
-pub fn run_bound(hub: u16, listen_port: u16, stop: i32, move about: Identity) -> Bound needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotBound, std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+/// for one that the system picks. `about` is the rest of the identity. With a `sender`, a
+/// port of 127.0.0.1, the leaf reads all datagrams from there and answers them.
+pub fn run_bound(hub: u16, listen_port: u16, sender: Option<u16>, stop: i32, move about: Identity) -> Bound needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotBound, std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let pair = open_pair(listen_port)?
     let endpoint = pair.endpoint
     let tries = pair.tries
     let door = door_of(.Some(move pair))
     defer close_door(move door)
+    if sender is .Some(port) { door.mail.sender = .Some(Endpoint { ip: std.sys.Ipv4Addr.LOCALHOST, port }) }
     let report = run(hub, stop, Identity { listen: .Some(endpoint), ..about }, mut door)?
-    Bound { endpoint, tries, visit: door.visit.clone(), datagram: door.datagram.clone(), report }
+    Bound { endpoint, tries, visit: door.visit.clone(), datagram: door.datagram.clone(), mail: mail_report(door.mail), report }
 }
 
 /// Only a UDP port that is taken is worth another try, and only if the system picks the

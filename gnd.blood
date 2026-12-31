@@ -1,0 +1,153 @@
+/// The header of a Gnutella2 datagram, and what a leaf remembers of the datagrams of one
+/// sender, so that it hands each packet on once.
+///
+/// The layout is that of gnutella2-spec, commit 8fbcbfc, specifications/udp-header.md.
+/// Nothing here has a socket or reads a clock. The command line does not use it. Tests and
+/// the experiment with datagrams do, from this same namespace.
+///
+/// It is a part of the layer on purpose: it takes packets of one part that are not
+/// compressed, and writes only plain acknowledgements. docs/research.md has the rules and
+/// the reasons for them.
+namespace g2ctl.session
+
+const GND_HEADER_BYTES: u64 = 8
+
+/// The most bytes after the header of a part, as a note in the wiki recommends.
+const MAX_GND_PAYLOAD: u64 = 476
+const MAX_DATAGRAM_BYTES: u64 = GND_HEADER_BYTES + MAX_GND_PAYLOAD
+
+const COMPRESSED_FLAG: u8 = 0x01
+const WANTS_ACK_FLAG: u8 = 0x02
+/// The low flags without a meaning. A receiver must drop a datagram that has one.
+const UNKNOWN_FLAGS: u8 = 0x0C
+/// The two flags of the longer acknowledgement, and the one that announces four more bytes.
+const EXTENDED_FLAGS: u8 = 0x30
+const MORE_BYTES_FLAG: u8 = 0x20
+
+/// How long a packet is remembered, from its first arrival, in milliseconds.
+const REMEMBER_MS: u64 = 30000
+/// How many packets are remembered. With the largest payload they hold 30464 bytes.
+const MOST_REMEMBERED: u64 = 64
+
+/// What a datagram says. The two bytes of a sequence are never read as a number.
+@derive(Copy) enum Datagram {
+    Data { sequence: [u8; 2], part: u8, wants_ack: bool, payload: [u8] },
+    /// The other end says that a part arrived. `extended` is the form with more flags.
+    Ack { extended: bool },
+}
+
+/// Why a datagram is dropped before anything is looked up.
+@derive(Copy) enum Drop { Short, NoTag, UnknownFlag, BadPart, BadAck, Fragment, Compressed, TooLong }
+
+/// How often each thing happened with the datagrams of the sender. Only `too_long` counts
+/// those of anybody: such a datagram is lost before the leaf learns who sent it.
+@derive(Eq, Show) pub struct Tally {
+    /// Data that this leaf can take. Each is new, or a copy, or a conflict, or found no room.
+    pub data: u64 = 0,
+    pub copies: u64 = 0,
+    /// A sequence came back with other bytes while its packet was remembered.
+    pub conflicts: u64 = 0,
+    pub full: u64 = 0,
+    /// New data that ../frame.blood does not read as exactly one whole packet.
+    pub bad_packets: u64 = 0,
+    pub acks: u64 = 0,
+    pub extended_acks: u64 = 0,
+    pub short: u64 = 0,
+    pub no_tag: u64 = 0,
+    pub unknown_flags: u64 = 0,
+    pub bad_parts: u64 = 0,
+    pub bad_acks: u64 = 0,
+    pub fragments: u64 = 0,
+    pub compressed: u64 = 0,
+    pub too_long: u64 = 0,
+}
+
+/// One whole packet, with the sequence that it came with.
+@derive(Eq, Show) pub struct Packet { pub sequence: [u8; 2], pub bytes: Vec<u8> }
+
+/// What to do about one datagram: hand the packet on, then send the acknowledgement.
+struct Arrival { packet: Option<Packet> = .None, ack: Option<[u8; 8]> = .None }
+
+struct Remembered { sequence: [u8; 2], payload: Vec<u8>, since: u64 }
+
+/// The memory for one sender. All its datagrams come from one IP address, so the sequence
+/// alone is the key.
+struct Receiver { remembered: Vec<Remembered> = [], tally: Tally = Tally {} }
+
+/// Reads a whole datagram. A count of zero marks an acknowledgement. Like data, it is
+/// dropped if it has an unknown flag, and one of the wrong form is dropped too.
+priv fn read_datagram(input: [u8]) -> Datagram fails { Drop } {
+    if input.len() < GND_HEADER_BYTES { fail .Short }
+    if !std.slice.eq(input[0..3], "GND") { fail .NoTag }
+    let flags = input[3]
+    let part = input[6]
+    let count = input[7]
+    let payload = input[GND_HEADER_BYTES..input.len()]
+    if flags & UNKNOWN_FLAGS != 0 { fail .UnknownFlag }
+    if count == 0 {
+        let more: u64 = if flags & MORE_BYTES_FLAG != 0 { 4 } else { 0 }
+        if part == 0 || payload.len() != more { fail .BadAck }
+        return .Ack { extended: flags & EXTENDED_FLAGS != 0 }
+    }
+    if part == 0 || part > count { fail .BadPart }
+    if count > 1 { fail .Fragment }
+    if flags & COMPRESSED_FLAG != 0 { fail .Compressed }
+    if payload.len() > MAX_GND_PAYLOAD { fail .TooLong }
+    .Data { sequence: [input[4], input[5]], part, wants_ack: flags & WANTS_ACK_FLAG != 0, payload }
+}
+
+/// The plain acknowledgement of a part.
+priv fn ack_of(sequence: [u8; 2], part: u8) -> [u8; 8] {
+    ['G', 'N', 'D', 0, sequence[0], sequence[1], part, 0]
+}
+
+/// Takes one datagram of the sender. A packet is remembered before it is handed on, so
+/// nothing that happens to its acknowledgement can hand it on again.
+priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
+    let datagram = match try read_datagram(input) {
+        .Ok(datagram) => datagram,
+        .Err(why) => {
+            count_drop(mut r.tally, why)
+            return Arrival {}
+        }
+    }
+    let .Data { sequence, part, wants_ack, payload } = datagram else {
+        if datagram is .Ack { extended: true } { r.tally.extended_acks += 1 } else { r.tally.acks += 1 }
+        return Arrival {}
+    }
+    r.tally.data += 1
+    r.remembered.retain(|old| now - old.since < REMEMBER_MS)
+    let ack: Option<[u8; 8]> = if wants_ack { .Some(ack_of(sequence, part)) } else { .None }
+    if r.remembered.find_index(|old| old.sequence == sequence) is .Some(at) {
+        // An acknowledgement here would say that the other bytes have arrived.
+        if !std.slice.eq(r.remembered[at].payload, payload) {
+            r.tally.conflicts += 1
+            return Arrival {}
+        }
+        r.tally.copies += 1
+        return Arrival { ack }
+    }
+    if r.remembered.len() == MOST_REMEMBERED {
+        r.tally.full += 1
+        return Arrival {}
+    }
+    r.remembered.push(Remembered { sequence, payload: std.slice.to_vec(payload), since: now })
+    if try { g2ctl.frame.read(payload)? } is .Err(_) {
+        r.tally.bad_packets += 1
+        return Arrival { ack }
+    }
+    Arrival { packet: .Some(Packet { sequence, bytes: std.slice.to_vec(payload) }), ack }
+}
+
+priv fn count_drop(mut t: Tally, why: Drop) {
+    match why {
+        .Short => { t.short += 1 }
+        .NoTag => { t.no_tag += 1 }
+        .UnknownFlag => { t.unknown_flags += 1 }
+        .BadPart => { t.bad_parts += 1 }
+        .BadAck => { t.bad_acks += 1 }
+        .Fragment => { t.fragments += 1 }
+        .Compressed => { t.compressed += 1 }
+        .TooLong => { t.too_long += 1 }
+    }
+}

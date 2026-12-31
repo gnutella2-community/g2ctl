@@ -1,38 +1,42 @@
-/// The executable of the bind-first experiment. It is not part of the command line of
-/// g2ctl. scripts/build-leaf.sh puts this file in the place of ../loopback/main.blood.
+/// The executable of the bind-first experiment, and of the one with datagrams, which gives
+/// it a third port. It is not part of the command line of g2ctl. scripts/build-leaf.sh puts this file in the place of ../loopback/main.blood.
 namespace g2ctl.loopback
 
-const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-bind-first HUB_PORT LISTEN_PORT\n\nOpens a TCP and a UDP socket on 127.0.0.1:LISTEN_PORT, or on a port that the system\npicks for 0, then runs one Gnutella2 leaf session with the test hub that listens on\n127.0.0.1:HUB_PORT. Use it only for the experiment in docs/research.md. Input on\nstdin, or its end, stops the leaf.\n"
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-bind-first HUB_PORT LISTEN_PORT [SENDER_PORT]\n\nOpens a TCP and a UDP socket on 127.0.0.1:LISTEN_PORT, or on a port that the system\npicks for 0, then runs one Gnutella2 leaf session with the test hub that listens on\n127.0.0.1:HUB_PORT. With SENDER_PORT, it also reads the Gnutella2 datagrams of\n127.0.0.1:SENDER_PORT and acknowledges them. Use it only for the experiments in\ndocs/research.md. Input on stdin, or its end, stops the leaf.\n"
 
 const STDIN: i32 = 0
 
 /// How long the leaf stays after its report, at most, in milliseconds.
 const LINGER_MS: u64 = 5000
 
-/// Reads two ports. Only the second can be zero.
-priv fn parse_ports(args: Vec<str>) -> Option<(u16, u16)> {
-    if args.len() != 2 {
+@derive(Copy) struct Ports { hub: u16, listen: u16, sender: Option<u16> }
+
+/// Reads two ports or three. Only the second can be zero.
+priv fn parse_ports(args: Vec<str>) -> Option<Ports> {
+    if args.len() != 2 && args.len() != 3 {
         return .None
     }
     let .Some(hub) = parse_port(args[0]) else { return .None }
-    if args[1] == "0" {
-        return .Some((hub, 0))
+    let listen: Option<u16> = if args[1] == "0" { .Some(0) } else { parse_port(args[1]) }
+    let .Some(listen) = listen else { return .None }
+    if args.len() == 2 {
+        return .Some(Ports { hub, listen, sender: .None })
     }
-    let .Some(listen) = parse_port(args[1]) else { return .None }
-    .Some((hub, listen))
+    let .Some(sender) = parse_port(args[2]) else { return .None }
+    .Some(Ports { hub, listen, sender: .Some(sender) })
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity, g2ctl.tree.Unwritable } {
-    let .Some((hub, listen)) = parse_ports(std.os.args()) else {
+    let .Some(ports) = parse_ports(std.os.args()) else {
         std.sys.Stdio.write_err_bytes(USAGE)?
         return 2
     }
     let code: u8 = 1
     let text = try {
-        let bound = g2ctl.session.run_bound(hub, listen, STDIN, identity())?
+        let bound = g2ctl.session.run_bound(ports.hub, ports.listen, ports.sender, STDIN, identity())?
         let report = bound.report
         if report.outcome is .Over { end } && end.reason == .Closed { code = 0 }
-        "port=${bound.endpoint.port} tries=${bound.tries} tcp=${shown(bound.visit)} udp=${shown(bound.datagram)} connected=${report.connected} pings=${report.pings} pongs=${report.pongs} others=${report.others} held=${report.held} waits=${report.waits} outcome=${report.outcome}\n"
+        "port=${bound.endpoint.port} tries=${bound.tries} tcp=${shown(bound.visit)} udp=${shown(bound.datagram)} connected=${report.connected} pings=${report.pings} pongs=${report.pongs} others=${report.others} held=${report.held} waits=${report.waits} outcome=${report.outcome}${if ports.sender.is_some() { shown_mail(bound.mail) } else { "" }}\n"
     } catch {
         g2ctl.session.NotBound { on, reason, tries } => "unbound=${on} tries=${tries} reason=${reason}\n",
         _ => ?,
@@ -56,6 +60,19 @@ priv fn shown(probe: g2ctl.session.Probe) -> str {
         .TimedOut => "timed-out",
         .Failed { .. } => "failed",
     }
+}
+
+/// What the leaf did with datagrams. The consumer's packets come in their order, each with
+/// the two bytes of its sequence.
+priv fn shown_mail(mail: g2ctl.session.MailReport) -> str {
+    let kept = ""
+    for packet in mail.consumer.kept {
+        kept.push(" ")
+        std.enc.push_hex_in(mut kept, packet.sequence, 2, .Lower)
+        kept.push(":")
+        std.enc.push_hex_in(mut kept, packet.bytes, packet.bytes.len(), .Lower)
+    }
+    " consumed=${mail.consumer.count}${kept} strangers=${mail.strangers} acks_sent=${mail.acks_sent} acks_failed=${mail.acks_failed} failed=${mail.failed} tally=${mail.tally}"
 }
 
 /// Stays until the end of the input, for a short time. By now the leaf has closed all of

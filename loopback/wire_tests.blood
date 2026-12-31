@@ -27,8 +27,15 @@ enum Act {
     Visit,
     VisitSends { bytes: Vec<u8> },
     VisitEnds,
-    Datagram { bytes: Vec<u8> },
+    /// Somebody at this port sends a datagram to the leaf.
+    Datagram { bytes: Vec<u8>, port: u16 = 1, ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST },
 }
+
+const CUT_SEND: i32 = -1
+
+/// A datagram, the address at the other end, and how many bytes the hub had on TCP when the leaf
+/// sent it.
+@derive(Eq, Show) struct Letter { port: u16, bytes: Vec<u8>, ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST, tcp: u64 = 0 }
 
 /// The hub does this so many milliseconds after it has received so many bytes, and
 /// after the cue before it.
@@ -68,7 +75,13 @@ struct World {
     visits: u64 = 0,
     visitor_inbox: Vec<u8> = [],
     visitor_ended: bool = false,
-    datagrams: Vec<Vec<u8>> = [],
+    datagrams: Vec<Letter> = [],
+    /// The errors of the first reads and of the first sends of datagrams. Zero is none, and
+    /// `CUT_SEND` a send that takes one byte less.
+    mail_errors: Vec<i32> = [],
+    send_errors: Vec<i32> = [],
+    /// The datagrams that the leaf sent, or tried to send.
+    letters: Vec<Letter> = [],
     now_ns: u64 = 0,
     next_cue: u64 = 0,
     cue_at: Option<u64> = .None,
@@ -103,6 +116,7 @@ struct Seen {
     queues_closed: u64,
     address: str,
     calls: Vec<str>,
+    letters: Vec<Letter>,
 }
 
 fn world_ms(w: World) -> u64 { w.now_ns / 1000000 }
@@ -126,7 +140,7 @@ fn play(mut w: World) {
             .Visit => { w.visits += 1 }
             .VisitSends { bytes } => w.visitor_inbox.push_bytes(bytes),
             .VisitEnds => { w.visitor_ended = true }
-            .Datagram { bytes } => w.datagrams.push(bytes.clone()),
+            .Datagram { bytes, port, ip } => w.datagrams.push(Letter { port, bytes: bytes.clone(), ip }),
         }
         w.next_cue += 1
         w.cue_at = .None
@@ -280,9 +294,18 @@ fn read_visitor_in(mut w: World, most: u64) -> Result<Vec<u8>, i32> {
 }
 
 /// Gives the next datagram. One that is too long is lost, as on Linux.
-fn datagram_in(mut w: World, most: u64) -> Result<Vec<u8>, i32> {
-    let bytes = w.datagrams.remove(0) catch { std.NotFound { .. } => return .Err(std.os.EAGAIN) }
-    if bytes.len() > most { .Err(std.os.EMSGSIZE) } else { .Ok(bytes) }
+fn datagram_in(mut w: World, most: u64) -> Result<Letter, i32> {
+    let code = w.mail_errors.remove(0) catch { std.NotFound { .. } => 0 }
+    if code != 0 { return .Err(code) }
+    let letter = w.datagrams.remove(0) catch { std.NotFound { .. } => return .Err(std.os.EAGAIN) }
+    if letter.bytes.len() > most { .Err(std.os.EMSGSIZE) } else { .Ok(letter) }
+}
+
+fn send_in(mut w: World, port: u16, bytes: Vec<u8>) -> Result<u64, i32> {
+    let code = w.send_errors.remove(0) catch { std.NotFound { .. } => 0 }
+    w.letters.push(Letter { port, bytes: bytes.clone(), tcp: w.got.len() })
+    if code == CUT_SEND { return .Ok(bytes.len() - 1) }
+    if code != 0 { .Err(code) } else { .Ok(bytes.len()) }
 }
 
 fn name_of(fd: i32) -> str {
@@ -298,7 +321,8 @@ shareable service Wire {
     fn bind(address: str) -> Result<(), i32>;
     fn accept() -> Result<(), i32>;
     fn read_visitor(most: u64) -> Result<Vec<u8>, i32>;
-    fn datagram(most: u64) -> Result<Vec<u8>, i32>;
+    fn datagram(most: u64) -> Result<Letter, i32>;
+    fn send(port: u16, bytes: Vec<u8>) -> Result<u64, i32>;
     fn wait(wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32>;
     fn write(bytes: Vec<u8>) -> Result<u64, i32>;
     fn read(most: u64) -> Result<Vec<u8>, i32>;
@@ -333,8 +357,11 @@ layer WireOf(move world: World): Wire {
     fn read_visitor(most: u64) -> Result<Vec<u8>, i32> {
         std.sync.Shared.with_mutex<World, Result<Vec<u8>, i32>>(state, |mut w: World| -> Result<Vec<u8>, i32> { read_visitor_in(mut w, most) })
     }
-    fn datagram(most: u64) -> Result<Vec<u8>, i32> {
-        std.sync.Shared.with_mutex<World, Result<Vec<u8>, i32>>(state, |mut w: World| -> Result<Vec<u8>, i32> { datagram_in(mut w, most) })
+    fn datagram(most: u64) -> Result<Letter, i32> {
+        std.sync.Shared.with_mutex<World, Result<Letter, i32>>(state, |mut w: World| -> Result<Letter, i32> { datagram_in(mut w, most) })
+    }
+    fn send(port: u16, bytes: Vec<u8>) -> Result<u64, i32> {
+        std.sync.Shared.with_mutex<World, Result<u64, i32>>(state, |mut w: World| -> Result<u64, i32> { send_in(mut w, port, bytes) })
     }
     fn wait(wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> {
         std.sync.Shared.with_mutex<World, Result<Woke, i32>>(state, |mut w: World| -> Result<Woke, i32> { wait_in(mut w, wanted, timeout_ns) })
@@ -357,7 +384,7 @@ layer WireOf(move world: World): Wire {
     }
     fn seen() -> Seen {
         std.sync.Shared.with_mutex<World, Seen>(state, |mut w: World| -> Seen {
-            Seen { got: w.got.clone(), now: world_ms(w), waits: w.waits, left_when_full: w.left_when_full, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: w.address.clone(), calls: w.calls.clone() }
+            Seen { got: w.got.clone(), now: world_ms(w), waits: w.waits, left_when_full: w.left_when_full, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: w.address.clone(), calls: w.calls.clone(), letters: w.letters.clone() }
         })
     }
 }
@@ -466,9 +493,9 @@ layer WireNet: std.sys.Net needs { Wire } {
     }
     fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
         match Wire.datagram(max) {
-            .Ok(bytes) => {
-                into.push_bytes(bytes)
-                std.sys.DatagramInfo { addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 1 }, len: bytes.len() }
+            .Ok(letter) => {
+                into.push_bytes(letter.bytes)
+                std.sys.DatagramInfo { addr: std.sys.SocketAddr.V4 { ip: letter.ip, port: letter.port }, len: letter.bytes.len() }
             }
             .Err(code) => fail std.sys.io_of(code, ""),
         }
@@ -482,5 +509,13 @@ layer WireNet: std.sys.Net needs { Wire } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unused() }
     fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
-    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    /// The leaf sends from the socket that it bound, and to 127.0.0.1 only.
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let .V4 { ip, port } = addr else { fail unused() }
+        if fd.borrow().raw_fd() != DATAGRAMS_FD || ip != std.sys.Ipv4Addr.LOCALHOST { fail unused() }
+        match Wire.send(port, std.slice.to_vec(bytes)) {
+            .Ok(count) => count,
+            .Err(code) => fail std.sys.io_of(code, ""),
+        }
+    }
 }

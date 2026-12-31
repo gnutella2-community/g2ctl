@@ -1,0 +1,184 @@
+/// Tests of the datagram header and of what a leaf remembers, without a socket or a clock.
+///
+/// V1 to V3 are the fixtures of gnutella2-spec, commit 8fbcbfc, tests/udp-header.json. The
+/// other bytes are synthetic, and written here by hand.
+namespace g2ctl.session
+
+const GND_V1: [u8; 13] = [0x47, 0x4E, 0x44, 0x00, 0x00, 0x01, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02]
+const GND_V2: [u8; 13] = [0x47, 0x4E, 0x44, 0x02, 0x00, 0x02, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02]
+const GND_V3: [u8; 8] = [0x47, 0x4E, 0x44, 0x00, 0x00, 0x02, 0x01, 0x00]
+const GND_A: [u8; 5] = [0x40, 0x02, 0x41, 0x01, 0x02]
+
+/// A datagram with these flags, sequence, part and count, and then these bytes.
+fn gnd(flags: u8, sequence: [u8; 2], part: u8, count: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = ['G', 'N', 'D', flags, sequence[0], sequence[1], part, count]
+    out.push_bytes(payload)
+    out
+}
+
+/// What one datagram leads to: the acknowledgement, and the packet that is handed on.
+fn check_arrival(name: str, got: Arrival, ack: [u8], packet: [u8]) needs { std.test.Asserts } {
+    let answer: Vec<u8> = if got.ack is .Some(bytes) { std.slice.to_vec(bytes) } else { [] }
+    let handed: Vec<u8> = if got.packet is .Some(one) { one.bytes.clone() } else { [] }
+    std.test.assert_eq("${name}: acknowledgement", answer, std.slice.to_vec(ack))
+    std.test.assert_eq("${name}: packet", handed, std.slice.to_vec(packet))
+}
+
+test "V1 and V2 are handed on once, and each V2 gets V3" {
+    let r = Receiver {}
+    check_arrival("V1", arrive(mut r, 0, GND_V1), "", GND_A)
+    check_arrival("V2", arrive(mut r, 1, GND_V2), GND_V3, GND_A)
+    check_arrival("V2 again", arrive(mut r, 2, GND_V2), GND_V3, "")
+    std.test.assert_eq("tally", r.tally, Tally { data: 3, copies: 1 })
+}
+
+test "V3 gets no answer and hands nothing on" {
+    let r = Receiver {}
+    check_arrival("V3", arrive(mut r, 0, GND_V3), "", "")
+    std.test.assert_eq("tally", r.tally, Tally { acks: 1 })
+}
+
+test "the two bytes of a sequence come back as they came" {
+    let r = Receiver {}
+    check_arrival("12 A7", arrive(mut r, 0, [0x47, 0x4E, 0x44, 0x02, 0x12, 0xA7, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02]), [0x47, 0x4E, 0x44, 0x00, 0x12, 0xA7, 0x01, 0x00], GND_A)
+    check_arrival("A7 12", arrive(mut r, 0, gnd(2, [0xA7, 0x12], 1, 1, GND_A)), [0x47, 0x4E, 0x44, 0x00, 0xA7, 0x12, 0x01, 0x00], GND_A)
+}
+
+test "the high flags of data are ignored, and the answer is plain" {
+    for high in [0x10u8, 0x20, 0x40, 0x80, 0xF0] {
+        let r = Receiver {}
+        check_arrival("${high}", arrive(mut r, 0, gnd(high | 2, [0, 2], 1, 1, GND_A)), GND_V3, GND_A)
+        check_arrival("${high}, no request", arrive(mut r, 0, gnd(high, [0, 3], 1, 1, GND_A)), "", GND_A)
+    }
+}
+
+test "an acknowledgement of any form gets no answer and hands nothing on" {
+    let cases: Vec<(str, Vec<u8>, Tally)> = [
+        ("another part", gnd(0, [0, 2], 7, 0, ""), Tally { acks: 1 }),
+        ("flags of data", gnd(3, [0, 2], 1, 0, ""), Tally { acks: 1 }),
+        ("10", gnd(0x10, [0, 2], 1, 0, ""), Tally { extended_acks: 1 }),
+        ("20", gnd(0x20, [0, 2], 1, 0, [1, 0, 0, 0]), Tally { extended_acks: 1 }),
+        ("30", gnd(0x30, [0, 2], 1, 0, [1, 0, 0, 0]), Tally { extended_acks: 1 }),
+        // These four bytes are a whole ping, and still no packet.
+        ("20 with a ping", gnd(0x20, [0, 2], 1, 0, [0x48, 0x00, 0x50, 0x49]), Tally { extended_acks: 1 }),
+        ("20 without its bytes", gnd(0x20, [0, 2], 1, 0, ""), Tally { bad_acks: 1 }),
+        ("20 with five bytes", gnd(0x20, [0, 2], 1, 0, [1, 0, 0, 0, 0]), Tally { bad_acks: 1 }),
+        ("a packet after it", gnd(0, [0, 2], 1, 0, GND_A), Tally { bad_acks: 1 }),
+        ("part zero", gnd(0, [0, 2], 0, 0, ""), Tally { bad_acks: 1 }),
+        ("an unknown flag", gnd(4, [0, 2], 1, 0, ""), Tally { unknown_flags: 1 }),
+    ]
+    for case in cases {
+        let r = Receiver {}
+        check_arrival(case.0, arrive(mut r, 0, case.1), "", "")
+        std.test.assert_eq(case.0, r.tally, case.2)
+    }
+}
+
+test "what is outside the profile is dropped without an answer, and leaves nothing behind" {
+    // The zlib form of the packet /A, as Python's zlib writes it.
+    let zlib: Vec<u8> = [0x78, 0x9C, 0x73, 0x60, 0x72, 0x64, 0x64, 0x02, 0x00, 0x02, 0x14, 0x00, 0x87]
+    let cases: Vec<(str, Vec<u8>, Tally)> = [
+        ("another tag", [0x47, 0x4E, 0x45, 0x02, 0x00, 0x02, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02], Tally { no_tag: 1 }),
+        ("flag 04", gnd(6, [0, 2], 1, 1, GND_A), Tally { unknown_flags: 1 }),
+        ("flag 08", gnd(10, [0, 2], 1, 1, GND_A), Tally { unknown_flags: 1 }),
+        ("part zero", gnd(2, [0, 2], 0, 1, GND_A), Tally { bad_parts: 1 }),
+        ("part 2 of 1", gnd(2, [0, 2], 2, 1, GND_A), Tally { bad_parts: 1 }),
+        ("part 1 of 2", gnd(2, [0, 2], 1, 2, GND_A), Tally { fragments: 1 }),
+        ("part 2 of 2", gnd(2, [0, 2], 2, 2, GND_A), Tally { fragments: 1 }),
+        ("compressed", gnd(3, [0, 2], 1, 1, zlib), Tally { compressed: 1 }),
+        ("477 bytes", gnd(2, [0, 2], 1, 1, packet_of(477)), Tally { too_long: 1 }),
+    ]
+    for case in cases {
+        let r = Receiver {}
+        check_arrival(case.0, arrive(mut r, 0, case.1), "", "")
+        std.test.assert_eq(case.0, r.tally, case.2)
+        check_arrival("V2 after ${case.0}", arrive(mut r, 0, GND_V2), GND_V3, GND_A)
+    }
+}
+
+test "every cut of a header is too short, the empty datagram included" {
+    for size in 0..8u64 {
+        let r = Receiver {}
+        check_arrival("${size} bytes", arrive(mut r, 0, GND_V2[0..size]), "", "")
+        std.test.assert_eq("${size} bytes", r.tally, Tally { short: 1 })
+    }
+}
+
+/// One whole packet of this many bytes, 260 or more: control byte 80, two bytes of length,
+/// the name A.
+fn packet_of(size: u64) -> Vec<u8> {
+    let body = size - 4
+    let out: Vec<u8> = [0x80, (body & 0xFF).to_u8(), (body >> 8).to_u8(), 0x41]
+    for _ in 0..body { out.push(0x55) }
+    out
+}
+
+test "a payload of 476 bytes is taken whole" {
+    let r = Receiver {}
+    check_arrival("476 bytes", arrive(mut r, 0, gnd(2, [0, 2], 1, 1, packet_of(476))), GND_V3, packet_of(476))
+}
+
+test "a good header around anything but one whole packet is acknowledged, and nothing is handed on" {
+    let two = std.slice.to_vec(GND_A)
+    two.push_bytes(GND_A)
+    let cases: Vec<(str, Vec<u8>)> = [
+        ("nothing", []), ("a cut packet", [0x40, 0x02, 0x41, 0x01]), ("two packets", two),
+        ("a zero byte", [0x00]), ("a reserved bit", [0x41, 0x02, 0x41, 0x01, 0x02]),
+    ]
+    for case in cases {
+        let r = Receiver {}
+        let datagram = gnd(2, [0, 2], 1, 1, case.1)
+        check_arrival(case.0, arrive(mut r, 0, datagram), GND_V3, "")
+        check_arrival("${case.0} again", arrive(mut r, 1, datagram), GND_V3, "")
+        std.test.assert_eq(case.0, r.tally, Tally { data: 2, bad_packets: 1, copies: 1 })
+    }
+}
+
+test "the same packet with another sequence is another packet" {
+    let r = Receiver {}
+    check_arrival("first", arrive(mut r, 0, gnd(0, [0, 2], 1, 1, GND_A)), "", GND_A)
+    check_arrival("second", arrive(mut r, 0, gnd(0, [2, 0], 1, 1, GND_A)), "", GND_A)
+}
+
+test "a copy that asks for an answer gets one, even if the first one did not" {
+    let r = Receiver {}
+    check_arrival("first", arrive(mut r, 0, gnd(0, [0, 2], 1, 1, GND_A)), "", GND_A)
+    check_arrival("copy", arrive(mut r, 1, GND_V2), GND_V3, "")
+}
+
+test "a sequence that comes back with other bytes is dropped, and the first ones stay" {
+    let r = Receiver {}
+    check_arrival("first", arrive(mut r, 0, GND_V2), GND_V3, GND_A)
+    check_arrival("other bytes", arrive(mut r, 1, gnd(2, [0, 2], 1, 1, [0x40, 0x02, 0x41, 0x01, 0x03])), "", "")
+    check_arrival("the first again", arrive(mut r, 2, GND_V2), GND_V3, "")
+    std.test.assert_eq("tally", r.tally, Tally { data: 3, conflicts: 1, copies: 1 })
+}
+
+test "a packet is remembered for 30000 ms from its first arrival" {
+    let start: u64 = 5000
+    for case in [(29999u64, false), (30000, true), (30001, true)] {
+        let r = Receiver {}
+        check_arrival("first", arrive(mut r, start, GND_V2), GND_V3, GND_A)
+        check_arrival("${case.0} ms", arrive(mut r, start + case.0, GND_V2), GND_V3, if case.1 { GND_A[0..5] } else { "" })
+    }
+}
+
+test "copies do not make the time longer" {
+    let r = Receiver {}
+    check_arrival("first", arrive(mut r, 0, GND_V2), GND_V3, GND_A)
+    for now in [10000u64, 20000, 29999] { check_arrival("${now} ms", arrive(mut r, now, GND_V2), GND_V3, "") }
+    check_arrival("30000 ms", arrive(mut r, 30000, GND_V2), GND_V3, GND_A)
+    check_arrival("30001 ms", arrive(mut r, 30001, GND_V2), GND_V3, "")
+}
+
+test "64 packets are remembered, a 65th waits, and room comes back one packet at a time" {
+    let r = Receiver {}
+    for i in 0..64u64 { check_arrival("${i}", arrive(mut r, i, gnd(2, [1, i.to_u8()], 1, 1, GND_A)), [0x47, 0x4E, 0x44, 0x00, 0x01, i.to_u8(), 0x01, 0x00], GND_A) }
+    check_arrival("the 65th", arrive(mut r, 100, GND_V2), "", "")
+    check_arrival("a copy", arrive(mut r, 100, gnd(2, [1, 0], 1, 1, GND_A)), [0x47, 0x4E, 0x44, 0x00, 0x01, 0x00, 0x01, 0x00], "")
+    std.test.assert_eq("tally", r.tally, Tally { data: 66, full: 1, copies: 1 })
+    check_arrival("before the first is forgotten", arrive(mut r, 29999, GND_V2), "", "")
+    check_arrival("after", arrive(mut r, 30000, GND_V2), GND_V3, GND_A)
+    std.test.assert_eq("remembered", r.remembered.len(), 64)
+    check_arrival("one more", arrive(mut r, 30000, gnd(2, [3, 3], 1, 1, GND_A)), "", "")
+}

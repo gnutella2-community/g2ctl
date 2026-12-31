@@ -3,8 +3,9 @@
 ///
 /// A `Pair` owns the two sockets, and a `Door` owns the pair and the one connection that it
 /// accepts. This file does not open a pair: only the bind-first experiment does, in
-/// ../bind-first/bound.blood. `watch` and `serve` take what comes in. Neither reads anything
-/// as Gnutella2: they show that bytes arrive, and that is all.
+/// ../bind-first/bound.blood. `watch` and `serve` take what comes in. This file reads nothing
+/// as Gnutella2: it shows that bytes arrive, and that is all. A door with the address of a
+/// sender gives its datagrams to mail.blood instead.
 namespace g2ctl.session
 
 /// The most bytes that a check sends.
@@ -42,11 +43,12 @@ pub linear struct Door {
     priv visit_bytes: std.bytes.Bytes,
     priv visit_until: u64,
     priv datagram: Probe,
+    priv mail: Mail,
 }
 
 /// The door with these sockets, or with none.
 pub fn door_of(move pair: Option<Pair>) -> Door {
-    Door { pair, visitor: .None, visit: .Nothing, visit_bytes: std.bytes.Bytes.with_capacity(MOST_PROBE_BYTES + 1), visit_until: 0, datagram: .Nothing }
+    Door { pair, visitor: .None, visit: .Nothing, visit_bytes: std.bytes.Bytes.with_capacity(MOST_PROBE_BYTES + 1), visit_until: 0, datagram: .Nothing, mail: Mail {} }
 }
 
 /// Closes all that the door still has.
@@ -60,7 +62,7 @@ pub fn close_door(move door: Door) needs { std.sys.Net } {
     }
 }
 
-/// Starts to wait for one connection and one datagram.
+/// Starts to wait for one connection, and for datagrams.
 priv fn watch(door: Door, mut w: Waiter) needs { std.sys.Poll } fails { std.sys.IoError } {
     let .Some(pair) = door.pair else { return }
     std.sys.Poll.register_fd(mut w.poller, pair.listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
@@ -74,11 +76,11 @@ priv fn visit_deadline(door: Door) -> Option<u64> {
 
 /// Takes what a wait found: a connection, some of its bytes, a datagram. It does one read
 /// of each at most, so that the session with the hub does not wait for them. After the
-/// first connection and the first datagram it waits for no other.
+/// first connection it waits for no other, and after the first datagram only if the door
+/// has a sender.
 priv fn serve(mut door: Door, mut w: Waiter, ready: Ready) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    if ready.datagrams && take_datagram(door) is .Some(probe) {
-        door.datagram = probe
-        if door.pair is .Some(pair) { std.sys.Poll.deregister(mut w.poller, pair.datagrams.borrow().raw_fd())? }
+    if ready.datagrams && !next_datagram(mut door, now_ms(w)) && door.pair is .Some(pair) {
+        std.sys.Poll.deregister(mut w.poller, pair.datagrams.borrow().raw_fd())?
     }
     if ready.listener { let_in(mut door, mut w)? }
     if ready.visitor && door.visitor is .Some(fd) { door.visit = read_visit(fd, mut door.visit_bytes) }
@@ -123,6 +125,16 @@ priv fn read_visit(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> Probe needs { s
         .Err(e) if is_temporary(e.kind) => .Open,
         .Err(e) => .Failed { reason: e.kind },
     }
+}
+
+/// Takes one datagram. Returns whether to wait for another one.
+priv fn next_datagram(mut door: Door, now: u64) -> bool needs { std.sys.Net } {
+    if door.mail.sender is .Some(sender) && door.pair is .Some(pair) {
+        return take_mail(mut door.mail, pair.datagrams, sender, now)
+    }
+    let .Some(probe) = take_datagram(door) else { return true }
+    door.datagram = probe
+    false
 }
 
 /// Reads one datagram, or nothing if there is none after all.
