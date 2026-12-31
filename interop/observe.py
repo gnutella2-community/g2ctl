@@ -10,7 +10,7 @@ relay, "end", how that direction ended, or "lost", if the relay could not pass b
 
 The reader first takes the three text blocks, and then goes from packet to packet by the
 lengths in their headers. It does not search for bytes, so a ping inside another packet is
-not a ping. It shares no code with g2ctl. A pong that it sees passed the relay: that the hub
+not a ping. It shares no code with g2ctl. A pong that it sees reached the relay: that the hub
 read it is another question.
 """
 import json
