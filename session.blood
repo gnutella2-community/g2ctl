@@ -6,7 +6,8 @@
 /// `transport_failed`, `cancel`). After each event it calls `step` until that gives
 /// `Waiting` or `Ended`, and then writes what `pending` holds.
 ///
-/// Only tests use it so far, so its functions are private to the namespace.
+/// The command line does not use it. Tests and the loopback experiment do, from this
+/// same namespace, so its functions are private to it.
 /// docs/research.md has the rules and the reasons for them.
 namespace g2ctl.session
 

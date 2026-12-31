@@ -1,0 +1,286 @@
+/// Tests of the adapter with a scripted socket, queue and clock. The literal blocks
+/// are those of ../session_tests.blood, written again here because this package has
+/// no tests of the other one.
+namespace g2ctl.session
+
+const REQUEST: str = "GNUTELLA CONNECT/0.6\r\nListen-IP: 192.0.2.1:6346\r\nRemote-IP: 198.51.100.2\r\nUser-Agent: ExampleLeaf 1.0\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+const ANSWER: str = "GNUTELLA/0.6 200 OK\r\nListen-IP: 198.51.100.2:6346\r\nRemote-IP: 192.0.2.1\r\nUser-Agent: ExampleHub 1.0\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\nX-Hub: True\r\nX-Hub-Needed: False\r\n\r\n"
+const CONFIRMED: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+const PING: [u8; 4] = [0x48, 0x00, 0x50, 0x49]
+const PONG: [u8; 3] = [0x08, 0x50, 0x4F]
+
+fn send(after: u64, delay: u64, bytes: [u8]) -> Cue {
+    Cue { after, delay, act: .Send { bytes: std.slice.to_vec(bytes) } }
+}
+
+fn times(count: u64, bytes: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for _ in 0..count { all.push_bytes(bytes) }
+    all
+}
+
+fn joined(first: [u8], second: [u8]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    all.push_bytes(first)
+    all.push_bytes(second)
+    all
+}
+
+/// The bytes that the hub has when the session is active.
+fn opened() -> u64 { REQUEST.len() + CONFIRMED.len() }
+
+fn with_pongs(count: u64) -> Vec<u8> {
+    joined(joined(REQUEST, CONFIRMED), times(count, PONG))
+}
+
+struct Ran { report: Report, seen: Seen }
+
+/// Runs the adapter against this script, and checks that it closed what it opened.
+fn play_all(move world: World) -> Ran needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity } {
+    let sockets: u64 = if world.dial == .Fails { 0 } else { 1 }
+    provide { WireOf(move world), WireClock, WirePoll, WireNet } {
+        let identity = Identity { listen_ip: "192.0.2.1:6346", remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+        let report = run(4242, STOP_FD, identity)?
+        let seen = Wire.seen()
+        std.test.assert_eq("sockets closed", seen.sockets_closed, sockets)
+        std.test.assert_eq("queues closed", seen.queues_closed, 1)
+        std.test.assert_eq("waits", report.waits, seen.waits)
+        Ran { report, seen }
+    }
+}
+
+fn over(reason: Reason, unread: u64, unsent: u64) -> Outcome { .Over { end: End { reason, unread, unsent } } }
+
+fn close(after: u64, delay: u64) -> Cue { Cue { after, delay, act: .Close } }
+
+/// The hub answers at once, sends these bytes when the session is active, and closes
+/// when it has this many pongs.
+fn hub(bytes: [u8], pongs: u64) -> Vec<Cue> {
+    [send(REQUEST.len(), 0, ANSWER), send(opened(), 0, bytes), close(opened() + pongs * PONG.len(), 0)]
+}
+
+/// Checks a session with these pings that ended well.
+fn check_clean(ran: Ran, pings: u64) needs { std.test.Asserts } {
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Closed, 0, 0))
+    std.test.assert_eq("connected", ran.report.connected, 1)
+    std.test.assert_eq("pings", ran.report.pings, pings)
+    std.test.assert_eq("held", ran.report.held, 0)
+    std.test.assert_eq("bytes at the hub", ran.seen.got, with_pongs(pings))
+}
+
+test "five pings and the end, right after the confirmation, get five pongs" {
+    let ran = play_all(World { cues: hub(times(5, PING), 0) })?
+    check_clean(ran, 5)
+    std.test.assert_eq("address", ran.seen.address, "127.0.0.1:4242")
+}
+
+test "five pings in single bytes get five pongs" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER)]
+    for byte in times(5, PING) { cues.push(send(opened(), 1, [byte])) }
+    cues.push(close(opened(), 0))
+    check_clean(play_all(World { cues: move cues })?, 5)
+}
+
+// The next two differ in one byte. In both, one wait finds that the socket can be
+// written and that the first ping is there.
+test "the last byte of the confirmation goes before a ping that is already there" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened() - 1, 0, PING), close(opened() + 3, 0)]
+    check_clean(play_all(World { cues: move cues, writes: [REQUEST.len(), CONFIRMED.len() - 1, 1] })?, 1)
+}
+
+test "a ping is early while one byte of the confirmation is missing" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened() - 1, 0, PING), close(opened() + 3, 0)]
+    let ran = play_all(World { cues: move cues, writes: [REQUEST.len(), CONFIRMED.len() - 1, 0] })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.EarlyData, 4, 1))
+    std.test.assert_eq("connected", ran.report.connected, 0)
+}
+
+test "a ping in the read of the answer is early" {
+    let bytes = joined(ANSWER, PING)
+    let ran = play_all(World { cues: [send(REQUEST.len(), 0, bytes)] })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.EarlyData, 4, 0))
+    std.test.assert_eq("bytes at the hub", ran.seen.got, joined(REQUEST, []))
+}
+
+test "writes of one byte send each byte once" {
+    check_clean(play_all(World { cues: hub(times(5, PING), 5), write_cap: 1 })?, 5)
+}
+
+test "writes that block send each byte once" {
+    let writes: Vec<u64> = [0, 5, 0, 0, 1, 1000, 0, 7, 0, 1000, 0, 2, 0, 0, 1]
+    check_clean(play_all(World { cues: hub(times(5, PING), 5), writes: move writes })?, 5)
+}
+
+test "an interrupted read is tried again" {
+    check_clean(play_all(World { cues: hub(PING, 1), interrupted_reads: 3 })?, 1)
+}
+
+test "a write that takes nothing without an error ends the session" {
+    let ran = play_all(World { cues: hub(PING, 1), mute: true })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Failed, 0, REQUEST.len()))
+}
+
+// 170 pongs are 510 bytes. The session then keeps 8192 bytes of pings, after the 680
+// bytes of the first 170. The adapter holds the rest of its second read of 8192, and
+// leaves 20000 - 2 * 8192 in the socket.
+test "5000 pings wait for a hub that does not read, and all get a pong" {
+    let ran = play_all(World { cues: hub(times(5000, PING), 5000), room: opened(), drains_at: .Some(3000) })?
+    check_clean(ran, 5000)
+    std.test.assert_eq("left in the socket", ran.seen.left_when_full, 3616)
+    assert ran.seen.waits < 60
+}
+
+test "a hub that never reads its pongs ends the session after five seconds" {
+    let ran = play_all(World { cues: hub(times(5000, PING), 5000), room: opened() })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.TimedOut { on: .Write }, 8192, 510))
+    std.test.assert_eq("held", ran.report.held, 7512)
+    std.test.assert_eq("time", ran.seen.now, 5000)
+    assert ran.seen.waits < 10
+}
+
+test "a hub that goes on after a bad packet does not keep the adapter busy" {
+    let bytes = joined(PING, [0x00])
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 0, bytes), send(opened(), 10, times(5000, PING))]
+    let ran = play_all(World { cues: move cues, room: opened(), drains_at: .Some(3000) })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.BadPacket { reason: .ZeroControlByte }, 1, 0))
+    std.test.assert_eq("held", ran.report.held, 8192)
+    std.test.assert_eq("bytes at the hub", ran.seen.got, with_pongs(1))
+    assert ran.seen.waits < 10
+}
+
+test "a pong goes out before the end of a cut packet is reported" {
+    let bytes = joined(PING, PING[0..3])
+    let ran = play_all(World { cues: hub(bytes, 0), room: opened(), drains_at: .Some(2000) })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.CutShort, 3, 0))
+    std.test.assert_eq("bytes at the hub", ran.seen.got, with_pongs(1))
+}
+
+test "a reset ends the session after the bytes that came before it" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 0, times(5, PING)), Cue { after: opened(), delay: 0, act: .Reset }]
+    let ran = play_all(World { cues: move cues })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Failed, 0, 15))
+    std.test.assert_eq("pings", ran.report.pings, 5)
+}
+
+test "bytes that came before a failed write are read" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 0, PING), send(opened(), 100, times(2, PING)), Cue { after: opened(), delay: 0, act: .Reset }]
+    let ran = play_all(World { cues: move cues, room: opened() })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Failed, 0, 9))
+    std.test.assert_eq("pings", ran.report.pings, 3)
+}
+
+test "after a failed write, no more bytes is not an end that the hub chose" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 0, joined(PING, PING[0..2])), Cue { after: opened(), delay: 100, act: .Reset }]
+    let ran = play_all(World { cues: move cues, room: opened() })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Failed, 2, 3))
+}
+
+test "stop comes before everything else" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 500, PING), close(opened(), 0)]
+    let ran = play_all(World { cues: move cues, stop_at: .Some(500) })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Cancelled, 0, 0))
+    std.test.assert_eq("pings", ran.report.pings, 0)
+}
+
+test "stop wakes a quiet session" {
+    let ran = play_all(World { cues: [send(REQUEST.len(), 0, ANSWER)], stop_at: .Some(30000) })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Cancelled, 0, 0))
+    std.test.assert_eq("time", ran.seen.now, 30000)
+    assert ran.seen.waits < 10
+}
+
+// A ping starts after a quiet minute, and its other half comes this much later.
+fn split_ping(rest: u64) -> World {
+    World { cues: [
+        send(REQUEST.len(), 0, ANSWER),
+        send(opened(), 60000, PING[0..2]),
+        send(opened(), rest, PING[2..4]),
+        close(opened() + 3, 0),
+    ] }
+}
+
+test "a split ping after a quiet minute has eight seconds" {
+    let just_before = play_all(split_ping(7999))?
+    check_clean(just_before, 1)
+    assert just_before.seen.waits < 10
+    check_clean(play_all(split_ping(8000))?, 1)
+    let after = play_all(split_ping(8001))?
+    std.test.assert_eq("outcome", after.report.outcome, over(.TimedOut { on: .Packet }, 2, 0))
+    std.test.assert_eq("time", after.seen.now, 68000)
+}
+
+fn late_answer(delay: u64) -> World {
+    World { cues: [send(REQUEST.len(), delay, ANSWER), close(opened(), 0)] }
+}
+
+test "the answer has ten seconds" {
+    check_clean(play_all(late_answer(9999))?, 0)
+    check_clean(play_all(late_answer(10000))?, 0)
+    let after = play_all(late_answer(10001))?
+    std.test.assert_eq("outcome", after.report.outcome, over(.TimedOut { on: .Answer }, 0, 0))
+    std.test.assert_eq("time", after.seen.now, 10000)
+}
+
+test "a silent hub costs three waits" {
+    let ran = play_all(World {})?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.TimedOut { on: .Answer }, 0, 0))
+    std.test.assert_eq("time", ran.seen.now, 10000)
+    std.test.assert_eq("waits", ran.seen.waits, 3)
+}
+
+test "waits that end early move no deadline" {
+    let ran = play_all(World { spurious: 500 })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.TimedOut { on: .Answer }, 0, 0))
+    std.test.assert_eq("waits", ran.seen.waits, 503)
+    // The connection opens and the request goes out after the 500 early waits.
+    std.test.assert_eq("time", ran.seen.now, 10500)
+}
+
+test "bytes that are already there count before a clock that is late" {
+    let world = late_answer(9000)
+    world.late_after = 9000
+    world.late_by = 5000
+    check_clean(play_all(move world)?, 0)
+}
+
+// The write is reported first, with the late time, and the step after it ends the
+// session before the rest of the packet is offered. The order is that of the session.
+test "after a late write, a packet that is late too has run out of time" {
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 0, joined(PING, PING[0..2])), send(opened(), 1000, PING[2..4])]
+    let ran = play_all(World { cues: move cues, room: opened(), drains_at: .Some(1000), late_after: 1000, late_by: 9000 })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.TimedOut { on: .Packet }, 2, 0))
+    std.test.assert_eq("bytes at the hub", ran.seen.got, with_pongs(1))
+}
+
+test "one read has all of the longest packet, also when the clock is late" {
+    let bytes = joined([0x80, 0xFC, 0x1F, 0x58], times(8188, [0x00]))
+    let cues: Vec<Cue> = [send(REQUEST.len(), 0, ANSWER), send(opened(), 100, bytes[0..1]), send(opened(), 100, bytes[1..8192]), close(opened(), 0)]
+    let ran = play_all(World { cues: move cues, late_after: 200, late_by: 20000 })?
+    std.test.assert_eq("outcome", ran.report.outcome, over(.Closed, 0, 0))
+    std.test.assert_eq("others", ran.report.others, 1)
+}
+
+test "the connection has four seconds to open" {
+    let late = play_all(World { opens_at: .None })?
+    std.test.assert_eq("outcome", late.report.outcome, .ConnectTimedOut)
+    std.test.assert_eq("time", late.seen.now, 4000)
+    std.test.assert_eq("bytes at the hub", late.seen.got.len(), 0)
+    check_clean(play_all(World { cues: hub(PING, 1), opens_at: .Some(3999), spurious: 5 })?, 1)
+}
+
+test "an attempt that succeeds or fails at once is the same" {
+    check_clean(play_all(World { cues: hub(PING, 1), dial: .Connected })?, 1)
+    let ran = play_all(World { dial: .Fails })?
+    std.test.assert_eq("outcome", ran.report.outcome, .NotConnected { reason: .Other { code: std.os.ENETUNREACH } })
+}
+
+test "a refused connection is no session" {
+    let ran = play_all(World { refuses: true })?
+    std.test.assert_eq("outcome", ran.report.outcome, .NotConnected { reason: .Other { code: std.os.ECONNREFUSED } })
+}
+
+test "stop ends an attempt to connect" {
+    let ran = play_all(World { opens_at: .None, stop_at: .Some(100) })?
+    std.test.assert_eq("outcome", ran.report.outcome, .ConnectCancelled)
+    std.test.assert_eq("time", ran.seen.now, 100)
+}

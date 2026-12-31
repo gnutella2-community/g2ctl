@@ -1,0 +1,9 @@
+// The manifest of the loopback experiment, apart from the command line in the parent
+// directory. scripts/loopback.sh builds it in a temporary directory, together with
+// the sources of the session. `.Net` is wider than the experiment: it allows any
+// address, and only link.blood keeps it to 127.0.0.1.
+Package {
+    name: "g2ctl-loopback"
+    entry: "g2ctl.loopback.main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+}
