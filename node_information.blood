@@ -1,15 +1,24 @@
 /// The one packet that the leaf sends about itself, if it has a GUID to give.
 namespace g2ctl.session
 
-/// Builds an `/LNI` without children: four bytes, with no length field and no compound flag.
+/// Builds an `/LNI` with the children `GU` and `FW` and nothing else.
 ///
-/// It is the control of one experiment and says nothing about this node, so `guid` is not
-/// in it. The reference requires the children `NA` and `GU` (H2 of
-/// specifications/neighbour-information.md, commit 8fbcbfca).
+/// It is a packet for one experiment, and incomplete: the reference also requires `NA`,
+/// the address of the node (H2 of specifications/neighbour-information.md, commit
+/// 8fbcbfca). This leaf does not listen, and what `NA` holds then is an open question
+/// there. `FW` marks a node as firewalled. Nobody can reach this leaf, and a hub that logs
+/// the child shows that it read it.
 priv fn node_information(guid: [u8]) -> Vec<u8> fails { g2ctl.tree.Unwritable } {
     g2ctl.tree.write([
-        plain(0, "LNI", []),
+        node(0, "LNI", true, []),
+        node(1, "GU", false, guid),
+        plain(1, "FW", []),
     ])?
+}
+
+priv fn node(depth: u64, name: str, compound: bool, payload: [u8]) -> g2ctl.tree.Node {
+    let form = g2ctl.frame.Form { name, length_octets: 1, byte_order: .Little, compound }
+    g2ctl.tree.Node { depth, form, has_terminator: false, payload }
 }
 
 priv fn plain(depth: u64, name: str, payload: [u8]) -> g2ctl.tree.Node {
