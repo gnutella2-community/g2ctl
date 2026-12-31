@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Seven experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a) and the [session with one real hub](#seventh-experiment) (M6b). The results of the first six are synthetic only. The seventh is an observation of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Eight experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b) and the [first ping and the length of that session](#eighth-experiment) (M6c). The results of the first six are synthetic only. The last two are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -554,7 +554,7 @@ The reference is still at commit `12672e51edcd63ae82279a0f7b58e2b990bb383e`, loo
 
 **The compiler does not limit the leaf to this computer.** `.Net` allows any address. The code does the rest: the address is a constant, [`link.blood`](../loopback/link.blood) has no other, and the only argument is a port number. There is no host name to give.
 
-**One copy of the session.** A package reads one directory, and Blood 0.0.26 refuses a symbolic link in it. The script therefore copies the four shared sources and the manifest to a temporary directory for each build. The repository has them once.
+**One copy of the session.** A package reads one directory, and Blood 0.0.26 refuses a symbolic link in it. The script therefore copies the shared sources and the manifest to a temporary directory for each build. The repository has them once.
 
 ### Design (M6a)
 
@@ -603,7 +603,7 @@ The answer is yes, for this hub and the cases below.
 | Nobody listens on the port, which the hub holds | 1 | No session, `Connection refused` |
 | The hub says nothing | 1 | `TimedOut` after 10.01 s and three waits. 9.9 to 11.0 s is accepted: the leaf starts to count a little before the hub has the whole request, and the computer can be busy |
 
-**With a scripted socket.** The 29 tests in [`link_tests.blood`](../loopback/link_tests.blood) run the same adapter with other services in place of the socket, the queue and the clock. They open no connection and wait for no real time. They force what the runs above did not show:
+**With a scripted socket.** The tests in [`link_tests.blood`](../loopback/link_tests.blood) run the same adapter with other services in place of the socket, the queue and the clock. They open no connection and wait for no real time. They force what the runs above did not show:
 
 - writes of one byte, writes that block, a write that takes nothing, an interrupted read;
 - a hub that does not read: the session keeps 8192 bytes and 170 pongs, the adapter holds 7512 bytes, and the rest stays in the socket. With 5000 pings, all pongs go out when the hub reads again;
@@ -720,7 +720,7 @@ These were written down before the leaf connected. They come from the reference,
 
 The answer is yes, for this hub and these settings, in three sessions of three.
 
-Times are in seconds after the third block.
+Times are in seconds after the third block. A clock that ran fast probably makes them about 4 % too long, except those of the end, which come from the side of the hub: see [the eighth experiment](#results-m6c).
 
 | | Session 1 | Session 2 | Session 3 |
 |---|---|---|---|
@@ -752,14 +752,13 @@ So a packet of the leaf arrived each time, and it can only have been the pong. T
 
 **The end.** The time fits the missing `/LNI` (R1 of the page on neighbour information), as expected. The log gives "lack of traffic", the text that Shareaza also has for 140 seconds without a packet, so it does not settle the cause. A run in which the leaf sends an `/LNI` would.
 
-
 **Only names, sizes, relative times and the forms of the empty pings and pongs are published.** The records stay with the maintainer.
 
 ### The first difference
 
 The first ping of the hub is `4C 00 50 49`: empty, with the compound flag. The leaf read it as another packet and did not answer. The limit is in g2ctl: the first experiment takes only the four plain forms, and the wiki says that the flag is ignored on a packet of zero length (H7 of the page on the structure of a packet). The hub kept the session all the same.
 
-The leaf was not changed for this, nor made to send an `/LNI`. Both are decisions for a later experiment.
+The leaf was not changed for this, nor made to send an `/LNI`. Both are in the [eighth experiment](#eighth-experiment).
 
 ### Repeat it (M6b)
 
@@ -792,6 +791,138 @@ The scripts for the virtual machine and the relay are not in the repository, bec
 - The hub ended each session after three minutes. A longer one was not seen.
 - The installer of Shareaza needs the Visual C++ runtime, which it downloads. Two attempts to prepare the virtual machine failed for this before the hub first started. Then Microsoft's packages were copied in.
 
+## Eighth experiment
+
+The seventh experiment left two questions, and this one keeps them apart:
+
+1. Does the leaf answer the first ping of the hub, which is empty and has the compound flag, without a change to the commands or to the bytes that they keep?
+2. With the same answers to pings, does one `/LNI` with a child, sent at the start, let the same release of Shareaza keep the session for more than three minutes?
+
+The maintainer agreed to six runs by hand, in the laboratory of the seventh experiment.
+
+### Source (M6c)
+
+The reference is still at commit `12672e51edcd63ae82279a0f7b58e2b990bb383e`, looked up on 2026-12-31. The release `v2.8.0.0-previ.16` of Shareaza is commit `99e7964a6a800ae0c5df6372a7e4d62fc85dd1e7`, the one that the reference cites.
+
+| Kind | Statement | Source |
+|---|---|---|
+| Format | On a packet of zero length, the compound flag is ignored | H7 of [the structure of a packet](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/packet-structure.md) |
+| Format | `/LNI` has no payload, and its children `NA` and `GU` are required | H1 and H2 of [neighbour information](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/neighbour-information.md) |
+| Choice of a program | Shareaza closes a connection on which no `/LNI` with children has arrived for three minutes. One is enough | R1 of the same page, `CG2Neighbour::OnRun` and `CG2Neighbour::OnLNI` |
+| Choice of a program | It also closes one on which no packet of any kind has arrived for 140 seconds | R1 of [keeping connections](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/connections.md), `CNeighbour::OnRun` |
+
+Both checks close with the same text, "lack of traffic", so the log does not say which one it was. The first looks at `/LNI` only, and any packet moves the second.
+
+### The two leaves
+
+| | A, the seventh experiment | B | C |
+|---|---|---|---|
+| Commit | `703789caa00173881ff570baab2a525b7f55105d` | `f74b9af84b5d4248b8f2bb862c1540aef5e7f620` | `7bec8e87c455294d43c57cb5c0985702752da0c0` |
+| First ping of the hub, `4C 00 50 49` | Not recognised | Answered | Answered |
+| `/LNI` of the leaf | None | None | One, right after the confirmation |
+
+**B, the ping.** The session reads the meaning of a packet from its header: name `PI` or `PO`, no body, at most one length byte, little-endian. The compound flag does not count. Other flags, wider length fields and packets with a body are what they were. The commands do not change: `packet decode` still takes four forms, and `packet inspect` and `packet tree` give the same bytes back, with the flag.
+
+**C, the `/LNI`.** A leaf with a GUID in its identity sends one `/LNI` as soon as the transport has taken the last byte of the confirmation. The packet waits in the same output as the pongs and before them, so no packet can cut another. The output has one timer, which starts again only when the transport takes a byte. A ping does not move it, and the greeting delays a pong by its 25 bytes at most. Only [`interop/identity.blood`](../interop/identity.blood) has a GUID, an invented one.
+
+**The packet is incomplete, and only for this experiment.** It has the child `GU` and no `NA`. The leaf does not listen, and the reference has no form of the node address for that. A temporary port, the port of the relay or an invented one would say something false. So the result can say how this release treats this packet, and not that the packet is a good `/LNI`.
+
+### Tests (M6c)
+
+- Every control byte for a name of two bytes and without the reserved bit, with four names: only the compound flag stopped making a difference. Without it, the session and `packet decode` agree.
+- A ping with a child or a payload, a ping inside another packet, every cut of a compound ping and a compound ping before the end of the confirmation: no pong that is not due.
+- The start of a hub as in the seventh experiment, a full output, and writes of one byte.
+- The `/LNI` against a literal written by hand from V1 of the reference's `tests/neighbour-information.json`: sent once, never before the last byte of the confirmation, never after a refusal or an early end, and not again after 60, 180, 360 and 3600 simulated seconds. A ping at each byte of it, a transport that blocks, a timer that runs out and a cancel.
+- [P9](#fifth-experiment) now compares each list of cuts with and without the `/LNI`.
+- Ten deliberate defects, each in a copy, were all found: the old reading of the ping, the flag ignored on a packet with a body, the `/LNI` too early, again with each ping, without a timer or with a short GUID, and an observer that swaps the direction of an `/LNI`, skips compound pings, gives an unclear pong to the last ping or forgets a ping without a pong.
+
+[`interop/observe.py`](../interop/observe.py) keeps its count of plain pings and adds a second count of every ping. If more than one ping waits when a pong comes, it says that the pong is unclear and gives it to none. It also lists the `/LNI` of each side with the names and sizes of the children, and compares the two GUIDs without showing them.
+
+**The records of the seventh experiment, read again.** The first count is the same: six plain pings, each with its pong. By the second, no pong is clear. The compound ping of each session had no pong, so it still waited when the first plain ping came, and by the bytes alone each later pong could be for it. That each pong came 6 to 7 milliseconds after a plain ping points to that ping, but the count does not use it.
+
+### Method (M6c)
+
+- **Order:** B1, C1, then C2, B2, then B3, C3. B is a control of the same day, not only the records of A.
+- **Window:** 360 seconds from the confirmation, or until the connection ends, whatever has happened before. A separate limit ends a run after 480 seconds. By the corrected clock below, the window was about 346 seconds.
+- **The same start each time:** before each session Shareaza was stopped, its settings and data were put back as they were before its first start, and it was started again. Each session had a folder of its own. In the seventh experiment, one process served the three sessions.
+- The rest of the [laboratory](#the-laboratory) is the same: the release and its checks, the isolation, the forced hub, Gnutella2 only, no compression, the relay and the namespace.
+
+**Expected before the first session.** Both leaves answer the compound ping. B gets two plain pings, about 73 seconds apart, and the hub closes after about 180 seconds. C gets four, and the hub does not close in 360 seconds. In both, no pause between two packets of the leaf comes near 140 seconds, so the general limit cannot be the reason for an end after 180.
+
+### Results (M6c)
+
+Both answers are yes, for this release and these settings.
+
+1. The leaf answered the compound ping in six sessions of six. The commands gave the same output as before.
+2. The hub closed each of the three B sessions after 180 seconds. It closed none of the three C sessions, which the leaf ended after about 346 seconds. All three pairs agree with what was expected, as far as this window goes: the expectation was for 360 seconds, and the last 14 were not seen.
+
+| | B1 | B2 | B3 | C1 | C2 | C3 |
+|---|---|---|---|---|---|---|
+| Place in the order | 1 | 4 | 5 | 2 | 3 | 6 |
+| Handshake, and acceptance in the log of the hub | Yes | Yes | Yes | Yes | Yes | Yes |
+| `/LNI` of the leaf | None | None | None | One, `GU` 16 | One, `GU` 16 | One, `GU` 16 |
+| Compound ping at | 4.9 | 4.9 | 4.9 | 3.9 | 4.9 | 4.9 |
+| Its pong, F2, after | 5.1 ms | 5.6 ms | 5.2 ms | 5.5 ms | 5.3 ms | 5.4 ms |
+| Plain pings at | 79.9, 150.0 | 80.0, 155.0 | 79.9, 150.0 | 79.0, 149.0, 219.1, 289.2 | 79.9, 150.0, 220.2, 290.2 | 80.0, 155.1, 225.2, 295.3 |
+| Clear pairs, every ping counted | 3 of 3 | 3 of 3 | 3 of 3 | 5 of 5 | 5 of 5 | 5 of 5 |
+| `/LNI` of the hub | 3 | 3 | 3 | 6 | 6 | 6 |
+| Last packet of the hub at | 150.0 | 155.0 | 150.0 | 304.2 | 305.4 | 305.3 |
+| At 180 | Ended just before | Ended just before | Ended just before | Open | Open | Open |
+| At 240 | Ended | Ended | Ended | Open | Open | Open |
+| Packets of the hub after 180, and after 240 | 0, 0 | 0, 0 | 0, 0 | 8, 5 | 8, 5 | 8, 5 |
+| Longest pause between packets of the leaf | 75.0 | 75.1 | 75.0 | 75.1 | 75.0 | 75.1 |
+| End, after | 179.9 | 179.9 | 179.9 | 346.9 | 346.8 | 346.5 |
+| Ended by | The hub | The hub | The hub | The leaf, as planned | The leaf, as planned | The leaf, as planned |
+| Left over, or lost by the relay | Nothing | Nothing | Nothing | Nothing | Nothing | Nothing |
+
+Times are in seconds after the third block, at the leaf's end, by the corrected clock. The relay adds up to about five seconds, so they are not the times of the hub. On the clock of the virtual machine, the hub closed the B sessions 180.0, 180.0 and 180.1 seconds after the relay had connected to it. The relay passed the same number of bytes in each direction as the record of the leaf's end has.
+
+**The clock.** Under WSL2, the monotonic clock that the recorder used ran 4 % fast: 50.0 seconds for 48.1 of Windows. The raw monotonic clock agreed with Windows. The files of the relay have times of the Windows clock, which gave a rate for each session, between 1.0388 and 1.0398, with an error of at most 0.06 seconds. The table uses it. The planned window of 360 seconds was therefore about 346. It still passes 180 and 240 by far. The times of the seventh experiment were not corrected. The hub sent its `/LNI` every 62.2 seconds there, and every 62.4 here before the correction, 60.0 after it. So those times are probably about 4 % too long as well, and the 73 seconds between two plain pings were 70.
+
+### What the results show, and what they do not
+
+- **Sent, passed on, taken into account.** The record shows that the leaf sent the `/LNI` and the pongs, and that the relay passed them on. That the hub read them is an inference from what it did next.
+- **The first pong.** In B, the first plain ping came 75 seconds after the compound ping. In the seventh experiment, where that ping got no answer, it came after 72.5, or about 70 with the correction. By its source, Shareaza pings after 70 seconds without a packet. The way from the hub to the leaf did not vary by that much: the `/LNI` of the hub arrived every 60 seconds, to within 0.2. So the five seconds more fit a pong that the relay delivered late and the hub counted as a packet. This was the same in all six sessions. As before, any packet would have had this effect.
+- **Why B ended.** The leaf's last pong was sent 25 to 30 seconds before the end, and no pause was longer than 76 seconds. The general limit of 140 seconds therefore does not fit. The check for an `/LNI` after three minutes does, to the second. The hub's log gives the text that both share, and nothing observed the branch itself.
+- **Why C went on.** The two leaves differ in one packet at the start. As a mere packet it could only move the general limit, which the next pong moved again four to five seconds later. The check of three minutes looks for an `/LNI` with children (R1), and this was one. A different packet in its place, or an `/LNI` without children, was not tried.
+- **What it does not show.** That a session lasts for longer than the window, that this `/LNI` is enough for anything else, or how another client, version or role behaves. A longer connection is not conformance.
+
+In the log of the hub, the end of a C session reads as a connection that the neighbour dropped unexpectedly: the leaf closes when it is told to stop.
+
+### Repeat it (M6c)
+
+```sh
+python3 -I interop/observe.py --self-test
+git worktree add /tmp/g2ctl-b f74b9af84b5d4248b8f2bb862c1540aef5e7f620
+(cd /tmp/g2ctl-b && mise trust && scripts/build-leaf.sh interop /tmp/leaf-b)
+git worktree add /tmp/g2ctl-c 7bec8e87c455294d43c57cb5c0985702752da0c0
+(cd /tmp/g2ctl-c && mise trust && scripts/build-leaf.sh interop /tmp/leaf-c)
+sha256sum /tmp/leaf-b /tmp/leaf-c
+```
+
+The leaves of the runs have these SHA-256 values, on Linux x86-64 with the pinned compiler:
+
+| Leaf | SHA-256 |
+|---|---|
+| B | `0a69e4acce8d081a81da93fedbd20e5d4ab40e455aa043d912f91b4b689091e0` |
+| C | `778a0a09cc6d9dddbb4c852720bab63ae33f95776959e9fa1aa92ff206cd6237` |
+
+These steps are offline. For a run, see [the seventh experiment](#repeat-it-m6b), with the order and the window above, and use a clock that no time service adjusts.
+
+### What Blood was like to use for M6c
+
+- `Option<[u8; 16]>` for the GUID left no wrong length to test, and the compiler named each place that builds an identity.
+- The tree writer of the third experiment built the `/LNI` without a change.
+- The type of a list does not reach a literal inside a `for`, or one given to a function through `move`. Each needed a `let` with its type. The messages said so.
+- `blood check` in the root also reads `interop/`, which has no manifest, so two files with the same function cannot be there. The two leaves are therefore two commits, not two profiles.
+- No confirmed compiler defect was found.
+
+### Limits (M6c)
+
+- Three pairs with one release of one client, on one computer, without compression, files or other neighbours.
+- The `/LNI` lacks `NA`, and is not a model for one.
+- After the sixth session the script started the hub once more before it saw the signal to stop. No leaf connected to it.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -799,11 +930,11 @@ Keep these apart in code, tests and reports:
 | Kind | What it can show | Example |
 |---|---|---|
 | Synthetic expectation | That g2ctl does what this plan says | The byte strings above |
-| Observation of an independent client | What one build did in one run | The [seventh experiment](#seventh-experiment), and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) of the reference |
+| Observation of an independent client | What one build did in one run | The [seventh](#seventh-experiment) and [eighth](#eighth-experiment) experiments, and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) of the reference |
 | Statement of a specification | What a document says, at a given revision | The claims of the reference and the wiki that it cites |
 
 A passing test of g2ctl is evidence of the first kind only. It says nothing about another client.
 
 ## Deferred
 
-An answer to an empty ping with the compound flag, an `/LNI` from the leaf, the meaning of any other packet, a connection to any program other than that of the seventh experiment, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+A complete `/LNI`, with an answer to what a node that does not listen puts in `NA`, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the last two experiments, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.

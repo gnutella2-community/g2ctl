@@ -18,7 +18,7 @@ mise install --locked github:anomalyco/blood
 scripts/verify.sh
 ```
 
-Run it before every commit. After a change to `session.blood`, `handshake.blood`, `frame.blood`, `packet.blood` or `loopback/`, run `scripts/loopback.sh` too, and after a change to `interop/`, `scripts/build-leaf.sh interop OUT` and `python3 -I interop/observe.py --self-test`: CI runs none of them. `blood test` alone is not enough: with Blood 0.0.26 it passes while `main` does not compile. When you add an option or change an exit code, change `main_tests.blood` and `scripts/smoke.sh` too.
+Run it before every commit. After a change to `session.blood`, `handshake.blood`, `node_information.blood`, `frame.blood`, `tree.blood`, `packet.blood` or `loopback/`, run `scripts/loopback.sh` too, and after a change to `interop/`, `scripts/build-leaf.sh interop OUT` and `python3 -I interop/observe.py --self-test`: CI runs none of them. `blood test` alone is not enough: with Blood 0.0.26 it passes while `main` does not compile. When you add an option or change an exit code, change `main_tests.blood` and `scripts/smoke.sh` too.
 
 Changes reach `main` through a pull request, never a direct push. `.repository-policy.yaml` declares this.
 
@@ -26,7 +26,7 @@ Changes reach `main` through a pull request, never a direct push. `.repository-p
 
 - **Offline.** No code, test or script here contacts a G2 peer, hub or web cache. `caps` in `package.blood` enforces this for what `main` can reach: do not widen it, and do not add `ffi`, without the maintainer's agreement.
 - **One exception, on this computer only.** `scripts/loopback.sh` opens TCP connections on `127.0.0.1` between two processes that it starts itself. Its leaf has its own manifest, `loopback/package.blood`. Do not give it another address, a host name or another protocol, do not point it at another program, and do not call it from `scripts/verify.sh` or CI, without the maintainer's agreement.
-- **Another program only by hand, and only when the maintainer says so.** `scripts/build-leaf.sh interop` builds the same leaf with its true name for the [seventh experiment](docs/research.md#seventh-experiment). It builds and does not connect. Each run with a program that this project did not write needs the maintainer's agreement for that run and the isolation that the experiment describes. No script here starts one.
+- **Another program only by hand, and only when the maintainer says so.** `scripts/build-leaf.sh interop` builds the same leaf with its true name, an invented GUID and one `/LNI`, for the [eighth experiment](docs/research.md#eighth-experiment). It builds and does not connect. Each run with a program that this project did not write needs the maintainer's agreement for that run and the isolation that the experiment describes. No script here starts one.
 - **Synthetic data only.** No real captures, addresses or identifiers of peers, and no secrets. From a run with another program, publish the names, sizes and relative times of packets and the forms of empty pings and pongs, and no record of the connection.
 - **No placeholders.** Do not add a command, module or dependency before it does something.
 - **Alpha status.** Keep it in the README, `--help`, `--version` and `SECURITY.md`.
