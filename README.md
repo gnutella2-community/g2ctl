@@ -10,15 +10,16 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and four experiments with their results.
+[Research](docs/research.md) has the two questions, and five experiments with their results.
 
 ## What works today
 
 | State | Functions |
 |---|---|
 | Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `packet tree`, which also reads the packets inside it; `--help` and `--version` |
+| Tests only | A [simulated session](docs/research.md#fifth-experiment) of a leaf with a scripted hub: the handshake, pings and pongs, and deadlines. No command uses it |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
-| Out of scope for now | Handshakes, GWebCache, UDP, searches, transfers and any test on a public network |
+| Out of scope for now | Real connections, GWebCache, UDP, searches, transfers and any test on a public network |
 
 The commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
@@ -55,7 +56,7 @@ Each line is one packet, in the order of the input: its depth, the offset of its
 
 For input that a command does not read, it writes a short error to stderr and exits with code 2. The error names the first problem met, such as text that is not hexadecimal pairs, a packet that is not complete, or something outside the experiment. Exit code 1 means that g2ctl itself failed: it could not rebuild the bytes that it read, or it could not write its answer.
 
-g2ctl cannot send or receive a packet. The experiments use synthetic bytes, so no interoperability result follows from them. Nothing has been released, and there are no binaries to download.
+g2ctl cannot connect to anything, and cannot send or receive a packet. The simulated session passes bytes between the session code and a scripted hub in a test. The experiments use synthetic bytes, so no interoperability result follows from them. Nothing has been released, and there are no binaries to download.
 
 ## Build and run it
 
@@ -89,7 +90,7 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood) and [`handshake_tests.blood`](handshake_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
@@ -101,7 +102,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-Choose and plan the fifth experiment. The [deferred work](docs/research.md#deferred) lists the candidates.
+Choose and plan the sixth experiment. The candidate is a [real transport](docs/research.md#before-a-real-transport) for the session, on a loopback connection first. The [deferred work](docs/research.md#deferred) lists the others.
 
 ## Related work
 

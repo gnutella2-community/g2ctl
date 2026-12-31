@@ -1,0 +1,351 @@
+/// One Gnutella2 connection as the leaf that opened it sees it, without the
+/// transport.
+///
+/// A `Session` does no input or output and reads no clock. Its caller says what
+/// happened, one event at a time (`receive`, `wrote`, `tick`, `peer_closed`,
+/// `transport_failed`, `cancel`). After each event it calls `step` until that gives
+/// `Waiting` or `Ended`, and then writes what `pending` holds.
+///
+/// Only tests use it so far, so its functions are private to the namespace.
+/// docs/research.md has the rules and the reasons for them.
+namespace g2ctl.session
+
+/// The longest second block, its empty line included.
+const MAX_ANSWER_BYTES: u64 = 4096
+
+/// The longest packet, header included. It is also the most input that a session
+/// keeps. The limits of the codec and of the command line are others.
+const MAX_PACKET_BYTES: u64 = 8192
+
+/// The most bytes that wait for the transport. Each of the two blocks of the leaf
+/// and 170 pongs fit.
+const MAX_PENDING_BYTES: u64 = 512
+
+/// The time to send the first or the third block, in milliseconds.
+const SEND_BLOCK_MS: u64 = 4000
+/// The time to get the whole second block.
+const ANSWER_MS: u64 = 10000
+/// The time to get the rest of a packet.
+const PACKET_MS: u64 = 8000
+/// The time for the transport to take one more byte of a pong.
+const WRITE_MS: u64 = 5000
+
+/// A packet as this leaf understands it. `Other` is a whole packet that it neither
+/// reads further nor answers.
+@derive(Copy, Eq, Show) pub enum Received { Ping, Pong, Other }
+
+/// Why a session ended.
+@derive(Copy, Eq, Show) pub enum Reason {
+    /// The other end closed, between two packets.
+    Closed,
+    /// The other end refused, with this code.
+    Refused { code: u64 },
+    /// This leaf does not take the answer.
+    BadAnswer { problem: Problem },
+    /// Bytes of packets arrived before the confirmation was out.
+    EarlyData,
+    /// The input ended before the session was active, or inside a packet.
+    CutShort,
+    /// The header of a packet cannot be read, so no later packet can be found.
+    BadPacket { reason: g2ctl.frame.Refusal },
+    /// Over `MAX_ANSWER_BYTES`.
+    AnswerTooLong,
+    /// Over `MAX_PACKET_BYTES`, header included.
+    PacketTooLong { size: u64 },
+    TimedOut { on: Timeout },
+    /// The transport reported an error.
+    Failed,
+    Cancelled,
+}
+
+/// What did not happen in time.
+@derive(Copy, Eq, Show) pub enum Timeout { Request, Answer, Confirmation, Packet, Write }
+
+/// How a session ended, with the bytes that arrived and were not used, and the
+/// bytes that the transport had not taken.
+@derive(Copy, Eq, Show) pub struct End { pub reason: Reason, pub unread: u64, pub unsent: u64 }
+
+@derive(Copy, Eq, Show) pub enum Step {
+    /// Nothing more to do before the next event.
+    Waiting,
+    /// The handshake is over, to its last byte. Packets follow.
+    Connected,
+    Read { packet: Received },
+    /// The session is over. Every later step says the same.
+    Ended { end: End },
+}
+
+@derive(Copy) enum Phase {
+    SendingRequest,
+    AwaitingAnswer,
+    SendingConfirmation,
+    Active,
+    /// Nothing more is read. The session ends when the pending bytes are out.
+    Draining { reason: Reason },
+    Ended { end: End },
+}
+
+@derive(Copy) struct Timer { on: Timeout, at: u64 }
+
+pub struct Session {
+    priv phase: Phase,
+    priv now: u64,
+    /// The bytes that arrived. Those before `used` are done with.
+    priv input: Vec<u8>,
+    priv used: u64,
+    priv input_ended: bool,
+    /// The bytes that the transport has not taken yet.
+    priv output: Vec<u8>,
+    priv read_timer: Option<Timer>,
+    priv write_timer: Option<Timer>,
+}
+
+/// Starts a session on a connection that is already open. `request` makes the
+/// first block.
+priv fn open(first: str, now: u64) -> Session {
+    let s = Session {
+        phase: .SendingRequest,
+        now,
+        input: Vec.with_capacity(MAX_PACKET_BYTES),
+        used: 0,
+        input_ended: false,
+        output: Vec.with_capacity(MAX_PENDING_BYTES),
+        read_timer: .None,
+        write_timer: .None,
+    }
+    queue(mut s, first, Timer { on: .Request, at: now + SEND_BLOCK_MS })
+    s
+}
+
+/// Copies bytes that arrived at this time, and returns how many it took. The caller
+/// keeps the rest and offers it again after a later event. Zero means that there is
+/// no room now, or that the session reads nothing more.
+priv fn receive(mut s: Session, now: u64, bytes: [u8]) -> u64 {
+    tick(mut s, now)
+    if s.input_ended || s.phase is .Draining { .. } | .Ended { .. } {
+        return 0
+    }
+    s.input.consume(s.used)
+    s.used = 0
+    let count = std.num.min(bytes.len(), MAX_PACKET_BYTES - s.input.len())
+    s.input.push_bytes(bytes[0..count])
+    count
+}
+
+/// The other end sends nothing after the bytes that `receive` took.
+priv fn peer_closed(mut s: Session) {
+    s.input_ended = true
+}
+
+/// The bytes to write next.
+priv fn pending(s: Session) -> [u8] {
+    s.output.view_of()
+}
+
+/// The transport took this many of the pending bytes at this time.
+priv fn wrote(mut s: Session, now: u64, count: u64) {
+    tick(mut s, now)
+    if count == 0 || s.phase is .Ended { .. } {
+        return
+    }
+    s.output.consume(count)
+    if s.output.len() == 0 {
+        s.write_timer = .None
+    } else if s.phase is .Active | .Draining { .. } {
+        s.write_timer = .Some(Timer { on: .Write, at: s.now + WRITE_MS })
+    }
+}
+
+/// The time is now this, and nothing else happened. The caller's clock has any start
+/// and counts milliseconds. A time before the last one changes nothing.
+priv fn tick(mut s: Session, now: u64) {
+    s.now = std.num.max(s.now, now)
+}
+
+/// The connection broke. What is pending does not go out.
+priv fn transport_failed(mut s: Session) {
+    let _ = finish(mut s, .Failed)
+}
+
+/// Ends the session at once.
+priv fn cancel(mut s: Session) {
+    let _ = finish(mut s, .Cancelled)
+}
+
+/// When the session needs the next event at the latest, a `tick` if nothing else
+/// happens.
+priv fn deadline(s: Session) -> Option<u64> {
+    if next_timer(s) is .Some(timer) { .Some(timer.at) } else { .None }
+}
+
+/// The timer that runs out first.
+priv fn next_timer(s: Session) -> Option<Timer> {
+    match (s.write_timer, s.read_timer) {
+        (.Some(write), .Some(read)) => .Some(if read.at < write.at { read } else { write }),
+        (.Some(timer), .None) | (.None, .Some(timer)) => .Some(timer),
+        (.None, .None) => .None,
+    }
+}
+
+/// Goes one step further with what the session has. One step reads one packet at
+/// most, and none waits for anything.
+priv fn step(mut s: Session) -> Step {
+    match s.phase {
+        .SendingRequest => {
+            if s.output.len() > 0 {
+                return wait(mut s)
+            }
+            s.phase = .AwaitingAnswer
+            s.read_timer = .Some(Timer { on: .Answer, at: s.now + ANSWER_MS })
+            read_answer(mut s)
+        }
+        .AwaitingAnswer => read_answer(mut s),
+        .SendingConfirmation => {
+            if unread(s).len() > 0 {
+                return finish(mut s, .EarlyData)
+            }
+            if s.input_ended {
+                return finish(mut s, .CutShort)
+            }
+            if s.output.len() > 0 {
+                return wait(mut s)
+            }
+            s.phase = .Active
+            .Connected
+        }
+        .Active => read_packet(mut s),
+        .Draining { reason } => drain(mut s, reason),
+        .Ended { end } => .Ended { end },
+    }
+}
+
+priv fn read_answer(mut s: Session) -> Step {
+    let arrived = unread(s).len()
+    let .Some(size) = block_size(unread(s)) else {
+        if arrived >= MAX_ANSWER_BYTES {
+            return finish(mut s, .AnswerTooLong)
+        }
+        if s.input_ended {
+            return finish(mut s, .CutShort)
+        }
+        return wait(mut s)
+    }
+    if size > MAX_ANSWER_BYTES {
+        return finish(mut s, .AnswerTooLong)
+    }
+    let checked = try check_answer(unread(s)[0..size])
+    s.used += size
+    if checked is .Err(reason) {
+        return finish(mut s, reason)
+    }
+    if arrived > size {
+        return finish(mut s, .EarlyData)
+    }
+    if s.input_ended {
+        return finish(mut s, .CutShort)
+    }
+    s.phase = .SendingConfirmation
+    s.read_timer = .None
+    queue(mut s, CONFIRMATION, Timer { on: .Confirmation, at: s.now + SEND_BLOCK_MS })
+    wait(mut s)
+}
+
+/// What the start of the input holds. It borrows nothing, so the bytes can go as
+/// soon as it is made.
+@derive(Copy) enum Look { Nothing, Partial, Whole { packet: Received, size: u64 }, Unusable { reason: Reason } }
+
+priv fn look(input: [u8]) -> Look {
+    if input.len() == 0 {
+        return .Nothing
+    }
+    let header = match try g2ctl.frame.read_header(input) {
+        .Ok(header) => header,
+        .Err(.HeaderCutShort) => return .Partial,
+        .Err(reason) => return .Unusable { reason: .BadPacket { reason } },
+    }
+    let size = header.packet_size()
+    if size > MAX_PACKET_BYTES {
+        return .Unusable { reason: .PacketTooLong { size } }
+    }
+    if input.len() < size {
+        return .Partial
+    }
+    let packet: Received = match try g2ctl.packet.decode(input[0..size]) {
+        .Ok(packet) => if packet.message is .Ping { .Ping } else { .Pong },
+        .Err(_) => .Other,
+    }
+    .Whole { packet, size }
+}
+
+priv fn read_packet(mut s: Session) -> Step {
+    match look(unread(s)) {
+        .Nothing => if s.input_ended { drain(mut s, .Closed) } else { wait(mut s) },
+        .Partial => {
+            if s.input_ended {
+                return drain(mut s, .CutShort)
+            }
+            if s.read_timer.is_none() {
+                s.read_timer = .Some(Timer { on: .Packet, at: s.now + PACKET_MS })
+            }
+            wait(mut s)
+        }
+        .Unusable { reason } => drain(mut s, reason),
+        .Whole { packet, size } => {
+            s.read_timer = .None
+            if packet is .Ping {
+                // Without room for the pong, the ping stays in the input.
+                if MAX_PENDING_BYTES - s.output.len() < g2ctl.packet.MAX_PACKET_BYTES {
+                    return wait(mut s)
+                }
+                let pong = g2ctl.packet.encode(g2ctl.packet.Packet { message: .Pong, length_field: .Omitted })
+                queue(mut s, pong, Timer { on: .Write, at: s.now + WRITE_MS })
+            }
+            s.used += size
+            .Read { packet }
+        }
+    }
+}
+
+/// Lets the pending bytes go out, then ends the session for this reason.
+priv fn drain(mut s: Session, reason: Reason) -> Step {
+    s.phase = .Draining { reason }
+    s.read_timer = .None
+    if s.output.len() > 0 { wait(mut s) } else { finish(mut s, reason) }
+}
+
+/// Ends the session if a timer has run out. It is the last thing that a step does,
+/// so bytes that are already here count before the clock.
+priv fn wait(mut s: Session) -> Step {
+    if next_timer(s) is .Some(timer) && s.now >= timer.at {
+        return finish(mut s, .TimedOut { on: timer.on })
+    }
+    .Waiting
+}
+
+/// Ends the session at once. A problem that it was already ending for stays the
+/// reason.
+priv fn finish(mut s: Session, reason: Reason) -> Step {
+    let first = match s.phase {
+        .Ended { end } => return .Ended { end },
+        .Draining { reason: first } if first != .Closed => first,
+        _ => reason,
+    }
+    let end = End { reason: first, unread: unread(s).len(), unsent: s.output.len() }
+    s.phase = .Ended { end }
+    s.output.clear()
+    s.read_timer = .None
+    s.write_timer = .None
+    .Ended { end }
+}
+
+/// Adds bytes to the output. The timer starts only if nothing was pending.
+priv fn queue(mut s: Session, bytes: [u8], timer: Timer) {
+    s.output.push_bytes(bytes)
+    if s.write_timer.is_none() {
+        s.write_timer = .Some(timer)
+    }
+}
+
+priv fn unread(s: Session) -> [u8] {
+    s.input[s.used..s.input.len()]
+}

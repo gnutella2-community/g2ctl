@@ -1,0 +1,181 @@
+/// The three text blocks that open a Gnutella2 connection, for the leaf that
+/// opens it.
+///
+/// The blocks follow gnutella2-spec, commit 12672e51,
+/// specifications/tcp-connection.md. This leaf offers no compression.
+namespace g2ctl.session
+
+/// What a leaf says about itself and about the other end.
+pub struct Identity { pub listen_ip: str, pub remote_ip: str, pub user_agent: str }
+
+/// A value has a character that is not printable ASCII, or is empty, or makes the
+/// request too long.
+@derive(Copy, Eq, Show) pub struct BadIdentity {}
+
+/// Why this leaf does not go on after an answer that accepts it. When several
+/// hold, the first in this list is the one given.
+@derive(Copy, Eq, Show) pub enum Problem {
+    /// Not a block that this reader takes.
+    Malformed,
+    /// Two role headers contradict each other.
+    RoleConflict,
+    /// What the hub sends would be encoded.
+    Encoding,
+    /// Gnutella2 is not agreed in both directions.
+    Protocol,
+    /// The other end does not say that it is a hub.
+    Role,
+}
+
+/// The third block.
+priv const CONFIRMATION: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+
+/// The first block.
+priv fn request(identity: Identity) -> str fails { BadIdentity } {
+    if !is_value(identity.listen_ip) || !is_value(identity.remote_ip) || !is_value(identity.user_agent) {
+        fail BadIdentity {}
+    }
+    let text = "GNUTELLA CONNECT/0.6\r\nListen-IP: ${identity.listen_ip}\r\nRemote-IP: ${identity.remote_ip}\r\nUser-Agent: ${identity.user_agent}\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+    if text.len() > MAX_PENDING_BYTES {
+        fail BadIdentity {}
+    }
+    text
+}
+
+priv fn is_value(value: [u8]) -> bool {
+    for byte in value {
+        if byte < ' ' || byte > '~' {
+            return false
+        }
+    }
+    value.len() > 0
+}
+
+/// The size of the text block at the start of the input, its empty line included,
+/// or nothing while that line has not arrived.
+priv fn block_size(input: [u8]) -> Option<u64> {
+    let at = std.bytes.find(input, 0, input.len(), "\r\n\r\n")
+    if at == input.len() { .None } else { .Some(at + 4) }
+}
+
+/// The status line of the second block, up to its code.
+const STATUS: str = "GNUTELLA/0.6 "
+
+const GNUTELLA2: str = "application/x-gnutella2"
+
+/// Reads a whole second block, as `block_size` measures it. It passes when the
+/// other end is a hub that accepts this leaf for uncompressed Gnutella2.
+priv fn check_answer(block: [u8]) -> () fails { Reason } {
+    let status_end = std.bytes.find(block, 0, block.len(), "\r\n")
+    let code = read_code(block[0..status_end])?
+    if code != 200 {
+        fail .Refused { code }
+    }
+    let hub = Role { said: .None, conflict: false }
+    let hub_needed = hub
+    let encoded = false
+    let offers = false
+    let confirms: Option<bool> = .None
+    let at = status_end + 2
+    while at < block.len() - 2 {
+        let end = std.bytes.find(block, at, block.len(), "\r\n")
+        let header = split_header(block[at..end])?
+        at = end + 2
+        if is_text(header.name, "Accept") {
+            offers = offers || lists(header.value, GNUTELLA2)
+        } else if is_text(header.name, "Content-Type") {
+            confirms = .Some((confirms ?? true) && is_text(header.value, GNUTELLA2))
+        } else if is_text(header.name, "Content-Encoding") {
+            encoded = true
+        } else if is_text(header.name, "X-Hub") || is_text(header.name, "X-Ultrapeer") {
+            hub.add(header.value)?
+        } else if is_text(header.name, "X-Hub-Needed") || is_text(header.name, "X-Ultrapeer-Needed") {
+            hub_needed.add(header.value)?
+        }
+    }
+    if hub.conflict || hub_needed.conflict {
+        fail .BadAnswer { problem: .RoleConflict }
+    }
+    if encoded {
+        fail .BadAnswer { problem: .Encoding }
+    }
+    if !offers || !(confirms ?? false) {
+        fail .BadAnswer { problem: .Protocol }
+    }
+    if !(hub.said ?? false) {
+        fail .BadAnswer { problem: .Role }
+    }
+}
+
+/// Reads the three digits of the code. The text after them is for people.
+priv fn read_code(line: [u8]) -> u64 fails { Reason } {
+    let at = STATUS.len()
+    let is_status = std.bytes.starts_with(line, STATUS)
+        && line.len() >= at + 3
+        && (line.len() == at + 3 || line[at + 3] == ' ')
+    if !is_status {
+        fail .BadAnswer { problem: .Malformed }
+    }
+    let code: u64 = 0
+    for digit in line[at..at + 3] {
+        if digit < '0' || digit > '9' {
+            fail .BadAnswer { problem: .Malformed }
+        }
+        code = code * 10 + (digit - '0').to_u64()
+    }
+    code
+}
+
+@derive(Copy) struct HeaderLine { name: [u8], value: [u8] }
+
+priv fn split_header(line: [u8]) -> HeaderLine fails { Reason } {
+    let colon = line.find_byte(0, line.len(), ':')
+    let name = line[0..colon]
+    let is_header = colon > 0 && colon < line.len() && is_line(line) && name.find_byte2(0, name.len(), ' ', '\t') == name.len()
+    if !is_header {
+        fail .BadAnswer { problem: .Malformed }
+    }
+    HeaderLine { name, value: std.bytes.trim_ascii(line[colon + 1..line.len()]) }
+}
+
+/// Whether a line has no control character but tabs. A lone CR or LF is one.
+priv fn is_line(line: [u8]) -> bool {
+    for byte in line {
+        if byte < ' ' && byte != '\t' || byte == 0x7F {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_text(bytes: [u8], text: str) -> bool {
+    bytes.eq_ignore_ascii_case(0, bytes.len(), text)
+}
+
+/// Whether a list with commas has this item.
+priv fn lists(value: [u8], item: str) -> bool {
+    let at: u64 = 0
+    while at <= value.len() {
+        let end = value.find_byte(at, value.len(), ',')
+        if is_text(std.bytes.trim_ascii(value[at..end]), item) {
+            return true
+        }
+        at = end + 1
+    }
+    false
+}
+
+/// What the headers with one meaning say: `X-Hub` and `X-Ultrapeer`, or the two
+/// that end with `-Needed`.
+@derive(Copy) struct Role { said: Option<bool>, conflict: bool }
+
+priv fn Role.add(mut role: Role, value: [u8]) -> () fails { Reason } {
+    let says = is_text(value, "True")
+    if !says && !is_text(value, "False") {
+        fail .BadAnswer { problem: .Malformed }
+    }
+    if (role.said ?? says) != says {
+        role.conflict = true
+    }
+    role.said = .Some(says)
+}
