@@ -1,0 +1,67 @@
+/// Opens the two sockets of the bind-first experiment, and runs its leaf. Only this
+/// profile of the leaf has this file: the others cannot listen. The sockets, once open,
+/// are in ../loopback/door.blood.
+namespace g2ctl.session
+
+/// How many attempts the leaf makes in all, when the port that the system gave it for TCP
+/// is taken for UDP.
+const MOST_TRIES: u64 = 4
+
+@derive(Copy, Eq, Show) pub enum Transport { Tcp, Udp }
+
+/// The leaf has no pair of sockets, and holds none of the two.
+@derive(Copy, Eq, Show) pub struct NotBound { pub on: Transport, pub reason: std.sys.IoKind, pub tries: u64 }
+
+/// How the experiment went for the leaf.
+@derive(Eq) pub struct Bound { pub endpoint: Endpoint, pub tries: u64, pub visit: Probe, pub datagram: Probe, pub report: Report }
+
+/// Opens the two sockets, says where they are in `Listen-IP` and in `/LNI/NA`, and only then
+/// connects to the hub at 127.0.0.1:`hub`. `listen_port` is the port to listen on, or zero
+/// for one that the system picks. `about` is the rest of the identity.
+pub fn run_bound(hub: u16, listen_port: u16, stop: i32, move about: Identity) -> Bound needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotBound, std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    let pair = open_pair(listen_port)?
+    let endpoint = pair.endpoint
+    let tries = pair.tries
+    let door = door_of(.Some(move pair))
+    defer close_door(move door)
+    let report = run(hub, stop, Identity { listen: .Some(endpoint), ..about }, mut door)?
+    Bound { endpoint, tries, visit: door.visit.clone(), datagram: door.datagram.clone(), report }
+}
+
+/// Only a UDP port that is taken is worth another try, and only if the system picks the
+/// port. A pair that is not whole is closed first.
+priv fn open_pair(port: u16) -> Pair needs { std.sys.Net } fails { NotBound } {
+    let tries: u64 = 1
+    loop {
+        match try try_pair(port, tries) {
+            .Ok(pair) => return pair,
+            .Err(e) => {
+                let taken = e.on == .Udp && e.reason == .Other { code: std.os.EADDRINUSE }
+                if port != 0 || !taken || tries == MOST_TRIES { fail e }
+            }
+        }
+        tries += 1
+    }
+}
+
+/// `reuse_addr` is off, so that a port in use is an error and never shared.
+priv fn try_pair(port: u16, tries: u64) -> Pair needs { std.sys.Net } fails { NotBound } {
+    let ip = std.sys.Ipv4Addr.LOCALHOST
+    let options = std.sys.ListenOptions { reuse_addr: false, backlog: 1 }
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.V4 { ip, port }, options)? } catch { std.sys.IoError { kind, .. } => fail NotBound { on: .Tcp, reason: kind, tries } }
+    errdefer std.sys.Net.close_quiet(move listener)
+    let got = try { ready_port(listener)? } catch { std.sys.IoError { kind, .. } => fail NotBound { on: .Tcp, reason: kind, tries } }
+    let datagrams = try { std.sys.Net.socket(.V4, .Datagram)? } catch { std.sys.IoError { kind, .. } => fail NotBound { on: .Udp, reason: kind, tries } }
+    errdefer std.sys.Net.close_quiet(move datagrams)
+    try {
+        std.sys.Net.bind(datagrams, std.sys.SocketAddr.V4 { ip, port: got })?
+        std.sys.Net.set_nonblocking(datagrams, true)?
+    } catch { std.sys.IoError { kind, .. } => fail NotBound { on: .Udp, reason: kind, tries } }
+    Pair { endpoint: Endpoint { ip, port: got }, tries, listener, datagrams }
+}
+
+/// The port of a listener, which from now on makes nobody wait.
+priv fn ready_port(listener: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Net.local_port(listener)?
+}

@@ -6,22 +6,6 @@ const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-loop
 
 const STDIN: i32 = 0
 
-/// Reads a port number: digits only, and not zero.
-pub fn parse_port(text: str) -> Option<u16> {
-    if text.len() == 0 || text.len() > 5 {
-        return .None
-    }
-    let port: u64 = 0
-    let bytes: [u8] = text
-    for byte in bytes {
-        if byte < '0' || byte > '9' {
-            return .None
-        }
-        port = port * 10 + (byte - '0').to_u64()
-    }
-    if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
-}
-
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity, g2ctl.tree.Unwritable } {
     let args = std.os.args()
     let port: Option<u16> = if args.len() == 1 { parse_port(args[0]) } else { .None }
@@ -29,7 +13,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
         std.sys.Stdio.write_err_bytes(USAGE)?
         return 2
     }
-    let report = g2ctl.session.run(port, STDIN, identity())?
+    let nobody = g2ctl.session.door_of(.None)
+    defer g2ctl.session.close_door(move nobody)
+    let report = g2ctl.session.run(port, STDIN, identity(), mut nobody)?
     std.sys.Stdio.write_out("connected=${report.connected} pings=${report.pings} pongs=${report.pongs} others=${report.others} held=${report.held} waits=${report.waits} outcome=${report.outcome}\n")?
     if report.outcome is .Over { end } && end.reason == .Closed { 0 } else { 1 }
 }

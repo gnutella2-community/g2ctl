@@ -44,8 +44,10 @@ fn play_all(move world: World) -> Ran needs { std.test.Asserts } fails { std.sys
 fn play_as(guid: Option<[u8; 16]>, move world: World) -> Ran needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let sockets: u64 = if world.dial == .Fails { 0 } else { 1 }
     provide { WireOf(move world), WireClock, WirePoll, WireNet } {
-        let identity = Identity { listen_ip: .Some("192.0.2.1:6346"), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid }
-        let report = run(4242, STOP_FD, identity)?
+        let identity = Identity { listen: .Some(Endpoint { ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), port: 6346 }), remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0", guid }
+        let nobody = door_of(.None)
+        defer close_door(move nobody)
+        let report = run(4242, STOP_FD, identity, mut nobody)?
         let seen = Wire.seen()
         std.test.assert_eq("sockets closed", seen.sockets_closed, sockets)
         std.test.assert_eq("queues closed", seen.queues_closed, 1)
@@ -290,13 +292,14 @@ test "stop ends an attempt to connect" {
     std.test.assert_eq("time", ran.seen.now, 100)
 }
 
-// A leaf with a GUID. The packet is written out here, as in ../node_information_tests.blood.
+// A leaf with a GUID, which says that it listens on 192.0.2.1:6346. The packet is written
+// out here, as in ../node_information_tests.blood.
 
 const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
-const LNI: [u8; 28] = [
-    0x54, 0x17, 'L', 'N', 'I',
+const LNI: [u8; 35] = [
+    0x54, 0x1E, 'L', 'N', 'I',
+    0x48, 0x06, 'N', 'A', 192, 0, 2, 1, 0xCA, 0x18,
     0x48, 0x10, 'G', 'U', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
-    0x08, 'F', 'W',
 ]
 
 fn greeted(pongs: u64) -> Vec<u8> {

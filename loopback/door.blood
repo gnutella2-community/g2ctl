@@ -1,0 +1,138 @@
+/// What a leaf can be reached on while link.blood runs its session: a TCP listener and a
+/// UDP socket on 127.0.0.1, with one port number, or nothing.
+///
+/// A `Pair` owns the two sockets, and a `Door` owns the pair and the one connection that it
+/// accepts. This file does not open a pair: only the bind-first experiment does, in
+/// ../bind-first/bound.blood. `watch` and `serve` take what comes in. Neither reads anything
+/// as Gnutella2: they show that bytes arrive, and that is all.
+namespace g2ctl.session
+
+/// The most bytes that a check sends.
+const MOST_PROBE_BYTES: u64 = 64
+
+/// The time for the accepted connection to send its bytes and end, in milliseconds.
+const VISIT_MS: u64 = 5000
+
+/// What came to one of the two sockets.
+@derive(Eq, Show) pub enum Probe {
+    Nothing,
+    /// Accepted, and not over yet.
+    Open,
+    Whole { bytes: Vec<u8> },
+    /// More than `MOST_PROBE_BYTES`.
+    TooLong,
+    TimedOut,
+    Failed { reason: std.sys.IoKind },
+}
+
+/// The two sockets, always both.
+pub linear struct Pair {
+    priv endpoint: Endpoint,
+    /// How many attempts it took, this one included.
+    priv tries: u64,
+    priv listener: std.os.Fd,
+    priv datagrams: std.os.Fd,
+}
+
+/// A leaf that does not listen has a door without a pair, and nothing ever comes to it.
+pub linear struct Door {
+    priv pair: Option<Pair>,
+    priv visitor: Option<std.os.Fd>,
+    priv visit: Probe,
+    priv visit_bytes: std.bytes.Bytes,
+    priv visit_until: u64,
+    priv datagram: Probe,
+}
+
+/// The door with these sockets, or with none.
+pub fn door_of(move pair: Option<Pair>) -> Door {
+    Door { pair, visitor: .None, visit: .Nothing, visit_bytes: std.bytes.Bytes.with_capacity(MOST_PROBE_BYTES + 1), visit_until: 0, datagram: .Nothing }
+}
+
+/// Closes all that the door still has.
+pub fn close_door(move door: Door) needs { std.sys.Net } {
+    let Door { pair, visitor, .. } = move door
+    if move visitor is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move pair is .Some(both) {
+        let Pair { listener, datagrams, .. } = move both
+        std.sys.Net.close_quiet(move datagrams)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+/// Starts to wait for one connection and one datagram.
+priv fn watch(door: Door, mut w: Waiter) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(pair) = door.pair else { return }
+    std.sys.Poll.register_fd(mut w.poller, pair.listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut w.poller, pair.datagrams.borrow(), DATAGRAMS, std.sys.Interest.of(.Readable))?
+}
+
+/// When the visit has to be over, if there is one.
+priv fn visit_deadline(door: Door) -> Option<u64> {
+    if door.visit is .Open { .Some(door.visit_until) } else { .None }
+}
+
+/// Takes what a wait found: a connection, some of its bytes, a datagram. It does one read
+/// of each at most, so that the session with the hub does not wait for them. After the
+/// first connection and the first datagram it waits for no other.
+priv fn serve(mut door: Door, mut w: Waiter, ready: Ready) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if ready.datagrams && take_datagram(door) is .Some(probe) {
+        door.datagram = probe
+        if door.pair is .Some(pair) { std.sys.Poll.deregister(mut w.poller, pair.datagrams.borrow().raw_fd())? }
+    }
+    if ready.listener { let_in(mut door, mut w)? }
+    if ready.visitor && door.visitor is .Some(fd) { door.visit = read_visit(fd, mut door.visit_bytes) }
+    if door.visit is .Open && now_ms(w) >= door.visit_until { door.visit = .TimedOut }
+    if !(door.visit is .Open) && std.Option.take(mut door.visitor) is .Some(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Poll.deregister(mut w.poller, fd.borrow().raw_fd())?
+    }
+}
+
+/// Accepts the one connection that the leaf takes.
+priv fn let_in(mut door: Door, mut w: Waiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = try { accept_at(door)? } catch { std.sys.IoError { kind, .. } => {
+        if !is_temporary(kind) {
+            door.visit = .Failed { reason: kind }
+            stop_listening(door, mut w)?
+        }
+        return
+    } }
+    door.visit = .Open
+    door.visit_until = now_ms(w) + VISIT_MS
+    if std.mem.replace(mut door.visitor, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    if door.visitor is .Some(open) { std.sys.Poll.register_fd(mut w.poller, open.borrow(), VISITOR, std.sys.Interest.of(.Readable))? }
+    stop_listening(door, mut w)?
+}
+
+/// Waits for no other connection. The listener stays open.
+priv fn stop_listening(door: Door, mut w: Waiter) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if door.pair is .Some(pair) { std.sys.Poll.deregister(mut w.poller, pair.listener.borrow().raw_fd())? }
+}
+
+priv fn accept_at(door: Door) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(pair) = door.pair else { fail std.sys.io_of(std.os.EBADF, "") }
+    std.sys.Net.accept_nonblocking(pair.listener)?
+}
+
+/// Reads once. The visit stays open until the other end says that it sends no more.
+priv fn read_visit(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> Probe needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(fd, mut bytes, MOST_PROBE_BYTES + 1 - bytes.len()) {
+        .Ok(0) => .Whole { bytes: std.slice.to_vec(bytes) },
+        .Ok(_) => if bytes.len() > MOST_PROBE_BYTES { .TooLong } else { .Open },
+        .Err(e) if is_temporary(e.kind) => .Open,
+        .Err(e) => .Failed { reason: e.kind },
+    }
+}
+
+/// Reads one datagram, or nothing if there is none after all.
+priv fn take_datagram(door: Door) -> Option<Probe> needs { std.sys.Net } {
+    let .Some(pair) = door.pair else { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(MOST_PROBE_BYTES)
+    match try std.sys.Net.recv_from(pair.datagrams, mut bytes, MOST_PROBE_BYTES) {
+        .Ok(_) => .Some(.Whole { bytes: std.slice.to_vec(bytes) }),
+        .Err(e) if is_temporary(e.kind) => .None,
+        .Err(e) if e.kind == .Other { code: std.os.EMSGSIZE } => .Some(.TooLong),
+        .Err(e) => .Some(.Failed { reason: e.kind }),
+    }
+}

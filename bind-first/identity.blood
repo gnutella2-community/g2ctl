@@ -1,0 +1,11 @@
+/// What the leaf of the bind-first experiment says of itself, apart from where it listens:
+/// that comes from its open sockets, in ../loopback/door.blood. The GUID is invented. The
+/// leaf does not say `FW`: this experiment does not learn whether anybody could reach it
+/// from another network.
+namespace g2ctl.loopback
+
+const GUID: [u8; 16] = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF]
+
+priv fn identity() -> g2ctl.session.Identity {
+    g2ctl.session.Identity { listen: .None, remote_ip: "127.0.0.1", user_agent: "g2ctl (alpha, unreleased)", guid: .Some(GUID) }
+}

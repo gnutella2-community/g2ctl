@@ -4,14 +4,47 @@
 namespace g2ctl.session
 
 const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
+/// The packet of the leaf that does not listen, for the ninth experiment.
 const LNI: [u8; 28] = [
     0x54, 0x17, 0x4C, 0x4E, 0x49,
     0x48, 0x10, 0x47, 0x55, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
     0x08, 0x46, 0x57,
 ]
 
+/// The packet of a leaf that listens on 127.0.0.1, port 4660 (0x1234).
+const LISTENING_LNI: [u8; 35] = [
+    0x54, 0x1E, 0x4C, 0x4E, 0x49,
+    0x48, 0x06, 0x4E, 0x41, 0x7F, 0x00, 0x00, 0x01, 0x34, 0x12,
+    0x48, 0x10, 0x47, 0x55, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+]
+
+const HERE: Endpoint = Endpoint { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0x1234 }
+
+fn node_with(listen: Option<Endpoint>, firewalled: bool) -> Identity {
+    Identity { listen, remote_ip: "127.0.0.1", user_agent: "ExampleLeaf 1.0", guid: .Some(GUID), firewalled }
+}
+
+test "the port of a node address has the byte order of the packet, and the address does not" {
+    assert std.bytes.eq(node_address(HERE, .Little), [0x7F, 0x00, 0x00, 0x01, 0x34, 0x12])
+    assert std.bytes.eq(node_address(HERE, .Big), [0x7F, 0x00, 0x00, 0x01, 0x12, 0x34])
+}
+
+test "a leaf that listens sends NA and GU, and no FW" {
+    assert std.bytes.eq(node_information(node_with(.Some(HERE), false))?, LISTENING_LNI)
+}
+
+test "a leaf that does not listen has no NA, and FW only if its identity says so" {
+    assert std.bytes.eq(node_information(node_with(.None, true))?, LNI)
+    let nodes = g2ctl.tree.read(node_information(node_with(.None, false))?)?
+    assert nodes.len() == 2 && std.bytes.eq(nodes[1].form.name, "GU")
+}
+
+test "a leaf without a GUID sends no /LNI" {
+    assert node_information(Identity { guid: .None, ..node_with(.Some(HERE), false) })?.len() == 0
+}
+
 test "the /LNI has a GUID of 16 bytes, an empty FW, no other child and no payload" {
-    let bytes = node_information(GUID)?
+    let bytes = node_information(node_with(.None, true))?
     assert std.bytes.eq(bytes, LNI)
     let nodes = g2ctl.tree.read(bytes)?
     assert nodes.len() == 3

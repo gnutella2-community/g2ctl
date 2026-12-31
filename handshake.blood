@@ -5,18 +5,23 @@
 /// specifications/tcp-connection.md. This leaf offers no compression.
 namespace g2ctl.session
 
-/// What a leaf says about itself and about the other end. Without `listen_ip` it
-/// does not listen, and the request has no `Listen-IP`. Without `guid` it sends no
-/// `/LNI` after the blocks.
+/// The IPv4 address and the port where a node listens.
+@derive(Copy, Eq) pub struct Endpoint { pub ip: std.sys.Ipv4Addr, pub port: u16 }
+
+/// What a leaf says about itself and about the other end. `listen` is the one source of
+/// `Listen-IP` and of `/LNI/NA`, so the two cannot differ. Without it the leaf does not
+/// listen, and has neither. Without `guid` it sends no `/LNI` after the blocks.
 pub struct Identity {
-    pub listen_ip: Option<str>,
+    pub listen: Option<Endpoint>,
     pub remote_ip: str,
     pub user_agent: str,
     pub guid: Option<[u8; 16]>,
+    /// The `/LNI` has `FW`. It is said here, and never concluded from another field.
+    pub firewalled: bool = false,
 }
 
 /// A value has a character that is not printable ASCII, or is empty, or makes the
-/// request too long.
+/// request too long, or the port to listen on is zero.
 @derive(Copy, Eq, Show) pub struct BadIdentity {}
 
 /// Why this leaf does not go on after an answer that accepts it. When several
@@ -43,11 +48,12 @@ priv fn request(identity: Identity) -> str fails { BadIdentity } {
         fail BadIdentity {}
     }
     let listen = ""
-    if identity.listen_ip is .Some(address) {
-        if !is_value(address) {
+    if identity.listen is .Some(at) {
+        if at.port == 0 {
             fail BadIdentity {}
         }
-        listen = "Listen-IP: ${address}\r\n"
+        let address = std.sys.SocketAddr.V4 { ip: at.ip, port: at.port }
+        listen = "Listen-IP: ${address.text()}\r\n"
     }
     let text = "GNUTELLA CONNECT/0.6\r\n${listen}Remote-IP: ${identity.remote_ip}\r\nUser-Agent: ${identity.user_agent}\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
     if text.len() > MAX_PENDING_BYTES {

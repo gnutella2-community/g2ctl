@@ -1,0 +1,17 @@
+namespace g2ctl.loopback
+
+/// Reads a port number: digits only, and not zero.
+pub fn parse_port(text: str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 5 {
+        return .None
+    }
+    let port: u64 = 0
+    let bytes: [u8] = text
+    for byte in bytes {
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        port = port * 10 + (byte - '0').to_u64()
+    }
+    if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
+}
