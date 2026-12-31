@@ -1,0 +1,129 @@
+/// The other direction of the Gnutella2 layer over UDP: one packet that goes out in parts,
+/// each sent again until it is acknowledged or the time is over.
+///
+/// Nothing here has a socket or reads a clock. The caller says what time it is, which part
+/// left, and which acknowledgement came. The command line does not use it. docs/research.md
+/// has the rules and the reasons for them.
+namespace g2ctl.session
+
+/// The most bytes of one packet: 16 parts of 476.
+const MAX_OUTGOING_BYTES: u64 = 7616
+/// The time from one attempt to send a part to the next one, in milliseconds.
+const RESEND_MS: u64 = 10000
+/// The time for the whole packet, from its start.
+const GIVE_UP_MS: u64 = 26000
+/// A sequence has two bytes.
+const SEQUENCES: u64 = 65536
+
+/// Why a packet does not start.
+@derive(Copy, Eq, Show) pub enum Unsendable { Busy, NotOnePacket, TooLong, NoSequence }
+
+/// What became of the packet. An acknowledgement says that a part arrived. None says that
+/// the other end took the packet, and without one nobody knows whether it did.
+@derive(Copy, Eq, Show) pub enum Delivery {
+    Nothing,
+    Refused { reason: Unsendable },
+    Running,
+    /// Every part is acknowledged.
+    Confirmed,
+    /// At least one part is not, after `GIVE_UP_MS`.
+    TimedOut,
+    /// The socket failed for this reason, or took only a piece of a datagram.
+    Failed { reason: Option<std.sys.IoKind> },
+    Cancelled,
+}
+
+@derive(Copy) struct OutPart { tries: u64, due: u64, confirmed: bool }
+
+/// One packet at a time, and no queue.
+struct Outbox {
+    delivery: Delivery = .Nothing,
+    /// The whole packet, while it is `Running`.
+    frame: Vec<u8> = [],
+    parts: Vec<OutPart> = [],
+    sequence: [u8; 2] = [0, 0],
+    until: u64 = 0,
+    /// The next sequence as a number, and how many are left. None comes twice.
+    next: u64 = 0,
+    left: u64 = SEQUENCES,
+    /// The socket took no datagram at the last attempt. Nothing is sent until it can.
+    blocked: bool = false,
+    datagrams: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// Starts to send exactly one packet, with a sequence that this outbox has not used.
+priv fn begin(mut o: Outbox, now: u64, move frame: Vec<u8>) fails { Unsendable } {
+    if o.delivery is .Running { fail .Busy }
+    if frame.len() > MAX_OUTGOING_BYTES { fail .TooLong }
+    if try { g2ctl.frame.read(frame)? } is .Err(_) { fail .NotOnePacket }
+    if o.left == 0 { fail .NoSequence }
+    o.sequence = [(o.next / 256).to_u8(), (o.next % 256).to_u8()]
+    o.next = (o.next + 1) % SEQUENCES
+    o.left -= 1
+    o.parts = Vec.filled((frame.len() + MAX_GND_PAYLOAD - 1) / MAX_GND_PAYLOAD, OutPart { tries: 0, due: now, confirmed: false })
+    o.frame = move frame
+    o.until = now + GIVE_UP_MS
+    o.blocked = false
+    o.datagrams = 0
+    o.bytes = 0
+    o.delivery = .Running
+}
+
+/// The first part, by its number, that has to go out now.
+priv fn next_part(o: Outbox, now: u64) -> Option<u8> {
+    if !(o.delivery is .Running) || now >= o.until { return .None }
+    let .Some(at) = o.parts.find_index(|one| !one.confirmed && one.due <= now) else { return .None }
+    .Some((at + 1).to_u8())
+}
+
+/// The datagram of a part. It is the same at each attempt.
+priv fn part_datagram(o: Outbox, part: u8) -> Vec<u8> {
+    let start = (part.to_u64() - 1) * MAX_GND_PAYLOAD
+    let payload = o.frame[start..std.num.min(start + MAX_GND_PAYLOAD, o.frame.len())]
+    let out: Vec<u8> = Vec.with_capacity(GND_HEADER_BYTES + payload.len())
+    out.push_bytes(['G', 'N', 'D', WANTS_ACK_FLAG, o.sequence[0], o.sequence[1], part, o.parts.len().to_u8()])
+    out.push_bytes(payload)
+    out
+}
+
+/// The socket took the whole datagram of this part, of this size, and the time is now this.
+priv fn sent(mut o: Outbox, now: u64, part: u8, size: u64) {
+    let index = part.to_u64() - 1
+    o.parts[index].tries += 1
+    o.parts[index].due = now + RESEND_MS
+    o.datagrams += 1
+    o.bytes += size
+}
+
+/// Takes a plain acknowledgement. One that comes too late, that names another packet, or a
+/// part that was not sent, changes nothing.
+priv fn confirm(mut o: Outbox, now: u64, named: PartName) {
+    expire(mut o, now)
+    let index = named.part.to_u64() - 1
+    if !(o.delivery is .Running) || named.sequence != o.sequence || index >= o.parts.len() || o.parts[index].tries == 0 { return }
+    o.parts[index].confirmed = true
+    if o.parts.all(|one| one.confirmed) { stop_sending(mut o, .Confirmed) }
+}
+
+/// Gives up if the time is over.
+priv fn expire(mut o: Outbox, now: u64) {
+    if now >= o.until { stop_sending(mut o, .TimedOut) }
+}
+
+/// Ends the delivery, if there is one, and lets its bytes go.
+priv fn stop_sending(mut o: Outbox, delivery: Delivery) {
+    if !(o.delivery is .Running) { return }
+    o.delivery = delivery
+    o.frame = []
+    o.blocked = false
+}
+
+/// When the outbox needs the time at the latest. While the socket takes nothing, that is only
+/// the end.
+priv fn sending_deadline(o: Outbox) -> Option<u64> {
+    if !(o.delivery is .Running) { return .None }
+    let at = o.until
+    if !o.blocked { for one in o.parts { if !one.confirmed { at = std.num.min(at, one.due) } } }
+    .Some(at)
+}

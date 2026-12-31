@@ -23,6 +23,7 @@ const UNKNOWN_FLAGS: u8 = 0x0C
 /// The two flags of the longer acknowledgement, and the one that announces four more bytes.
 const EXTENDED_FLAGS: u8 = 0x30
 const MORE_BYTES_FLAG: u8 = 0x20
+const KNOWN_FLAGS: u8 = 0x33
 
 /// The most parts of one packet, which then has 7616 bytes at most.
 const MOST_PARTS: u8 = 16
@@ -35,11 +36,15 @@ const REMEMBER_MS: u64 = 30000
 /// payload they hold 30464 bytes.
 const MOST_PLACES: u64 = 64
 
+/// One part of a packet, as its header and its acknowledgement name it.
+@derive(Copy) struct PartName { sequence: [u8; 2], part: u8 }
+
 /// What a datagram says. The two bytes of a sequence are never read as a number.
 @derive(Copy) enum Datagram {
     Data { sequence: [u8; 2], part: u8, count: u8, wants_ack: bool, payload: [u8] },
-    /// The other end says that a part arrived. `extended` is the form with more flags.
-    Ack { extended: bool },
+    /// The other end says that a part arrived. `extended` is the form with more flags. Only
+    /// one that is `plain` has none of the flags that mean something.
+    Ack { named: PartName, extended: bool, plain: bool },
 }
 
 /// Why a datagram is dropped before anything is looked up.
@@ -74,8 +79,9 @@ const MOST_PLACES: u64 = 64
 /// One whole packet, with the sequence that it came with.
 @derive(Eq, Show) pub struct Packet { pub sequence: [u8; 2], pub bytes: Vec<u8> }
 
-/// What to do about one datagram: hand the packet on, then send the acknowledgement.
-struct Arrival { packet: Option<Packet> = .None, ack: Option<[u8; 8]> = .None }
+/// What to do about one datagram: hand the packet on, then send the acknowledgement. Or tell
+/// the other direction, in gnd_out.blood, which part is acknowledged.
+struct Arrival { packet: Option<Packet> = .None, ack: Option<[u8; 8]> = .None, confirms: Option<PartName> = .None }
 
 /// A packet of which at least one part has arrived.
 struct Held {
@@ -104,7 +110,7 @@ priv fn read_datagram(input: [u8]) -> Datagram fails { Drop } {
     if count == 0 {
         let more: u64 = if flags & MORE_BYTES_FLAG != 0 { 4 } else { 0 }
         if part == 0 || payload.len() != more { fail .BadAck }
-        return .Ack { extended: flags & EXTENDED_FLAGS != 0 }
+        return .Ack { named: PartName { sequence: [input[4], input[5]], part }, extended: flags & EXTENDED_FLAGS != 0, plain: flags & KNOWN_FLAGS == 0 }
     }
     if part == 0 || part > count { fail .BadPart }
     if count > MOST_PARTS { fail .TooManyParts }
@@ -131,8 +137,9 @@ priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
         }
     }
     let .Data { sequence, part, count, wants_ack, payload } = datagram else {
-        if datagram is .Ack { extended: true } { r.tally.extended_acks += 1 } else { r.tally.acks += 1 }
-        return Arrival {}
+        let .Ack { named, extended, plain } = datagram else { return Arrival {} }
+        if extended { r.tally.extended_acks += 1 } else { r.tally.acks += 1 }
+        return Arrival { confirms: if plain { .Some(named) } else { .None } }
     }
     r.tally.data += 1
     r.held.retain(|one| now < one.until)

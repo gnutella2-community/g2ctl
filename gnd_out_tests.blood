@@ -1,0 +1,470 @@
+/// Tests of the direction that sends. The packets, the parts and what should happen are
+/// written here apart from gnd_out.blood. The receiver is that of gnd.blood, which has tests
+/// of its own.
+namespace g2ctl.session
+
+/// The packet /A of 953 bytes: byte i of the body is i modulo 251.
+fn long_packet() -> Vec<u8> {
+    let out: Vec<u8> = [0x80, 0xB5, 0x03, 0x41]
+    for i in 0..949u64 { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// The three datagrams of that packet, cut by hand.
+fn long_parts() -> Vec<Vec<u8>> {
+    let whole = long_packet()
+    let first: Vec<u8> = [0x47, 0x4E, 0x44, 0x02, 0x12, 0xA7, 0x01, 0x03]
+    first.push_bytes(whole[0..476])
+    let second: Vec<u8> = [0x47, 0x4E, 0x44, 0x02, 0x12, 0xA7, 0x02, 0x03]
+    second.push_bytes(whole[476..952])
+    [first, second, [0x47, 0x4E, 0x44, 0x02, 0x12, 0xA7, 0x03, 0x03, 0xC3]]
+}
+
+fn outbox() -> Outbox { Outbox { next: 0x12A7 } }
+
+@derive(Copy, Eq, Show) enum Fate { DataLost, AckLost, Confirmed }
+
+/// One datagram that left, and how many packets the receiver had handed on before it.
+@derive(Eq, Show) struct Shot { at: u64, bytes: Vec<u8>, handed_before: u64 }
+
+struct Sendoff { shots: Vec<Shot>, handed: Vec<Vec<u8>>, delivery: Delivery, ended: u64 }
+
+/// Sends the packet to a receiver of gnd.blood. `fates` has a list for each part, with what
+/// becomes of each attempt. An acknowledgement comes at once, and goes back as bytes.
+fn play_fates(packet: Vec<u8>, fates: Vec<Vec<Fate>>, start: u64) -> Sendoff fails { Unsendable } {
+    let o = outbox()
+    begin(mut o, start, packet.clone())?
+    let there = Receiver {}
+    let here = Receiver {}
+    let run = Sendoff { shots: [], handed: [], delivery: .Nothing, ended: start }
+    let used: Vec<u64> = Vec.filled(fates.len(), 0)
+    while sending_deadline(o) is .Some(at) {
+        let now = std.num.max(run.ended, at)
+        run.ended = now
+        expire(mut o, now)
+        while next_part(o, now) is .Some(part) {
+            let bytes = part_datagram(o, part)
+            sent(mut o, now, part, bytes.len())
+            run.shots.push(Shot { at: now, bytes: bytes.clone(), handed_before: run.handed.len() })
+            let index = part.to_u64() - 1
+            let fate = if used[index] < fates[index].len() { fates[index][used[index]] } else { Fate.DataLost }
+            used[index] += 1
+            if fate == .DataLost { continue }
+            let got = arrive(mut there, now, bytes)
+            if got.packet is .Some(whole) { run.handed.push(whole.bytes.clone()) }
+            if fate == .Confirmed && got.ack is .Some(ack) && arrive(mut here, now, ack).confirms is .Some(named) { confirm(mut o, now, named) }
+        }
+    }
+    run.delivery = o.delivery
+    run
+}
+
+test "lost data and a lost acknowledgement look the same to the leaf, and only the receiver knows" {
+    let parts = long_parts()
+    std.test.assert_eq("sizes", (parts[0].len(), parts[1].len(), parts[2].len(), parts[2][8]), (484u64, 484u64, 9u64, 0xC3u8))
+    for case in [(Fate.DataLost, 0u64), (Fate.AckLost, 1u64)] {
+        let run = play_fates(long_packet(), [[.Confirmed], [case.0, .Confirmed], [.Confirmed]], 5)?
+        let want: Vec<Shot> = [
+            Shot { at: 5, bytes: parts[0].clone(), handed_before: 0 }, Shot { at: 5, bytes: parts[1].clone(), handed_before: 0 },
+            Shot { at: 5, bytes: parts[2].clone(), handed_before: 0 }, Shot { at: 10005, bytes: parts[1].clone(), handed_before: case.1 },
+        ]
+        std.test.assert_eq("datagrams", run.shots, want)
+        std.test.assert_eq("handed on", run.handed, [long_packet()])
+        std.test.assert_eq("end", (run.delivery, run.ended), (Delivery.Confirmed, 10005u64))
+        let bytes: u64 = 0
+        for shot in run.shots { bytes += shot.bytes.len() }
+        std.test.assert_eq("bytes", bytes, 1461)
+    }
+}
+
+/// The histories of one part: each attempt loses the data, or the acknowledgement, or
+/// nothing. The last ends the history, and there are three attempts at most.
+fn histories() -> Vec<Vec<Fate>> {
+    let open: Vec<Vec<Fate>> = [[]]
+    let all: Vec<Vec<Fate>> = []
+    for _ in 0..3 {
+        let longer: Vec<Vec<Fate>> = []
+        for before in open {
+            for fate in [Fate.DataLost, Fate.AckLost, Fate.Confirmed] {
+                let one = before.clone()
+                one.push(fate)
+                if fate == .Confirmed { all.push(one) } else { longer.push(one) }
+            }
+        }
+        open = longer
+    }
+    for one in open { all.push(one.clone()) }
+    all
+}
+
+test "all 3375 histories of three parts go as the model says" {
+    let packet = long_packet()
+    let parts = long_parts()
+    let ways = histories()
+    std.test.assert_eq("histories of one part", ways.len(), 15)
+    // Confirmed and handed on, timed out and handed on, timed out and not, confirmed and not.
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    for a in ways { for b in ways { for c in ways {
+        let fates: Vec<Vec<Fate>> = [a.clone(), b.clone(), c.clone()]
+        let want: Vec<Shot> = []
+        let arrived: Vec<bool> = [false, false, false]
+        let handed: u64 = 0
+        let end: u64 = 0
+        let confirmed: u64 = 0
+        for round in 0..3u64 {
+            for i in 0..3u64 {
+                if round >= fates[i].len() { continue }
+                want.push(Shot { at: round * 10000, bytes: parts[i].clone(), handed_before: handed })
+                if fates[i][round] != .DataLost { arrived[i] = true }
+                if handed == 0 && arrived[0] && arrived[1] && arrived[2] { handed = 1 }
+                if fates[i][round] == .Confirmed {
+                    confirmed += 1
+                    end = round * 10000
+                }
+            }
+        }
+        if confirmed < 3 { end = 26000 }
+        let run = play_fates(packet, fates, 0)?
+        if run.shots != want { std.test.assert_eq("datagrams of ${fates}", run.shots, want) }
+        let all = run.delivery == .Confirmed
+        assert all == (confirmed == 3) && (all || run.delivery == .TimedOut)
+        assert run.ended == end && run.handed.len() == handed
+        if handed == 1 { assert run.handed[0] == packet }
+        counts[if all { if handed == 1 { 0 } else { 3 } } else if handed == 1 { 1 } else { 2 }] += 1
+    } } }
+    std.test.assert_eq("counts", counts, [343u64, 2401, 631, 0])
+}
+
+test "a packet has the parts that its size needs, and never an empty one" {
+    for case in [(5u64, 1u64, 5u64), (475, 1, 475), (476, 1, 476), (477, 2, 1), (952, 2, 476), (953, 3, 1), (7140, 15, 476), (7141, 16, 1), (7616, 16, 476)] {
+        let packet = packet_of(case.0)
+        let o = outbox()
+        begin(mut o, 0, packet.clone())?
+        let joined: Vec<u8> = []
+        let last: u64 = 0
+        for number in 1..case.1 + 1 {
+            std.test.assert_eq("next part of ${case.0}", next_part(o, 0), .Some(number.to_u8()))
+            let bytes = part_datagram(o, number.to_u8())
+            std.test.assert_eq("header", bytes.slice(0, 8), [0x47u8, 0x4E, 0x44, 0x02, 0x12, 0xA7, number.to_u8(), case.1.to_u8()])
+            joined.push_bytes(bytes[8..bytes.len()])
+            last = bytes.len() - 8
+            sent(mut o, 0, number.to_u8(), bytes.len())
+        }
+        std.test.assert_eq("last part of ${case.0}", (last, next_part(o, 0)), (case.2, Option.None))
+        assert joined == packet
+    }
+}
+
+fn check_refused(mut o: Outbox, packet: Vec<u8>, want: Unsendable) needs { std.test.Asserts } {
+    let before = o.delivery
+    assert try { begin(mut o, 0, packet.clone())? } is .Err(why) && why == want
+    assert o.delivery == before
+}
+
+test "only one whole packet of 7616 bytes at most starts, and one at a time" {
+    let o = outbox()
+    check_refused(mut o, packet_of(7617), .TooLong)
+    let two = packet_of(5)
+    two.push_bytes(packet_of(5))
+    for bad in [two, [], [0x40, 0x02, 0x41, 0x01], [0x00]] { check_refused(mut o, bad, .NotOnePacket) }
+    std.test.assert_eq("nothing to do", (next_part(o, 0), sending_deadline(o)), (Option.None, Option.None))
+    begin(mut o, 0, packet_of(5))?
+    check_refused(mut o, packet_of(5), .Busy)
+    // A refusal uses no sequence.
+    std.test.assert_eq("sequence", o.sequence, [0x12u8, 0xA7])
+}
+
+test "no sequence comes twice, and after the last one nothing starts" {
+    let o = outbox()
+    let seen: Vec<bool> = Vec.filled(65536, false)
+    for _ in 0..65536u64 {
+        begin(mut o, 0, packet_of(5))?
+        let number = o.sequence[0].to_u64() * 256 + o.sequence[1].to_u64()
+        assert !seen[number]
+        seen[number] = true
+        stop_sending(mut o, .Cancelled)
+    }
+    std.test.assert_eq("last", o.sequence, [0x12u8, 0xA6])
+    check_refused(mut o, packet_of(5), .NoSequence)
+}
+
+/// Starts the long packet at 0 ms and sends all its parts, or all but some.
+fn started(parts: Vec<u8>) -> Outbox fails { Unsendable } {
+    let o = outbox()
+    begin(mut o, 0, long_packet())?
+    for part in parts { sent(mut o, 0, part, 484) }
+    o
+}
+
+/// Gives the bytes of a datagram to the leaf, as the adapter does after it knows the sender.
+fn hears(mut o: Outbox, mut r: Receiver, now: u64, bytes: [u8]) {
+    if arrive(mut r, now, bytes).confirms is .Some(named) { confirm(mut o, now, named) }
+}
+
+fn open_parts(o: Outbox) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for one in o.parts { out.push(!one.confirmed) }
+    out
+}
+
+test "acknowledgements count in any order, and copies change nothing" {
+    let o = started([1, 2, 3])?
+    let r = Receiver {}
+    for part in [3u64, 3, 1] { hears(mut o, mut r, 5, acked([0x12, 0xA7], part)) }
+    std.test.assert_eq("open", (open_parts(o), sending_deadline(o)), ([false, true, false], .Some(10000u64)))
+    hears(mut o, mut r, 6, acked([0x12, 0xA7], 2))
+    std.test.assert_eq("end", (o.delivery, sending_deadline(o), next_part(o, 10000)), (Delivery.Confirmed, Option.None, Option.None))
+    std.test.assert_eq("tally", r.tally, Tally { acks: 4 })
+}
+
+test "anything but a plain acknowledgement of a part that was sent changes nothing" {
+    // Part 3 has not been sent.
+    let o = started([1, 2])?
+    let r = Receiver {}
+    let others: Vec<(str, Vec<u8>)> = [
+        ("not sent yet", acked([0x12, 0xA7], 3)), ("part 4 of 3", acked([0x12, 0xA7], 4)), ("part 255", acked([0x12, 0xA7], 255)),
+        ("another sequence", acked([0x12, 0xA6], 1)), ("the bytes of the sequence swapped", acked([0xA7, 0x12], 1)),
+        ("part zero", acked([0x12, 0xA7], 0)), ("cut short", acked([0x12, 0xA7], 1).slice(0, 7)), ("one byte more", gnd(0, [0x12, 0xA7], 1, 0, [0])),
+        ("extended", gnd(0x10, [0x12, 0xA7], 2, 0, "")), ("extended, more bytes", gnd(0x20, [0x12, 0xA7], 1, 0, [1, 0, 0, 6])),
+        ("compressed", gnd(1, [0x12, 0xA7], 1, 0, "")), ("asks for an answer", gnd(2, [0x12, 0xA7], 1, 0, "")), ("unknown flag", gnd(4, [0x12, 0xA7], 1, 0, "")),
+        ("data", gnd(2, [0x12, 0xA7], 1, 3, [1])),
+    ]
+    for case in others {
+        hears(mut o, mut r, 5, case.1)
+        std.test.assert_eq("open after ${case.0}", (open_parts(o), sending_deadline(o)), ([true, true, true], .Some(0u64)))
+    }
+    // A flag that a receiver can ignore does not make it less plain.
+    hears(mut o, mut r, 5, gnd(0x40, [0x12, 0xA7], 1, 0, ""))
+    std.test.assert_eq("open", open_parts(o), [false, true, true])
+}
+
+test "an acknowledgement that is left over from the first packet does not count for the second" {
+    let o = started([1, 2, 3])?
+    let r = Receiver {}
+    hears(mut o, mut r, 5, acked([0x12, 0xA7], 1))
+    expire(mut o, 26000)
+    begin(mut o, 26000, long_packet())?
+    std.test.assert_eq("sequence", o.sequence, [0x12u8, 0xA8])
+    for part in [1u8, 2, 3] { sent(mut o, 26000, part, 484) }
+    for part in [1u64, 2, 3] { hears(mut o, mut r, 26001, acked([0x12, 0xA7], part)) }
+    std.test.assert_eq("open", (o.delivery, open_parts(o)), (Delivery.Running, [true, true, true]))
+    for part in [1u64, 2, 3] { hears(mut o, mut r, 26002, acked([0x12, 0xA8], part)) }
+    std.test.assert_eq("end", o.delivery, Delivery.Confirmed)
+}
+
+test "the same sequence in the other direction is another packet" {
+    let o = started([1, 2, 3])?
+    let r = Receiver {}
+    let got = arrive(mut r, 5, gnd(2, [0x12, 0xA7], 1, 1, GND_A))
+    check_arrival("their packet", got, acked([0x12, 0xA7], 1), GND_A)
+    assert got.confirms.is_none()
+    hears(mut o, mut r, 6, acked([0x12, 0xA7], 1))
+    std.test.assert_eq("open", (open_parts(o), r.tally), ([false, true, true], Tally { data: 1, acks: 1 }))
+}
+
+test "an attempt is due 10000 ms after the last one, and none at or after 26000 ms" {
+    let o = started([1, 2, 3])?
+    for case in [(9999u64, false), (10000, true), (10001, true), (25999, true), (26000, false), (26001, false)] {
+        std.test.assert_eq("due at ${case.0}", next_part(o, case.0), if case.1 { Option.Some(1u8) } else { .None })
+    }
+    // The first retry comes late, at 19000 ms. The next would be at 29000 ms.
+    for part in [1u8, 2, 3] { sent(mut o, 19000, part, 484) }
+    for now in [20000u64, 25999, 26000, 29000] { std.test.assert_eq("due at ${now}", next_part(o, now), .None) }
+    std.test.assert_eq("deadline", sending_deadline(o), .Some(26000))
+    expire(mut o, 25999)
+    std.test.assert_eq("before the end", o.delivery, Delivery.Running)
+    expire(mut o, 26000)
+    std.test.assert_eq("at the end", o.delivery, Delivery.TimedOut)
+}
+
+test "the last acknowledgement counts at 25999 ms and not at 26000 ms" {
+    for case in [(25999u64, Delivery.Confirmed), (26000, Delivery.TimedOut), (26001, Delivery.TimedOut)] {
+        let o = started([1, 2, 3])?
+        let r = Receiver {}
+        for part in [1u64, 2] { hears(mut o, mut r, 5, acked([0x12, 0xA7], part)) }
+        hears(mut o, mut r, case.0, acked([0x12, 0xA7], 3))
+        std.test.assert_eq("at ${case.0}", o.delivery, case.1)
+    }
+}
+
+// Measured with Blood 0.0.26. The limits are the numbers that it gave.
+test "each attempt takes the bytes of one datagram, and the packet is let go at the end" {
+    let o = outbox()
+    let packet = packet_of(7616)
+    let before = std.perf.heap_bytes()
+    begin(mut o, 0, move packet)?
+    assert std.perf.heap_bytes() - before <= 392
+    std.test.assert_eq("held", (o.frame.len(), o.parts.len(), std.mem.size_of<OutPart>()), (7616u64, 16u64, 24u64))
+    for round in 0..3u64 { for part in 1..17u8 {
+        let start = std.perf.heap_bytes()
+        let bytes = part_datagram(o, part)
+        sent(mut o, round * 10000, part, bytes.len())
+        assert bytes.len() == 484 && std.perf.heap_bytes() - start <= 520
+    } }
+    expire(mut o, 26000)
+    std.test.assert_eq("after", (o.frame.len(), o.frame.cap(), o.datagrams, o.bytes), (0u64, 0u64, 48u64, 23232u64))
+}
+
+// Generated deliveries: data and acknowledgements that are lost, late, doubled and mixed.
+
+/// A copy of a datagram that arrives so much later, and its acknowledgement so much after that,
+/// if it does.
+@derive(Copy) struct Arrives { delay: u64, ack: Option<u64> }
+
+@derive(Copy, Eq) enum Noise { OldSequence, NoSuchPart, Extended, Broken, Theirs }
+
+struct Trip {
+    packet: Vec<u8>,
+    start: u64,
+    /// For each part, the copies of each of three attempts.
+    copies: Vec<Vec<Vec<Arrives>>>,
+    noise: Vec<(u64, Noise)>,
+}
+
+/// All the draws of one case. No draw is thrown away. Most copies are quick, some come close to
+/// the next attempt.
+fn draw_trip(seed: u64, mut t: std.Tape) -> Trip {
+    let count: u64 = match seed % 8 { 0 => 1, 1 => 2, 2 => 3, 3 => 16, _ => 1 + t.pick(6) }
+    let size = if count == 1 { 5 + t.pick(472) } else { (count - 1) * 476 + 1 + t.pick(476) }
+    let salt = t.pick(256)
+    let packet: Vec<u8> = if size < 259 { [0x40, (size - 3).to_u8(), 0x41] } else { [0x80, ((size - 4) % 256).to_u8(), ((size - 4) / 256).to_u8(), 0x41] }
+    for i in packet.len()..size { packet.push(((salt + i * 131 + i / 251) % 256).to_u8()) }
+    let copies: Vec<Vec<Vec<Arrives>>> = []
+    for _ in 0..count {
+        let attempts: Vec<Vec<Arrives>> = []
+        for _ in 0..3 {
+            let some: Vec<Arrives> = []
+            for _ in 0..t.pick(3) {
+                let delay = if t.bool() { t.pick(3) } else { t.pick(3001) }
+                let ack: Option<u64> = match t.pick(4) { 0 => .None, 1 => .Some(t.pick(27000)), 2 => .Some(10000 - delay), _ => .Some(t.pick(50)) }
+                some.push(Arrives { delay, ack })
+            }
+            attempts.push(move some)
+        }
+        copies.push(move attempts)
+    }
+    let noise: Vec<(u64, Noise)> = []
+    for _ in 0..t.pick(6) {
+        let kind: Noise = match t.pick(5) { 0 => .OldSequence, 1 => .NoSuchPart, 2 => .Extended, 3 => .Broken, _ => .Theirs }
+        noise.push((t.pick(27000), kind))
+    }
+    Trip { packet, start: t.pick(100000), copies, noise }
+}
+
+fn noise_bytes(kind: Noise, count: u64) -> Vec<u8> {
+    match kind {
+        .OldSequence => acked([0x12, 0xA6], 1),
+        .NoSuchPart => acked([0x12, 0xA7], count + 1),
+        .Extended => gnd(0x10, [0x12, 0xA7], count.to_u8(), 0, ""),
+        .Broken => acked([0x12, 0xA7], 1).slice(0, 7),
+        .Theirs => gnd(2, [0x12, 0xA7], 1, 1, GND_A),
+    }
+}
+
+struct Foretold { shots: Vec<(u64, u64)>, confirmed: bool, end: u64, arrives: bool }
+
+/// What should happen, by arithmetic on the draws, with times from the start. An attempt is made
+/// if no acknowledgement of an earlier one has come by then.
+fn foretell(trip: Trip) -> Foretold {
+    let shots: Vec<(u64, u64)> = []
+    let end: u64 = 0
+    let confirmed = true
+    let arrives = true
+    let made: Vec<u64> = []
+    for attempts in trip.copies {
+        let first_ack: u64 = 1000000
+        let tries: u64 = 0
+        let came = false
+        while tries < 3 && first_ack > tries * 10000 {
+            for one in attempts[tries] {
+                came = true
+                if one.ack is .Some(ack) { first_ack = std.num.min(first_ack, tries * 10000 + one.delay + ack) }
+            }
+            tries += 1
+        }
+        made.push(tries)
+        arrives = arrives && came
+        confirmed = confirmed && first_ack < 26000
+        end = std.num.max(end, first_ack)
+    }
+    for round in 0..3u64 { for i in 0..made.len() { if made[i] > round { shots.push((round * 10000, i + 1)) } } }
+    Foretold { shots, confirmed, end: if confirmed { end } else { 26000 }, arrives }
+}
+
+/// On its way to one of the two ends.
+struct InFlight { at: u64, to_leaf: bool, bytes: Vec<u8>, ack: Option<u64> }
+
+test "each part goes out until it is acknowledged, whatever is lost, late, doubled or strange" (seed: u64, mut t: std.Tape) {
+    let trip = draw_trip(seed, mut t)
+    let want = foretell(trip)
+    let count = trip.copies.len()
+    let o = outbox()
+    assert try { begin(mut o, trip.start, trip.packet.clone())? } is .Ok(_)
+    let there = Receiver {}
+    let here = Receiver {}
+    let flying: Vec<InFlight> = []
+    for one in trip.noise { flying.push(InFlight { at: trip.start + one.0, to_leaf: true, bytes: noise_bytes(one.1, count), ack: .None }) }
+    let shots: Vec<(u64, u64)> = []
+    let used: Vec<u64> = Vec.filled(count, 0)
+    let bytes_sent: u64 = 0
+    let handed: u64 = 0
+    let ended: Option<u64> = .None
+    let now = trip.start
+    loop {
+        let at = sending_deadline(o)
+        for one in flying { at = if at is .Some(first) { .Some(std.num.min(first, one.at)) } else { .Some(one.at) } }
+        let .Some(next) = at else { break }
+        now = std.num.max(now, next)
+        expire(mut o, now)
+        while flying.find_index(|one| one.at <= now) is .Some(index) {
+            let one = flying.remove(index) catch { std.NotFound { .. } => break }
+            if one.to_leaf {
+                hears(mut o, mut here, now, one.bytes)
+                continue
+            }
+            let got = arrive(mut there, now, one.bytes)
+            if got.packet is .Some(whole) {
+                handed += 1
+                assert whole.bytes == trip.packet
+            }
+            if got.ack is .Some(answer) && one.ack is .Some(delay) { flying.push(InFlight { at: now + delay, to_leaf: true, bytes: std.slice.to_vec(answer), ack: .None }) }
+        }
+        while next_part(o, now) is .Some(part) {
+            let bytes = part_datagram(o, part)
+            let index = part.to_u64() - 1
+            assert bytes == part_of(trip.packet, 476, [0x12, 0xA7], part.to_u64())
+            sent(mut o, now, part, bytes.len())
+            bytes_sent += bytes.len()
+            shots.push((now - trip.start, part.to_u64()))
+            assert used[index] < 3
+            for one in trip.copies[index][used[index]] { flying.push(InFlight { at: now + one.delay, to_leaf: false, bytes: bytes.clone(), ack: one.ack }) }
+            used[index] += 1
+        }
+        if ended.is_none() && !(o.delivery is .Running) { ended = .Some(now - trip.start) }
+    }
+    assert shots == want.shots
+    assert o.delivery == (if want.confirmed { Delivery.Confirmed } else { Delivery.TimedOut })
+    assert ended == .Some(want.end)
+    assert handed == (if want.arrives { 1 } else { 0 })
+    assert o.datagrams == shots.len() && o.bytes == bytes_sent
+}
+
+test "the first 64 seeds have every kind of delivery" {
+    let names: Vec<str> = ["confirmed", "timed out, handed on", "timed out, not handed on", "one part", "16 parts", "a second attempt", "a third attempt", "an acknowledgement at 10000 ms", "a copy", "noise"]
+    let found: Vec<u64> = Vec.filled(names.len(), 0)
+    for seed in 0..64u64 {
+        let t = std.tape.fresh(seed)
+        let trip = draw_trip(seed, mut t)
+        let want = foretell(trip)
+        found[if want.confirmed { 0 } else if want.arrives { 1 } else { 2 }] += 1
+        if trip.copies.len() == 1 { found[3] += 1 }
+        if trip.copies.len() == 16 { found[4] += 1 }
+        for shot in want.shots { if shot.0 > 0 { found[if shot.0 == 10000 { 5 } else { 6 }] += 1 } }
+        for attempts in trip.copies {
+            for one in attempts[0] { if one.ack is .Some(ack) && one.delay + ack == 10000 { found[7] += 1 } }
+            if attempts[0].len() > 1 { found[8] += 1 }
+        }
+        found[9] += trip.noise.len()
+    }
+    for i in 0..names.len() { std.test.assert_msg(found[i] > 0, names[i]) }
+}

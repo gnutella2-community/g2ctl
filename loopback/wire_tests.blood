@@ -33,9 +33,9 @@ enum Act {
 
 const CUT_SEND: i32 = -1
 
-/// A datagram, the address at the other end, and how many bytes the hub had on TCP when the leaf
-/// sent it.
-@derive(Eq, Show) struct Letter { port: u16, bytes: Vec<u8>, ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST, tcp: u64 = 0 }
+/// A datagram, the address at the other end, and for one from the leaf how many bytes the hub had
+/// on TCP, what time it was, and whether the socket took it.
+@derive(Eq, Show) struct Letter { port: u16, bytes: Vec<u8>, ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST, tcp: u64 = 0, at: u64 = 0, gone: bool = true }
 
 /// The hub does this so many milliseconds after it has received so many bytes, and
 /// after the cue before it.
@@ -80,6 +80,10 @@ struct World {
     /// `CUT_SEND` a send that takes one byte less.
     mail_errors: Vec<i32> = [],
     send_errors: Vec<i32> = [],
+    /// When the UDP socket has room again after a send that it did not take. Zero is at once.
+    mail_room_at: u64 = 0,
+    /// How long each send of a datagram takes, in milliseconds.
+    send_takes: u64 = 0,
     /// The datagrams that the leaf sent, or tried to send.
     letters: Vec<Letter> = [],
     now_ns: u64 = 0,
@@ -101,10 +105,10 @@ struct World {
     address: str = "",
 }
 
-@derive(Copy) struct Woke { readable: bool, writable: bool, error: bool, stop: bool, listener: bool = false, visitor: bool = false, datagrams: bool = false }
+@derive(Copy) struct Woke { readable: bool, writable: bool, error: bool, stop: bool, listener: bool = false, visitor: bool = false, datagrams: bool = false, room: bool = false }
 
 /// What the adapter waits for on each socket.
-@derive(Copy) struct Wanted { session: std.sys.Interest, listener: bool, visitor: bool, datagrams: bool }
+@derive(Copy) struct Wanted { session: std.sys.Interest, listener: bool, visitor: bool, datagrams: bool, room: bool }
 
 /// What a test looks at afterwards.
 struct Seen {
@@ -166,6 +170,7 @@ fn look_at(w: World, wanted: Wanted) -> Woke {
         listener: wanted.listener && w.visits > 0,
         visitor: wanted.visitor && (w.visitor_inbox.len() > 0 || w.visitor_ended),
         datagrams: wanted.datagrams && w.datagrams.len() > 0,
+        room: wanted.room && world_ms(w) >= w.mail_room_at,
     }
 }
 
@@ -192,7 +197,7 @@ fn wait_in(mut w: World, wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke
     loop {
         play(mut w)
         let woke = look_at(w, wanted)
-        if woke.readable || woke.writable || woke.stop || woke.listener || woke.visitor || woke.datagrams {
+        if woke.readable || woke.writable || woke.stop || woke.listener || woke.visitor || woke.datagrams || woke.room {
             if w.late_by > 0 && world_ms(w) >= w.late_after {
                 w.now_ns += w.late_by * 1000000
                 w.late_by = 0
@@ -202,13 +207,20 @@ fn wait_in(mut w: World, wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke
             return .Ok(woke)
         }
         let now = world_ms(w)
-        let next = sooner(sooner(sooner(sooner(.None, w.cue_at, now), w.opens_at, now), w.drains_at, now), w.stop_at, now)
+        let room_at: Option<u64> = if wanted.room { .Some(w.mail_room_at) } else { .None }
+        let next = sooner(sooner(sooner(sooner(sooner(.None, w.cue_at, now), w.opens_at, now), w.drains_at, now), w.stop_at, now), room_at, now)
         if next is .Some(at) && (limit.is_none() || at * 1000000 <= (limit ?? 0)) {
             w.now_ns = at * 1000000
             continue
         }
         let .Some(end) = limit else { return .Err(std.os.EINVAL) }
         w.now_ns = end
+        if w.late_by > 0 && world_ms(w) >= w.late_after {
+            w.now_ns += w.late_by * 1000000
+            w.late_by = 0
+            play(mut w)
+            return .Ok(look_at(w, wanted))
+        }
         return .Ok(nothing)
     }
 }
@@ -303,7 +315,8 @@ fn datagram_in(mut w: World, most: u64) -> Result<Letter, i32> {
 
 fn send_in(mut w: World, port: u16, bytes: Vec<u8>) -> Result<u64, i32> {
     let code = w.send_errors.remove(0) catch { std.NotFound { .. } => 0 }
-    w.letters.push(Letter { port, bytes: bytes.clone(), tcp: w.got.len() })
+    w.letters.push(Letter { port, bytes: bytes.clone(), tcp: w.got.len(), at: world_ms(w), gone: code == 0 })
+    w.now_ns += w.send_takes * 1000000
     if code == CUT_SEND { return .Ok(bytes.len() - 1) }
     if code != 0 { .Err(code) } else { .Ok(bytes.len()) }
 }
@@ -413,7 +426,8 @@ layer WirePoll: std.sys.Poll needs { Wire } {
             session: std.sys.test_poll_interest(p, SOCKET_FD) ?? std.sys.Interest.empty(),
             listener: std.sys.test_poll_interest(p, LISTENER_FD) is .Some(_),
             visitor: std.sys.test_poll_interest(p, VISITOR_FD) is .Some(_),
-            datagrams: std.sys.test_poll_interest(p, DATAGRAMS_FD) is .Some(_),
+            datagrams: std.sys.test_poll_interest(p, DATAGRAMS_FD) is .Some(some) && some.contains(.Readable),
+            room: std.sys.test_poll_interest(p, DATAGRAMS_FD) is .Some(some) && some.contains(.Writable),
         }
         let woke = match Wire.wait(wanted, timeout_ns) {
             .Ok(woke) => woke,
@@ -427,7 +441,10 @@ layer WirePoll: std.sys.Poll needs { Wire } {
         if woke.stop { std.sys.test_poll_ready(mut p, STOP_FD, std.sys.ReadySet.of(.Readable))? }
         if woke.listener { std.sys.test_poll_ready(mut p, LISTENER_FD, std.sys.ReadySet.of(.Readable))? }
         if woke.visitor { std.sys.test_poll_ready(mut p, VISITOR_FD, std.sys.ReadySet.of(.Readable))? }
-        if woke.datagrams { std.sys.test_poll_ready(mut p, DATAGRAMS_FD, std.sys.ReadySet.of(.Readable))? }
+        let mail = std.sys.ReadySet.empty()
+        if woke.datagrams { mail = mail.with(.Readable) }
+        if woke.room { mail = mail.with(.Writable) }
+        if !mail.is_empty() { std.sys.test_poll_ready(mut p, DATAGRAMS_FD, mail)? }
         provide { std.sys.Poll.Test } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
     }
     fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {

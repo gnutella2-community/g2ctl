@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and twelve experiments with their results.
+[Research](docs/research.md) has the two questions, and thirteen experiments with their results.
 
 ## What works today
 
@@ -21,9 +21,10 @@ g2ctl is a command-line experiment with two aims:
 | Separate experiment | The same session [over TCP on this computer](docs/research.md#sixth-experiment), with a test hub that the experiment starts. It is another executable, and no command uses it |
 | Separate experiment | A leaf that [opens a TCP and a UDP socket first](docs/research.md#tenth-experiment), on `127.0.0.1` only, and tells a test hub where they are. The hub checks the address with the kernel and reaches both |
 | Separate experiment | The same leaf [takes Gnutella2 datagrams](docs/research.md#eleventh-experiment) from its test hub while the TCP session runs, acknowledges them and hands each packet on once, also when it [comes in parts](docs/research.md#twelfth-experiment) and out of order. Only packets that are not compressed, of 16 parts at most |
+| Separate experiment | The same leaf [sends one packet in parts](docs/research.md#thirteenth-experiment) to its test hub, when it is started with one. It sends again only the parts without an acknowledgement, every 10 seconds, and gives up after 26 |
 | Observed by hand | The same leaf [with one real hub](docs/research.md#seventh-experiment), Shareaza 2.8.0.0, isolated on one computer. The leaf now answers [every empty ping that this hub sent](docs/research.md#eighth-experiment). The hub closed each session after three minutes, and kept it until the leaf stopped, after five to six, when the leaf sent one `/LNI`, a packet about itself, [with children in it](docs/research.md#ninth-experiment) |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
-| Out of scope for now | Connections to any other program or to another computer, GWebCache, compressed datagrams, divided datagrams that the leaf sends, searches, transfers and any test on a public network |
+| Out of scope for now | Connections to any other program or to another computer, GWebCache, compressed datagrams, searches, transfers and any test on a public network |
 
 The commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
@@ -94,7 +95,7 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood), [`handshake_tests.blood`](handshake_tests.blood) and [`node_information_tests.blood`](node_information_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the header of a datagram and the parts of a packet, in [`gnd_tests.blood`](gnd_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood), [`handshake_tests.blood`](handshake_tests.blood) and [`node_information_tests.blood`](node_information_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the header of a datagram and the parts of a packet, in [`gnd_tests.blood`](gnd_tests.blood); the parts that a leaf sends, in [`gnd_out_tests.blood`](gnd_out_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
@@ -108,6 +109,7 @@ These are the only parts that open a connection, so neither `scripts/verify.sh` 
 scripts/loopback.sh
 scripts/bind-first.sh
 scripts/udp-gnd.sh
+scripts/udp-send.sh
 ```
 
 **The loopback experiment.** The first script builds the experimental leaf in a temporary directory, runs the offline tests of its adapter, and then runs the leaf against [`loopback/hub.py`](loopback/hub.py), a test hub in Python. Both are processes on this computer, connected over TCP on `127.0.0.1` with a port that the system chooses. It takes about 15 seconds, 10 of them for a hub that stays silent. A number after the command changes how often the two main scenarios run, 20 by default.
@@ -115,6 +117,8 @@ scripts/udp-gnd.sh
 **The bind-first experiment.** The second script does the same for a leaf that opens a TCP listener and a UDP socket on one port of `127.0.0.1` before it connects, and says so in `Listen-IP` and in its `/LNI`. The test hub, [`bind-first/hub.py`](bind-first/hub.py), compares that with the sockets that the kernel shows, then connects and sends one datagram. It takes about 15 seconds too.
 
 **The experiment with datagrams.** The third script starts the leaf of the second one with one more port, that of a UDP socket of its test hub. The hub, [`bind-first/gnd_hub.py`](bind-first/gnd_hub.py), sends Gnutella2 datagrams from there, some of them twice, in parts or out of order, and checks each acknowledgement and the packets that the leaf handed on. An acknowledgement says that a datagram arrived, not that anything used it. The script takes about five seconds.
+
+**The experiment with a packet from the leaf.** The fourth script gives the leaf of the third one a packet to send in parts. The hub, [`bind-first/send_hub.py`](bind-first/send_hub.py), throws a part away or keeps an acknowledgement back on purpose, and checks what comes again and when. It uses the real times of 10 and 26 seconds and takes about 36. If all parts are acknowledged, they arrived. If the time is over, the leaf does not know whether the hub has the packet.
 
 Each leaf has a manifest of its own, [one](loopback/package.blood) and [the other](bind-first/package.blood), with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that this leaf works with these test hubs, on one computer. It shows no interoperability with another client, and not that another computer could reach the leaf. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
 
@@ -124,7 +128,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, and it takes only datagrams that are not compressed on its UDP socket and no handshake on its listener. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
+None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it handles only datagrams that are not compressed, and it takes no handshake on its listener. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
 
 ## Related work
 
