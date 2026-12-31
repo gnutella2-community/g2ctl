@@ -18,11 +18,20 @@ fn play_bound(listen_port: u16, move world: World) -> RanBound fails { std.sys.I
     play_with(listen_port, .None, move world)?
 }
 
+/// The same for a leaf that also sends this message to that port.
+fn play_message(sender: Option<u16>, move message: Message, move world: World) -> RanBound fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    play_leaf(0, sender, .Some(move message), move world)?
+}
+
 /// The same for a leaf that exchanges datagrams with this port.
 fn play_with(listen_port: u16, sender: Option<u16>, move world: World) -> RanBound fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    play_leaf(listen_port, sender, .None, move world)?
+}
+
+fn play_leaf(listen_port: u16, sender: Option<u16>, move message: Option<Message>, move world: World) -> RanBound fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     provide { WireOf(move world), WireClock, WirePoll, WireNet } {
         let about = Identity { listen: .None, remote_ip: "127.0.0.1", user_agent: "ExampleLeaf 1.0", guid: .Some(GUID) }
-        let bound: Result<Bound, NotBound> = try { .Ok(run_bound(4242, listen_port, sender, STOP_FD, move about)?) } catch { NotBound { on, reason, tries } => .Err(NotBound { on, reason, tries }), _ => ? }
+        let bound: Result<Bound, NotBound> = try { .Ok(run_bound(4242, listen_port, sender, move message, STOP_FD, move about)?) } catch { NotBound { on, reason, tries } => .Err(NotBound { on, reason, tries }), _ => ? }
         RanBound { bound, seen: Wire.seen() }
     }
 }

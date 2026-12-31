@@ -194,7 +194,7 @@ class Run:
 
     most_waits = MAX_QUIET_WAITS
 
-    def __init__(self, leaf_path, listen_port=0, watchdog=WATCHDOG, answers=True, more_ports=()):
+    def __init__(self, leaf_path, listen_port=0, watchdog=WATCHDOG, answers=True, more=()):
         self.deadline = time.monotonic() + watchdog
         self.listener = socket.socket()
         self.listener.bind((HERE, 0))
@@ -206,7 +206,7 @@ class Run:
         self.output = b""
         pipe = subprocess.PIPE
         self.leaf = subprocess.Popen(
-            [leaf_path, *map(str, (self.hub_port, listen_port, *more_ports))], stdin=pipe, stdout=pipe, stderr=pipe
+            [leaf_path, *map(str, (self.hub_port, listen_port, *more))], stdin=pipe, stdout=pipe, stderr=pipe
         )
 
     def __enter__(self):

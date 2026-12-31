@@ -24,7 +24,7 @@ step() {
   "$@"
 }
 
-cp session.blood handshake.blood node_information.blood gnd.blood frame.blood tree.blood packet.blood loopback/*.blood "$work"
+cp session.blood handshake.blood node_information.blood gnd.blood gnd_out.blood frame.blood tree.blood packet.blood loopback/*.blood "$work"
 cp "$profile"/*.blood "$work"
 cd "$work"
 step "$blood" --version

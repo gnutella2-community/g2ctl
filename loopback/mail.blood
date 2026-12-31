@@ -1,6 +1,7 @@
 /// The Gnutella2 datagrams that a leaf exchanges with one sender while link.blood runs its
 /// session. ../gnd.blood decides what each datagram means. This file reads it from the
-/// socket, hands its packet on and sends its acknowledgement.
+/// socket, hands its packet on and sends its acknowledgement. In the other direction it sends
+/// the parts of one packet, when ../gnd_out.blood says that they are due.
 ///
 /// Only the experiment with datagrams names a sender. Without one, door.blood takes a
 /// single datagram and answers nothing.
@@ -10,6 +11,13 @@ namespace g2ctl.session
 /// each one that still fits.
 const MOST_KEPT: u64 = 64
 const MOST_KEPT_BYTES: u64 = 30464
+
+/// How many waiting datagrams are read before a part goes out. An acknowledgement that is
+/// already here then counts first, and datagrams that keep coming cannot stop the part.
+const READS_BEFORE_SEND: u64 = 64
+
+/// A packet for the leaf to send, and the first sequence to use.
+pub struct Message { pub sequence: [u8; 2], pub frame: Vec<u8> }
 
 /// Stands where a reader of packets would be, and writes down what it is given.
 @derive(Eq, Show) pub struct Consumer { pub count: u64 = 0, pub kept: Vec<Packet> = [] }
@@ -26,36 +34,90 @@ pub struct Mail {
     priv acks_failed: u64 = 0,
     /// Why the leaf stopped waiting for datagrams, if it did.
     priv failed: Option<std.sys.IoKind> = .None,
+    /// What the leaf sends once its session is active, and what became of it.
+    priv message: Option<Message> = .None,
+    priv outbox: Outbox = Outbox {},
+}
+
+/// What a read of one datagram found.
+@derive(Copy, Eq) enum Taken { One, Nothing, Broken }
+
+/// What became of the packet that the leaf sent. `tries` and `unconfirmed` go by the numbers
+/// of the parts.
+@derive(Eq, Show) pub struct SendReport { pub delivery: Delivery, pub sequence: [u8; 2], pub datagrams: u64, pub bytes: u64, pub tries: Vec<u64>, pub unconfirmed: Vec<u64> }
+
+priv fn send_report(o: Outbox) -> SendReport {
+    let tries: Vec<u64> = []
+    let unconfirmed: Vec<u64> = []
+    for one in o.parts {
+        tries.push(one.tries)
+        if !one.confirmed { unconfirmed.push(tries.len()) }
+    }
+    SendReport { delivery: o.delivery, sequence: o.sequence, datagrams: o.datagrams, bytes: o.bytes, tries, unconfirmed }
 }
 
 /// What a leaf did with its datagrams.
-@derive(Eq) pub struct MailReport { pub consumer: Consumer, pub unfinished: u64, pub tally: Tally, pub strangers: u64, pub acks_sent: u64, pub acks_failed: u64, pub failed: Option<std.sys.IoKind> }
+@derive(Eq) pub struct MailReport { pub consumer: Consumer, pub unfinished: u64, pub tally: Tally, pub strangers: u64, pub acks_sent: u64, pub acks_failed: u64, pub failed: Option<std.sys.IoKind>, pub sending: SendReport }
 
 priv fn mail_report(mail: Mail) -> MailReport {
-    MailReport { consumer: mail.consumer.clone(), unfinished: unfinished(mail.receiver), tally: mail.receiver.tally.clone(), strangers: mail.strangers, acks_sent: mail.acks_sent, acks_failed: mail.acks_failed, failed: mail.failed }
+    MailReport { consumer: mail.consumer.clone(), unfinished: unfinished(mail.receiver), tally: mail.receiver.tally.clone(), strangers: mail.strangers, acks_sent: mail.acks_sent, acks_failed: mail.acks_failed, failed: mail.failed, sending: send_report(mail.outbox) }
 }
 
-/// Takes one datagram, if there is one. Returns false after an error that would come back
-/// at once, when the leaf must not wait for another one.
-priv fn take_mail(mut mail: Mail, fd: std.os.Fd, sender: Endpoint, now: u64) -> bool needs { std.sys.Net } {
+/// Takes one datagram, if there is one. After an error that would come back at once, the leaf
+/// must not wait for another one, and nothing can be acknowledged any more.
+priv fn take_mail(mut mail: Mail, fd: std.os.Fd, sender: Endpoint, now: u64) -> Taken needs { std.sys.Net } {
     let bytes = std.bytes.Bytes.with_capacity(MAX_DATAGRAM_BYTES)
     let from = std.sys.SocketAddr.V4 { ip: sender.ip, port: sender.port }
     match try std.sys.Net.recv_from(fd, mut bytes, MAX_DATAGRAM_BYTES) {
         .Ok(info) if info.addr != from => { mail.strangers += 1 }
         .Ok(_) => {
-            let Arrival { packet, ack } = arrive(mut mail.receiver, now, bytes)
+            let Arrival { packet, ack, confirms } = arrive(mut mail.receiver, now, bytes)
             if move packet is .Some(whole) { hand_on(mut mail.consumer, move whole) }
             if ack is .Some(answer) { send_ack(mut mail, fd, from, answer) }
+            if confirms is .Some(named) { confirm(mut mail.outbox, now, named) }
         }
+        .Err(e) if e.kind == .WouldBlock => return .Nothing,
         .Err(e) if is_temporary(e.kind) => {}
         // Nothing of it was kept, not even who sent it.
         .Err(e) if e.kind == .Other { code: std.os.EMSGSIZE } => { mail.receiver.tally.too_long += 1 }
         .Err(e) => {
             mail.failed = .Some(e.kind)
-            return false
+            stop_sending(mut mail.outbox, .Failed { reason: .Some(e.kind) })
+            return .Broken
         }
     }
-    true
+    .One
+}
+
+/// Starts to send the message, if there is one that has not started. Without a place to send
+/// it to, it never starts.
+priv fn begin_message(mut mail: Mail, now: u64) {
+    if mail.sender.is_none() { return }
+    let .Some(Message { sequence, frame }) = std.Option.take(mut mail.message) else { return }
+    mail.outbox.next = sequence[0].to_u64() * 256 + sequence[1].to_u64()
+    if try { begin(mut mail.outbox, now, move frame)? } is .Err(reason) { mail.outbox.delivery = .Refused { reason } }
+    // No acknowledgement can come from a socket that failed before.
+    if mail.failed.is_some() { stop_sending(mut mail.outbox, .Failed { reason: mail.failed }) }
+}
+
+/// Sends one part, if one is due after what has arrived is read. A datagram that the socket
+/// does not take now was not sent. It is made again when the socket has room, if it is still
+/// due then. An interruption is the same, and the socket has room at once.
+priv fn send_part(mut mail: Mail, fd: std.os.Fd, to: Endpoint, w: Waiter) needs { std.sys.Net, std.sys.Clock } {
+    mail.outbox.blocked = false
+    if next_part(mail.outbox, now_ms(w)).is_none() { return }
+    for _ in 0..READS_BEFORE_SEND { if take_mail(mut mail, fd, to, now_ms(w)) != .One { break } }
+    let now = now_ms(w)
+    expire(mut mail.outbox, now)
+    let .Some(part) = next_part(mail.outbox, now) else { return }
+    let bytes = part_datagram(mail.outbox, part)
+    match try std.sys.Net.send_to(fd, std.sys.SocketAddr.V4 { ip: to.ip, port: to.port }, bytes) {
+        .Ok(count) if count == bytes.len() => sent(mut mail.outbox, now_ms(w), part, count),
+        // The rest of a datagram would be another datagram, so it is never sent.
+        .Ok(_) => stop_sending(mut mail.outbox, .Failed { reason: .None }),
+        .Err(e) if is_temporary(e.kind) => { mail.outbox.blocked = true }
+        .Err(e) => stop_sending(mut mail.outbox, .Failed { reason: .Some(e.kind) }),
+    }
 }
 
 /// The one place where a packet leaves this layer.

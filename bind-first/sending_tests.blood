@@ -1,0 +1,296 @@
+/// Tests of a leaf that sends one packet in parts while its session runs, with the scripted
+/// sockets of ../loopback/wire_tests.blood. The rules have tests of their own in
+/// ../gnd_out_tests.blood, so these are about the clock, the waits, the socket and the session.
+///
+/// All times are from the moment when the session starts, and the packet starts at 0 ms too.
+namespace g2ctl.session
+
+/// The packet /A of 953 bytes: byte i of the body is i modulo 251.
+fn sent_packet() -> Vec<u8> {
+    let out: Vec<u8> = [0x80, 0xB5, 0x03, 0x41]
+    for i in 0..949u64 { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// Its three datagrams, cut by hand, by the number of the part.
+fn sent_part(number: u8) -> Vec<u8> {
+    let whole = sent_packet()
+    let out: Vec<u8> = [0x47, 0x4E, 0x44, 0x02, 0x12, 0xA7, number, 0x03]
+    out.push_bytes(match number { 1 => whole[0..476], 2 => whole[476..952], _ => whole[952..953] })
+    out
+}
+
+fn message() -> Message { Message { sequence: [0x12, 0xA7], frame: sent_packet() } }
+
+/// The sender of the lab acknowledges this part at this time.
+fn ack_at(at: u64, part: u8) -> (u64, Act) { from_sender(at, [0x47, 0x4E, 0x44, 0x00, 0x12, 0xA7, part, 0x00]) }
+
+fn from_sender(at: u64, bytes: [u8]) -> (u64, Act) { (at, .Datagram { bytes: std.slice.to_vec(bytes), port: SENDER }) }
+
+fn from_other(at: u64, port: u16, last: u8, part: u8) -> (u64, Act) {
+    (at, .Datagram { bytes: [0x47, 0x4E, 0x44, 0x00, 0x12, 0xA7, part, 0x00], port, ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, last]) })
+}
+
+/// The cues of a hub that does all this, in the order of the times.
+fn timed(events: Vec<(u64, Act)>) -> Vec<Cue> {
+    let cues: Vec<Cue> = [send(PICKED_REQUEST.len(), 0, ANSWER)]
+    let last: u64 = 0
+    for event in events {
+        cues.push(Cue { after: announced(), delay: event.0 - last, act: event.1.clone() })
+        last = event.0
+    }
+    cues
+}
+
+/// Runs a delivery with these events, then a ping at 40000 ms and the end of the hub. Whatever
+/// became of the packet, the session has answered that ping and ended well.
+fn deliver(events: Vec<(u64, Act)>, move world: World) -> (Bound, Seen) needs { std.test.Asserts } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    let cues = timed(events)
+    let last: u64 = 0
+    let pings: u64 = 1
+    for event in events {
+        last = event.0
+        if event.1 is .Send { .. } { pings += 1 }
+    }
+    cues.push(send(announced(), 40000 - last, PING))
+    cues.push(close(announced() + pings * PONG.len(), 0))
+    let ran = play_message(.Some(SENDER), message(), World { cues, ..world })?
+    let .Ok(bound) = ran.bound else { assert false }
+    std.test.assert_eq("bytes at the hub", ran.seen.got, told(pings))
+    std.test.assert_eq("outcome", (bound.report.outcome, bound.report.pings), (over(.Closed, 0, 0), pings))
+    // A leaf that asks again and again without a reason waits thousands of times.
+    assert ran.seen.waits < 40 + 4 * events.len()
+    (bound.clone(), ran.seen.clone())
+}
+
+/// Checks the datagrams with data: when each left, or did not, and which part it was.
+fn check_sends(seen: Seen, want: Vec<(u64, u8)>) needs { std.test.Asserts } {
+    let got: Vec<(u64, u8)> = []
+    for letter in seen.letters {
+        if letter.bytes.len() < 9 || !letter.gone { continue }
+        std.test.assert_eq("receiver", (letter.port, letter.ip), (SENDER, std.sys.Ipv4Addr.LOCALHOST))
+        assert letter.bytes == sent_part(letter.bytes[6])
+        assert letter.tcp >= announced()
+        got.push((letter.at, letter.bytes[6]))
+    }
+    std.test.assert_eq("datagrams", got, want)
+}
+
+fn check_delivery(bound: Bound, delivery: Delivery, tries: Vec<u64>, unconfirmed: Vec<u64>) needs { std.test.Asserts } {
+    let got = bound.mail.sending
+    let bytes: u64 = 0
+    for i in 0..tries.len() { bytes += tries[i] * (if i == 2 { 9 } else { 484 }) }
+    let datagrams: u64 = 0
+    for one in tries { datagrams += one }
+    std.test.assert_eq("delivery", got, SendReport { delivery, sequence: [0x12, 0xA7], datagrams, bytes, tries: tries.clone(), unconfirmed: unconfirmed.clone() })
+}
+
+/// Each part three times, at 0, 10000 and 20000 ms.
+fn all_nine() -> Vec<(u64, u8)> { [(0, 1), (0, 2), (0, 3), (10000, 1), (10000, 2), (10000, 3), (20000, 1), (20000, 2), (20000, 3)] }
+
+fn ping_at(at: u64) -> (u64, Act) { (at, .Send { bytes: std.slice.to_vec(PING) }) }
+
+test "part 2 without an acknowledgement goes out again, and the hub gets its pongs all the time" {
+    let (bound, seen) = deliver([ack_at(1, 1), ack_at(2, 3), ping_at(5000), ack_at(10001, 2), ping_at(20000)], World {})?
+    check_sends(seen, [(0, 1), (0, 2), (0, 3), (10000, 2)])
+    std.test.assert_eq("bytes", (bound.mail.sending.datagrams, bound.mail.sending.bytes), (4u64, 1461u64))
+    check_delivery(bound, .Confirmed, [1, 2, 1], [])
+    std.test.assert_eq("tally", bound.mail.tally, Tally { acks: 3 })
+}
+
+test "with no acknowledgement each part goes out three times, and the time is over at 26000 ms" {
+    let (bound, seen) = deliver([], World {})?
+    check_sends(seen, all_nine())
+    check_delivery(bound, .TimedOut, [3, 3, 3], [1, 2, 3])
+}
+
+test "nothing goes out before the last byte of the /LNI is written" {
+    // The socket takes all but the last byte of the /LNI, and that one 700 ms later.
+    let cues = timed([ack_at(701, 1), ack_at(701, 2), ack_at(701, 3)])
+    cues.push(close(announced(), 10))
+    let ran = play_message(.Some(SENDER), message(), World { cues, room: announced() - 1, drains_at: .Some(700) })?
+    check_sends(ran.seen, [(700, 1), (700, 2), (700, 3)])
+    assert ran.bound is .Ok(bound) && bound.mail.sending.delivery == .Confirmed
+}
+
+test "a hub that refuses the leaf, or leaves before the answer, gets no datagram" {
+    let both: Vec<Vec<Cue>> = [[send(PICKED_REQUEST.len(), 0, "GNUTELLA/0.6 503 Busy\r\n\r\n")], [close(PICKED_REQUEST.len(), 0)]]
+    for cues in both {
+        let ran = play_message(.Some(SENDER), message(), World { cues: cues.clone() })?
+        std.test.assert_eq("letters", ran.seen.letters.len(), 0)
+        assert ran.bound is .Ok(bound) && bound.mail.sending.delivery == .Nothing
+    }
+}
+
+test "acknowledgements from another port or another address do not count" {
+    let strange: Vec<(u64, Act)> = []
+    for part in [1u8, 2, 3] {
+        strange.push(from_other(1, SENDER + 1, 1, part))
+        strange.push(from_other(1, SENDER, 2, part))
+    }
+    let (bound, seen) = deliver(strange, World {})?
+    check_sends(seen, all_nine())
+    std.test.assert_eq("strangers", bound.mail.strangers, 6)
+    check_delivery(bound, .TimedOut, [3, 3, 3], [1, 2, 3])
+}
+
+test "an acknowledgement at 9999 or 10000 ms saves the next attempt, and one at 10001 ms does not" {
+    for case in [(9999u64, false), (10000, false), (10001, true)] {
+        let (bound, seen) = deliver([ack_at(1, 1), ack_at(1, 3), ack_at(case.0, 2)], World {})?
+        check_sends(seen, if case.1 { [(0, 1), (0, 2), (0, 3), (10000, 2)] } else { [(0, 1), (0, 2), (0, 3)] })
+        check_delivery(bound, .Confirmed, [1, if case.1 { 2 } else { 1 }, 1], [])
+    }
+}
+
+test "the last acknowledgement counts at 25999 ms, and not at 26000 ms, when the time is over" {
+    for case in [(25999u64, Delivery.Confirmed), (26000, .TimedOut), (26001, .TimedOut)] {
+        let (bound, seen) = deliver([ack_at(1, 1), ack_at(1, 3), ack_at(case.0, 2)], World {})?
+        check_sends(seen, [(0, 1), (0, 2), (0, 3), (10000, 2), (20000, 2)])
+        check_delivery(bound, case.1, [1, 3, 1], if case.1 == .Confirmed { [] } else { [2] })
+    }
+}
+
+test "a leaf that wakes late sends each part once and counts from there" {
+    // Awake again at 19000 ms: the next attempt would be at 29000 ms.
+    let (late, seen) = deliver([], World { late_after: 10000, late_by: 9000 })?
+    check_sends(seen, [(0, 1), (0, 2), (0, 3), (19000, 1), (19000, 2), (19000, 3)])
+    check_delivery(late, .TimedOut, [2, 2, 2], [1, 2, 3])
+    // Awake at 25999 ms, there is time for one more. At 26000 ms there is none.
+    for case in [(15999u64, 2u64), (16000, 1), (16001, 1)] {
+        let (bound, _) = deliver([], World { late_after: 10000, late_by: case.0 })?
+        check_delivery(bound, .TimedOut, [case.1, case.1, case.1], [1, 2, 3])
+    }
+}
+
+test "acknowledgements that came while the leaf slept are read before a part goes out" {
+    let (bound, seen) = deliver([ack_at(10500, 1), ack_at(10500, 3), ack_at(10500, 2)], World { late_after: 10000, late_by: 1000 })?
+    check_sends(seen, [(0, 1), (0, 2), (0, 3)])
+    check_delivery(bound, .Confirmed, [1, 1, 1], [])
+}
+
+test "the next attempt counts from the end of the send before it" {
+    let (bound, seen) = deliver([], World { send_takes: 3 })?
+    check_sends(seen, [(0, 1), (3, 2), (6, 3), (10003, 1), (10006, 2), (10009, 3), (20006, 1), (20009, 2), (20012, 3)])
+    check_delivery(bound, .TimedOut, [3, 3, 3], [1, 2, 3])
+}
+
+const BLOCKED_RETRY: [i32; 4] = [0, 0, 0, std.os.EAGAIN]
+
+test "after a blocked attempt an acknowledgement is enough, and the part does not go out" {
+    // The second comes together with the room for the part.
+    for at in [12000u64, 15000] {
+        let (bound, seen) = deliver([ack_at(1, 1), ack_at(1, 3), ack_at(at, 2)], World { send_errors: BLOCKED_RETRY.to_vec(), mail_room_at: 15000 })?
+        check_sends(seen, [(0, 1), (0, 2), (0, 3)])
+        check_delivery(bound, .Confirmed, [1, 1, 1], [])
+    }
+}
+
+test "a blocked attempt is no attempt, and the next one counts from when it left" {
+    let blocked = BLOCKED_RETRY.to_vec()
+    let (bound, seen) = deliver([ack_at(1, 1), ack_at(1, 3)], World { send_errors: blocked.clone(), mail_room_at: 15000 })?
+    check_sends(seen, [(0, 1), (0, 2), (0, 3), (15000, 2), (25000, 2)])
+    check_delivery(bound, .TimedOut, [1, 3, 1], [2])
+    // Traffic from others does not try it earlier, and does not make the leaf wait longer.
+    let noise: Vec<(u64, Act)> = [ack_at(1, 1), ack_at(1, 3)]
+    for second in 11..30u64 { noise.push(from_other(second * 1000, SENDER + 1, 1, 2)) }
+    let (never, quiet) = deliver(noise, World { send_errors: blocked, mail_room_at: 27000 })?
+    check_sends(quiet, [(0, 1), (0, 2), (0, 3)])
+    check_delivery(never, .TimedOut, [1, 1, 1], [2])
+}
+
+test "an acknowledgement of a part that has not left does not count" {
+    // Part 3 waits for room from 0 to 500 ms, and its acknowledgement comes in between.
+    let (bound, seen) = deliver([ack_at(1, 1), ack_at(1, 2), ack_at(2, 3)], World { send_errors: [0, 0, std.os.EAGAIN], mail_room_at: 500 })?
+    check_sends(seen, [(0, 1), (0, 2), (500, 3), (10500, 3), (20500, 3)])
+    check_delivery(bound, .TimedOut, [1, 1, 3], [3])
+}
+
+test "an interrupted send is made again at once" {
+    let (bound, seen) = deliver([ack_at(1, 1), ack_at(1, 2), ack_at(1, 3)], World { send_errors: [0, std.os.EINTR] })?
+    std.test.assert_eq("attempts", seen.letters.len(), 4)
+    check_sends(seen, [(0, 1), (0, 2), (0, 3)])
+    check_delivery(bound, .Confirmed, [1, 1, 1], [])
+}
+
+test "a lasting error of a send, or a cut one, ends the delivery and not the session" {
+    for case in [(std.os.EPERM, Option.Some(std.sys.IoKind.NotPermitted)), (CUT_SEND, .None)] {
+        let (bound, seen) = deliver([from_sender(5, DATA_V2)], World { send_errors: [0, case.0] })?
+        check_sends(seen, [(0, 1)])
+        check_delivery(bound, .Failed { reason: case.1 }, [1, 0, 0], [1, 2, 3])
+        // The other direction goes on.
+        check_consumer(bound, [[0, 2]])
+        std.test.assert_eq("attempts and one acknowledgement", seen.letters.len(), 3)
+    }
+}
+
+test "a socket that cannot be read ends the delivery, because nothing can confirm it" {
+    let (bound, seen) = deliver([from_sender(5, DATA_V2)], World { mail_errors: [std.os.EAGAIN, std.os.EAGAIN, std.os.EAGAIN, std.os.EIO] })?
+    check_sends(seen, [(0, 1), (0, 2), (0, 3)])
+    check_delivery(bound, .Failed { reason: .Some(.Other { code: std.os.EIO }) }, [1, 1, 1], [1, 2, 3])
+}
+
+test "a stop or the end of the hub cancels the delivery, also when an attempt is due" {
+    for case in [(5000u64, true), (10000, true), (5000, false)] {
+        let cues = timed([ack_at(1, 1)])
+        if !case.1 { cues.push(Cue { after: announced(), delay: case.0 - 1, act: .Close }) }
+        let ran = play_message(.Some(SENDER), message(), World { cues, stop_at: if case.1 { .Some(case.0) } else { .None } })?
+        check_released(RanBound { bound: ran.bound.clone(), seen: ran.seen.clone() }, over(if case.1 { .Cancelled } else { .Closed }, 0, 0), told(0))
+        check_sends(ran.seen, [(0, 1), (0, 2), (0, 3)])
+        std.test.assert_eq("end", ran.seen.now, case.0)
+        let .Ok(bound) = ran.bound else { assert false }
+        check_delivery(bound, .Cancelled, [1, 1, 1], [2, 3])
+    }
+}
+
+test "both directions use the same sequence at the same time, and stay apart" {
+    let (bound, seen) = deliver([from_sender(1, part_a(1)), ack_at(1, 1), from_sender(2, part_a(3)), ack_at(2, 3), from_sender(10001, part_a(2)), ack_at(10002, 2)], World {})?
+    check_sends(seen, [(0, 1), (0, 2), (0, 3), (10000, 2)])
+    check_consumer(bound, [[0x12, 0xA7]])
+    check_delivery(bound, .Confirmed, [1, 2, 1], [])
+    std.test.assert_eq("tally", bound.mail.tally, Tally { data: 3, acks: 3 })
+    std.test.assert_eq("acknowledgements", bound.mail.acks_sent, 3)
+}
+
+test "65 waiting datagrams are read before an attempt, and one more does not hold it up" {
+    // The acknowledgement of part 2 waits behind this many datagrams of a stranger.
+    for case in [(64u64, false), (65, true)] {
+        let events: Vec<(u64, Act)> = [ack_at(1, 1), ack_at(1, 3)]
+        for _ in 0..case.0 { events.push(from_other(10000, SENDER + 1, 1, 2)) }
+        events.push(ack_at(10000, 2))
+        let (bound, seen) = deliver(events, World {})?
+        check_sends(seen, if case.1 { [(0, 1), (0, 2), (0, 3), (10000, 2)] } else { [(0, 1), (0, 2), (0, 3)] })
+        check_delivery(bound, .Confirmed, [1, if case.1 { 2 } else { 1 }, 1], [])
+    }
+}
+
+test "70 foreign datagrams in each second do not change the attempts or the end" {
+    let events: Vec<(u64, Act)> = []
+    for second in 1..30u64 { for _ in 0..70 { events.push(from_other(second * 1000, SENDER + 1, 1, 2)) } }
+    let (bound, seen) = deliver(events, World {})?
+    check_sends(seen, all_nine())
+    check_delivery(bound, .TimedOut, [3, 3, 3], [1, 2, 3])
+}
+
+test "what is not one whole packet of the right size is refused, and the session goes on" {
+    let double = sent_packet()
+    double.push_bytes(sent_packet())
+    let largest: Vec<u8> = [0x80, 0xBC, 0x1D, 0x41]
+    while largest.len() < 7616 { largest.push(0x55) }
+    let longer: Vec<u8> = [0x80, 0xBD, 0x1D, 0x41]
+    while longer.len() < 7617 { longer.push(0x55) }
+    for case in [(double, Unsendable.NotOnePacket), ([], .NotOnePacket), (longer, .TooLong)] {
+        let ran = play_message(.Some(SENDER), Message { sequence: [0, 1], frame: case.0.clone() }, around([]))?
+        std.test.assert_eq("letters", ran.seen.letters.len(), 0)
+        assert ran.bound is .Ok(bound) && bound.mail.sending.delivery == .Refused { reason: case.1 }
+        check_probes(ran, .Nothing, .Nothing)
+    }
+    let ran = play_message(.Some(SENDER), Message { sequence: [0, 1], frame: largest }, World { cues: timed([(5, .Close)]) })?
+    std.test.assert_eq("letters", ran.seen.letters.len(), 16)
+}
+
+test "without a sender nothing goes out, and the leaf does not spin" {
+    let ran = play_message(.None, message(), around([]))?
+    std.test.assert_eq("letters", ran.seen.letters.len(), 0)
+    assert ran.seen.waits < 20 && ran.bound is .Ok(bound) && bound.mail.sending.delivery == .Nothing
+    check_probes(ran, .Nothing, .Nothing)
+}

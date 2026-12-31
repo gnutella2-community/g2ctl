@@ -1,13 +1,15 @@
 /// The executable of the bind-first experiment, and of the one with datagrams, which gives
-/// it a third port. It is not part of the command line of g2ctl. scripts/build-leaf.sh puts this file in the place of ../loopback/main.blood.
+/// it a third port and can give it a packet to send. It is not part of the command line of g2ctl. scripts/build-leaf.sh puts this file in the place of ../loopback/main.blood.
 namespace g2ctl.loopback
 
-const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-bind-first HUB_PORT LISTEN_PORT [SENDER_PORT]\n\nOpens a TCP and a UDP socket on 127.0.0.1:LISTEN_PORT, or on a port that the system\npicks for 0, then runs one Gnutella2 leaf session with the test hub that listens on\n127.0.0.1:HUB_PORT. With SENDER_PORT, it also reads the Gnutella2 datagrams of\n127.0.0.1:SENDER_PORT and acknowledges them. Use it only for the experiments in\ndocs/research.md. Input on stdin, or its end, stops the leaf.\n"
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-bind-first HUB_PORT LISTEN_PORT [SENDER_PORT [SEQUENCE PACKET]]\n\nOpens a TCP and a UDP socket on 127.0.0.1:LISTEN_PORT, or on a port that the system\npicks for 0, then runs one Gnutella2 leaf session with the test hub that listens on\n127.0.0.1:HUB_PORT. With SENDER_PORT, it also reads the Gnutella2 datagrams of\n127.0.0.1:SENDER_PORT and acknowledges them. With PACKET, one Gnutella2\npacket in hexadecimal digits, it also sends that packet there in parts, with the four\ndigits of SEQUENCE. It sends a part again until it is acknowledged or the time is over.\nUse it only for the experiments in docs/research.md. Input on stdin, or its end, stops the leaf.\n"
 
 const STDIN: i32 = 0
 
 /// How long the leaf stays after its report, at most, in milliseconds.
 const LINGER_MS: u64 = 5000
+
+struct Call { ports: Ports, message: Option<g2ctl.session.Message> }
 
 @derive(Copy) struct Ports { hub: u16, listen: u16, sender: Option<u16> }
 
@@ -26,17 +28,29 @@ priv fn parse_ports(args: Vec<str>) -> Option<Ports> {
     .Some(Ports { hub, listen, sender: .Some(sender) })
 }
 
+/// Reads the ports, and the packet to send if there is one.
+priv fn parse_call(args: Vec<str>) -> Option<Call> {
+    let .Some(ports) = parse_ports(if args.len() == 5 { args.slice(0, 3) } else { args.clone() }) else { return .None }
+    if args.len() != 5 { return .Some(Call { ports, message: .None }) }
+    let sequence = std.enc.hex_decode_vec(args[3]) catch { std.Malformed { .. } => return .None }
+    let frame = std.enc.hex_decode_vec(args[4]) catch { std.Malformed { .. } => return .None }
+    if sequence.len() != 2 { return .None }
+    .Some(Call { ports, message: .Some(g2ctl.session.Message { sequence: [sequence[0], sequence[1]], frame }) })
+}
+
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity, g2ctl.tree.Unwritable } {
-    let .Some(ports) = parse_ports(std.os.args()) else {
+    let .Some(call) = parse_call(std.os.args()) else {
         std.sys.Stdio.write_err_bytes(USAGE)?
         return 2
     }
+    let Call { ports, message } = move call
+    let sends = message.is_some()
     let code: u8 = 1
     let text = try {
-        let bound = g2ctl.session.run_bound(ports.hub, ports.listen, ports.sender, STDIN, identity())?
+        let bound = g2ctl.session.run_bound(ports.hub, ports.listen, ports.sender, move message, STDIN, identity())?
         let report = bound.report
         if report.outcome is .Over { end } && end.reason == .Closed { code = 0 }
-        "port=${bound.endpoint.port} tries=${bound.tries} tcp=${shown(bound.visit)} udp=${shown(bound.datagram)} connected=${report.connected} pings=${report.pings} pongs=${report.pongs} others=${report.others} held=${report.held} waits=${report.waits} outcome=${report.outcome}${if ports.sender.is_some() { shown_mail(bound.mail) } else { "" }}\n"
+        "port=${bound.endpoint.port} tries=${bound.tries} tcp=${shown(bound.visit)} udp=${shown(bound.datagram)} connected=${report.connected} pings=${report.pings} pongs=${report.pongs} others=${report.others} held=${report.held} waits=${report.waits} outcome=${report.outcome}${if ports.sender.is_some() { shown_mail(bound.mail) } else { "" }}${if sends { " sending=${bound.mail.sending}" } else { "" }}\n"
     } catch {
         g2ctl.session.NotBound { on, reason, tries } => "unbound=${on} tries=${tries} reason=${reason}\n",
         _ => ?,

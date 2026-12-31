@@ -75,12 +75,12 @@ class Run(hub.Run):
 
     most_waits = 60
 
-    def __init__(self, leaf_path):
+    def __init__(self, leaf_path, more=(), watchdog=hub.WATCHDOG):
         self.sender, self.stranger = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
         for one in (self.sender, self.stranger):
             one.bind((HERE, 0))
         self.consumed, self.tally = None, None
-        super().__init__(leaf_path, more_ports=(self.sender.getsockname()[1],))
+        super().__init__(leaf_path, watchdog=watchdog, more=(self.sender.getsockname()[1], *more))
 
     def __exit__(self, *problem):
         super().__exit__(*problem)
@@ -114,7 +114,9 @@ class Run(hub.Run):
 
     def report(self):
         """Reads the report, and takes the part about datagrams out of it."""
-        text = super().report()
+        return self.read_report(super().report())
+
+    def read_report(self, text):
         found = REPORT.fullmatch(text)
         if not found:
             raise Failure(f"report: {text!r}")

@@ -61,6 +61,8 @@ struct Link {
     listener: bool = false,
     visitor: bool = false,
     datagrams: bool = false,
+    /// The UDP socket takes datagrams again.
+    room: bool = false,
 }
 
 struct Waiter {
@@ -115,14 +117,17 @@ pub fn run(port: u16, stop: i32, identity: Identity, mut door: Door) -> Report n
             std.sys.Poll.modify_fd(mut w.poller, fd.borrow(), SOCKET, wanted)?
             interest = wanted
         }
-        let ready = wait_until(mut w, sooner_of(deadline(link.session), visit_deadline(door)))?
+        let ready = wait_until(mut w, sooner_of(deadline(link.session), door_deadline(door)))?
         if !ready.stop { serve(mut door, mut w, ready)? }
         if turn(mut link, w, fd, ready) is .Some(end) {
             link.report.outcome = .Over { end }
+            stop_sending(mut door.mail.outbox, .Cancelled)
             link.report.held = link.chunk.len()
             link.report.waits = w.waits
             return link.report.clone()
         }
+        // The greeting is the first thing that an active session writes.
+        if link.report.connected > 0 && pending(link.session).len() == 0 { begin_message(mut door.mail, now_ms(w)) }
     }
 }
 
@@ -178,7 +183,8 @@ priv fn wait_until(mut w: Waiter, at_ms: Option<u64>) -> Ready needs { std.sys.P
         } else if event.token == VISITOR {
             ready.visitor = true
         } else if event.token == DATAGRAMS {
-            ready.datagrams = true
+            ready.datagrams = ready.datagrams || event.readable
+            ready.room = ready.room || event.writable
         } else {
             ready.readable = ready.readable || event.readable
             ready.writable = ready.writable || event.writable

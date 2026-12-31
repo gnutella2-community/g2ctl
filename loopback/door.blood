@@ -43,12 +43,14 @@ pub linear struct Door {
     priv visit_bytes: std.bytes.Bytes,
     priv visit_until: u64,
     priv datagram: Probe,
+    /// What the leaf waits for on the UDP socket.
+    priv interest: std.sys.Interest,
     priv mail: Mail,
 }
 
 /// The door with these sockets, or with none.
 pub fn door_of(move pair: Option<Pair>) -> Door {
-    Door { pair, visitor: .None, visit: .Nothing, visit_bytes: std.bytes.Bytes.with_capacity(MOST_PROBE_BYTES + 1), visit_until: 0, datagram: .Nothing, mail: Mail {} }
+    Door { pair, visitor: .None, visit: .Nothing, visit_bytes: std.bytes.Bytes.with_capacity(MOST_PROBE_BYTES + 1), visit_until: 0, datagram: .Nothing, interest: std.sys.Interest.of(.Readable), mail: Mail {} }
 }
 
 /// Closes all that the door still has.
@@ -66,22 +68,27 @@ pub fn close_door(move door: Door) needs { std.sys.Net } {
 priv fn watch(door: Door, mut w: Waiter) needs { std.sys.Poll } fails { std.sys.IoError } {
     let .Some(pair) = door.pair else { return }
     std.sys.Poll.register_fd(mut w.poller, pair.listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
-    std.sys.Poll.register_fd(mut w.poller, pair.datagrams.borrow(), DATAGRAMS, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut w.poller, pair.datagrams.borrow(), DATAGRAMS, door.interest)?
 }
 
-/// When the visit has to be over, if there is one.
-priv fn visit_deadline(door: Door) -> Option<u64> {
-    if door.visit is .Open { .Some(door.visit_until) } else { .None }
+/// When the door needs the time at the latest: for the end of the visit, or for the packet
+/// that the leaf sends.
+priv fn door_deadline(door: Door) -> Option<u64> {
+    sooner_of(if door.visit is .Open { .Some(door.visit_until) } else { .None }, sending_deadline(door.mail.outbox))
 }
 
 /// Takes what a wait found: a connection, some of its bytes, a datagram. It does one read
 /// of each at most, so that the session with the hub does not wait for them. After the
 /// first connection it waits for no other, and after the first datagram only if the door
-/// has a sender.
+/// has a sender. Then one part of the message goes out, if one is due, and only for that more
+/// datagrams are read before it, up to a limit.
 priv fn serve(mut door: Door, mut w: Waiter, ready: Ready) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    if ready.datagrams && !next_datagram(mut door, now_ms(w)) && door.pair is .Some(pair) {
-        std.sys.Poll.deregister(mut w.poller, pair.datagrams.borrow().raw_fd())?
+    expire(mut door.mail.outbox, now_ms(w))
+    let more = !ready.datagrams || next_datagram(mut door, now_ms(w))
+    if (ready.room || !door.mail.outbox.blocked) && door.mail.sender is .Some(to) && door.pair is .Some(pair) {
+        send_part(mut door.mail, pair.datagrams, to, w)
     }
+    watch_datagrams(mut door, mut w, more)?
     if ready.listener { let_in(mut door, mut w)? }
     if ready.visitor && door.visitor is .Some(fd) { door.visit = read_visit(fd, mut door.visit_bytes) }
     if door.visit is .Open && now_ms(w) >= door.visit_until { door.visit = .TimedOut }
@@ -89,6 +96,26 @@ priv fn serve(mut door: Door, mut w: Waiter, ready: Ready) needs { std.sys.Net, 
         defer std.sys.Net.close_quiet(move fd)
         std.sys.Poll.deregister(mut w.poller, fd.borrow().raw_fd())?
     }
+}
+
+/// Waits for datagrams, for room to send one, for both, or for nothing more.
+priv fn watch_datagrams(mut door: Door, mut w: Waiter, more: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(pair) = door.pair else { return }
+    let nothing = std.sys.Interest.empty()
+    let wanted = if !more || door.mail.failed.is_some() || door.interest == nothing {
+        nothing
+    } else if door.mail.outbox.blocked {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if wanted == door.interest { return }
+    if wanted == nothing {
+        std.sys.Poll.deregister(mut w.poller, pair.datagrams.borrow().raw_fd())?
+    } else {
+        std.sys.Poll.modify_fd(mut w.poller, pair.datagrams.borrow(), DATAGRAMS, wanted)?
+    }
+    door.interest = wanted
 }
 
 /// Accepts the one connection that the leaf takes.
@@ -130,7 +157,7 @@ priv fn read_visit(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> Probe needs { s
 /// Takes one datagram. Returns whether to wait for another one.
 priv fn next_datagram(mut door: Door, now: u64) -> bool needs { std.sys.Net } {
     if door.mail.sender is .Some(sender) && door.pair is .Some(pair) {
-        return take_mail(mut door.mail, pair.datagrams, sender, now)
+        return take_mail(mut door.mail, pair.datagrams, sender, now) != .Broken
     }
     let .Some(probe) = take_datagram(door) else { return true }
     door.datagram = probe
