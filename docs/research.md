@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Eight experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b) and the [first ping and the length of that session](#eighth-experiment) (M6c). The results of the first six are synthetic only. The last two are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Nine experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c) and the [children of the `/LNI`](#ninth-experiment) (M7b). The results of the first six are synthetic only. The last three are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -884,7 +884,7 @@ Times are in seconds after the third block, at the leaf's end, by the corrected 
 - **Sent, passed on, taken into account.** The record shows that the leaf sent the `/LNI` and the pongs, and that the relay passed them on. That the hub read them is an inference from what it did next.
 - **The first pong.** In B, the first plain ping came 75 seconds after the compound ping. In the seventh experiment, where that ping got no answer, it came after 72.5, or about 70 with the correction. By its source, Shareaza pings after 70 seconds without a packet. The way from the hub to the leaf did not vary by that much: the `/LNI` of the hub arrived every 60 seconds, to within 0.2. So the five seconds more fit a pong that the relay delivered late and the hub counted as a packet. This was the same in all six sessions. As before, any packet would have had this effect.
 - **Why B ended.** The leaf's last pong was sent 25 to 30 seconds before the end, and no pause was longer than 76 seconds. The general limit of 140 seconds therefore does not fit. The check for an `/LNI` after three minutes does, to the second. The hub's log gives the text that both share, and nothing observed the branch itself.
-- **Why C went on.** The two leaves differ in one packet at the start. As a mere packet it could only move the general limit, which the next pong moved again four to five seconds later. The check of three minutes looks for an `/LNI` with children (R1), and this was one. A different packet in its place, or an `/LNI` without children, was not tried.
+- **Why C went on.** The two leaves differ in one packet at the start. As a mere packet it could only move the general limit, which the next pong moved again four to five seconds later. The check of three minutes looks for an `/LNI` with children (R1), and this was one. A different packet in its place, or an `/LNI` without children, was not tried here. The [ninth experiment](#ninth-experiment) tried the second.
 - **What it does not show.** That a session lasts for longer than the window, that this `/LNI` is enough for anything else, or how another client, version or role behaves. A longer connection is not conformance.
 
 In the log of the hub, the end of a C session reads as a connection that the neighbour dropped unexpectedly: the leaf closes when it is told to stop.
@@ -923,6 +923,100 @@ These steps are offline. For a run, see [the seventh experiment](#repeat-it-m6b)
 - The `/LNI` lacks `NA`, and is not a model for one.
 - After the sixth session the script started the hub once more before it saw the signal to stop. No leaf connected to it.
 
+## Ninth experiment
+
+In the eighth experiment the two leaves differed in one packet, so two explanations were left. Either the hub went on because of an `/LNI` with children, or because of one more packet at the start. This experiment sends an `/LNI` from both leaves and asks two questions:
+
+1. Does the same release of Shareaza close the session after three minutes when the `/LNI` has no children, and keep it when the packet has children but no `NA`?
+2. Does the hub read a child of that packet?
+
+The maintainer agreed to six runs by hand, in the same laboratory.
+
+### Source (M7b)
+
+The reference is at commit `8fbcbfca6975d159c59f6192cf119e9348e8d1c6`, looked up on 2026-12-31. The release of Shareaza is the one of the eighth experiment.
+
+| Kind | Statement | Source |
+|---|---|---|
+| Format | The children `NA` and `GU` of `/LNI` are required. `FW` is a name in the wiki's list, with no section of its own | H2 and H4 of [neighbour information](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md) |
+| Open question | What a node writes in `NA` when a connection is open while it does not listen | [Open questions](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the same page |
+| Advice | A node binds its sockets before it looks for hubs | [When the node does not listen](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#when-the-node-does-not-listen) |
+| Choice of a program | Shareaza closes a connection on which no `/LNI` with children has arrived for three minutes. One is enough | R1 of the same page |
+| Choice of a program | Shareaza reads `FW`, among other children | R2 of the same page |
+
+The leaf does not follow the advice: it never listens. It stays a probe for the laboratory.
+
+### The leaves K and T
+
+| | K, the control | T |
+|---|---|---|
+| Commit | `2dd53159a3a4293a7bb5667b349340682c149876` | `2540188b45fcfdaf82a1337a37c610e095b0a1b2` |
+| `/LNI`, sent once, right after the confirmation | No children | `GU` and `FW`, no `NA` |
+| Bytes | `10 4C 4E 49` | `54 17 4C 4E 49`, `48 10 47 55` with the 16 invented bytes `A0` to `AF`, `08 46 57` |
+
+Nothing else differs. `FW` is there because Shareaza writes a line in its log when it reads that child, so the log can answer the second question. The child marks a node as firewalled, and nobody can reach this leaf.
+
+### Method (M7b)
+
+- **Order:** K1, T1, then T2, K2, then K3, T3. Each session starts from the same saved state of the hub, as before.
+- **Window:** 300 seconds from the confirmation, or until the connection ends.
+- **Clock:** the raw monotonic clock. It agreed with the stopwatch of Windows to within 0.001 % over 55 seconds, before the first session and after the last. The clock of the earlier recorder ran more than 4 % fast on the same day.
+- **Starts:** the hub started only after the session before had been judged, and the number of starts was written down first, so that a seventh was impossible. There were six.
+- **Rules, written before the first session.** The first answer is yes if the hub closes K at 180 seconds, 5 more or less, and T is open until the leaf stops, with packets of the hub after 185. It is no if K is open at 185 seconds or T closes at 180. The second is yes if the log has the line for T and not for K. All three pairs must agree. Any other end or a ping without a clear pong makes a session void and stops the series. A clock that is more than 0.2 % off makes the whole series void. A ping that comes while the leaf is being stopped does not count.
+
+The rules were tried on synthetic records first: with a hub that counts any packet, one that needs `NA`, one that reads no child, a fast clock and a silent leaf.
+
+### Results (M7b)
+
+Both answers are yes, for this release and these settings. The three pairs agree, and no session was void.
+
+| | K1 | K2 | K3 | T1 | T2 | T3 |
+|---|---|---|---|---|---|---|
+| Place in the order | 1 | 4 | 5 | 2 | 3 | 6 |
+| Children of the leaf's `/LNI` | None | None | None | `GU` 16, `FW` 0 | `GU` 16, `FW` 0 | `GU` 16, `FW` 0 |
+| Compound ping at | 4.9 | 4.9 | 3.8 | 3.8 | 3.8 | 3.8 |
+| Plain pings at | 79.9, 150.1 | 79.9, 150.1 | 78.8, 148.9 | 78.8, 148.9, 219.0, 289.1 | 78.8, 149.0, 219.1, 289.2 | 78.8, 148.9, 219.1, 289.1 |
+| Clear pairs, every ping counted | 3 of 3 | 3 of 3 | 3 of 3 | 5 of 5 | 5 of 5 | 5 of 5 |
+| Longest pause between packets of the leaf | 75.0 | 75.0 | 75.0 | 75.0 | 75.0 | 75.0 |
+| Packets of the hub from 185 to the end | – | – | – | 4 | 4 | 4 |
+| End, after | 179.9 | 179.9 | 178.8 | 300.4 | 300.4 | 300.4 |
+| Ended by | The hub | The hub | The hub | The leaf, as planned | The leaf, as planned | The leaf, as planned |
+| Line about `/LNI/FW` in the hub's log | No | No | No | One | One | One |
+
+Times are in seconds after the third block, at the leaf's end. On the clock of the virtual machine, the hub closed the K sessions 180.1, 180.0 and 180.1 seconds after the relay had connected to it. In each T session, bytes of the hub reached the leaf's end of the relay about four seconds after the leaf had stopped, and could not be delivered. They are not in the table.
+
+### What the ninth experiment shows, and what it does not
+
+- **One more packet is not enough.** K sent an `/LNI` too, and the hub closed at the time at which it closed B in the eighth experiment.
+- **The hub read a child.** The line in its log is the first direct sign that the hub read this packet. In the eighth experiment that was an inference.
+- **Not separated.** T has children, and with them the compound flag, which K lacks. The experiment does not say which of the two counts. The log does not show that the hub read `GU`, or used it.
+- **`NA` is not optional.** The reference requires it from every sender. That one release of one hub goes on without it is a choice of that program. The open question of the reference stays open.
+
+### Repeat it (M7b)
+
+```sh
+git worktree add /tmp/g2ctl-k 2dd53159a3a4293a7bb5667b349340682c149876
+(cd /tmp/g2ctl-k && mise trust && scripts/build-leaf.sh interop /tmp/leaf-k)
+git worktree add /tmp/g2ctl-t 2540188b45fcfdaf82a1337a37c610e095b0a1b2
+(cd /tmp/g2ctl-t && mise trust && scripts/build-leaf.sh interop /tmp/leaf-t)
+sha256sum /tmp/leaf-k /tmp/leaf-t
+```
+
+The leaves of the runs have these SHA-256 values, on Linux x86-64 with the pinned compiler:
+
+| Leaf | SHA-256 |
+|---|---|
+| K | `2dc7c0abfeb2ce4d542a0afb390bc819f6af49392744da68fff39d9bc7887576` |
+| T | `a0831af2cf30f4260e231b556c8b99ff2ff083d1987af4879934a1a60b4ec587` |
+
+The two leaves of the runs were built before these commits were written. The commits give the same bytes. These steps are offline. For a run, see [the seventh experiment](#repeat-it-m6b), with the order, the window and the clock above.
+
+### Limits (M7b)
+
+- Three pairs with one release of one client, on one computer, without compression, files or other neighbours.
+- Neither `/LNI` is a model for one: both lack `NA`, and K lacks `GU` too.
+- A session longer than the window was not seen.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -930,11 +1024,11 @@ Keep these apart in code, tests and reports:
 | Kind | What it can show | Example |
 |---|---|---|
 | Synthetic expectation | That g2ctl does what this plan says | The byte strings above |
-| Observation of an independent client | What one build did in one run | The [seventh](#seventh-experiment) and [eighth](#eighth-experiment) experiments, and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) of the reference |
+| Observation of an independent client | What one build did in one run | The [seventh](#seventh-experiment), [eighth](#eighth-experiment) and [ninth](#ninth-experiment) experiments, and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) of the reference |
 | Statement of a specification | What a document says, at a given revision | The claims of the reference and the wiki that it cites |
 
 A passing test of g2ctl is evidence of the first kind only. It says nothing about another client.
 
 ## Deferred
 
-A complete `/LNI`, with an answer to what a node that does not listen puts in `NA`, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the last two experiments, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+A complete `/LNI`, with an answer to what a node that does not listen puts in `NA`, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the last three experiments, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
