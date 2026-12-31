@@ -1,19 +1,15 @@
-/// Tests of the `/LNI` of the leaf. The literal is written by hand, not by the writer: the
-/// header and the child `GU` have the form of V1 in gnutella2-spec, commit 12672e51,
-/// tests/neighbour-information.json. The GUID is invented.
+/// Tests of the `/LNI` of the leaf. The literal is written by hand, not by the writer: a
+/// header of the first form in gnutella2-spec, commit 8fbcbfca, specifications/framing.md,
+/// with another name. The GUID is invented.
 namespace g2ctl.session
 
 const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
-const LNI: [u8; 25] = [
-    0x54, 0x14, 0x4C, 0x4E, 0x49,
-    0x48, 0x10, 0x47, 0x55, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
-]
+const LNI: [u8; 4] = [0x10, 0x4C, 0x4E, 0x49]
 
-test "the /LNI has a GUID of 16 bytes, no other child and no payload" {
+test "the /LNI is a header without the compound flag, and nothing more" {
     let bytes = node_information(GUID)?
     assert std.bytes.eq(bytes, LNI)
     let nodes = g2ctl.tree.read(bytes)?
-    assert nodes.len() == 2
-    assert nodes[0].form.compound && nodes[0].payload.len() == 0
-    assert std.bytes.eq(nodes[1].form.name, "GU") && std.bytes.eq(nodes[1].payload, GUID)
+    assert nodes.len() == 1
+    assert !nodes[0].form.compound && nodes[0].payload.len() == 0
 }

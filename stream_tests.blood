@@ -726,7 +726,7 @@ test "the end of the hub lets the greeting go out, and a cancel does not" {
     assert steps(mut s) == ended(.Closed, 0, 0)
 
     let stopped = greeting()
-    wrote(mut stopped, 0, 10)
+    wrote(mut stopped, 0, 3)
     cancel(mut stopped)
-    assert steps(mut stopped) == ended(.Cancelled, 0, LNI.len() - 10)
+    assert steps(mut stopped) == ended(.Cancelled, 0, LNI.len() - 3)
 }
