@@ -1,0 +1,107 @@
+/// Tests of the answer that a leaf reads. The blocks are synthetic changes to the
+/// answer in session_tests.blood.
+namespace g2ctl.session
+
+/// Why the session ends on this answer, or nothing if it goes on. The leaf must
+/// have sent its request and nothing else.
+fn refusal(answer: str) -> Option<Reason> {
+    let run = simulate([.Await { total: REQUEST.len() }, .Send { bytes: std.bytes.of_str(answer) }], whole())
+    if run.connected_at.len() > 0 || !std.bytes.eq(run.delivered, REQUEST) || run.packets.len() > 0 {
+        return .None
+    }
+    match run.end {
+        .Some(end) => .Some(end.reason),
+        .None => .None,
+    }
+}
+
+fn problem(answer: str) -> Option<Problem> {
+    if refusal(answer) is .Some(.BadAnswer { problem }) { .Some(problem) } else { .None }
+}
+
+fn is_taken(answer: str) -> bool {
+    let run = simulate([
+        .Await { total: REQUEST.len() },
+        .Send { bytes: std.bytes.of_str(answer) },
+        .Await { total: OPENED },
+        .Close,
+    ], whole())
+    is_clean(run, 0)
+}
+
+/// The usual answer with some text replaced, which must be there.
+fn with(old: str, new: str) -> str {
+    let changed = ANSWER.replace(old, new)
+    assert changed != ANSWER
+    changed
+}
+
+test "a code other than 200 is a refusal, whatever the text after it says" {
+    assert refusal("GNUTELLA/0.6 503 Too many connections\r\n\r\n") == .Some(.Refused { code: 503 })
+    assert refusal("GNUTELLA/0.6 503 OK\r\nX-Hub: True\r\n\r\n") == .Some(.Refused { code: 503 })
+    assert refusal("GNUTELLA/0.6 503\r\n\r\n") == .Some(.Refused { code: 503 })
+    assert refusal("GNUTELLA/0.6 503 \t\u{1}\r\n\r\n") == .Some(.Refused { code: 503 })
+    assert refusal(with("200 OK", "503 Full")) == .Some(.Refused { code: 503 })
+    assert refusal(with("200 OK", "404 OK")) == .Some(.Refused { code: 404 })
+}
+
+test "the text after the code 200 does not matter" {
+    assert is_taken(with("200 OK", "200 Welcome"))
+    assert is_taken(with("200 OK", "200"))
+}
+
+test "a status line of another kind is malformed" {
+    for line in ["GNUTELLA/0.4 200 OK", "HTTP/1.1 200 OK", "GNUTELLA/0.6 20 OK", "GNUTELLA/0.6 2000 OK", "GNUTELLA/0.6 2x0 OK", "GNUTELLA/0.6  200 OK", "GNUTELLA/0.6", ""] {
+        std.test.assert_eq(line, problem(with("GNUTELLA/0.6 200 OK", line)), .Some(.Malformed))
+    }
+}
+
+test "Gnutella2 must be offered and confirmed" {
+    assert problem(with("Accept: application/x-gnutella2\r\n", "")) == .Some(.Protocol)
+    assert problem(with("Content-Type: application/x-gnutella2\r\n", "")) == .Some(.Protocol)
+    assert problem(with("Accept: application/x-gnutella2", "Accept: application/x-example")) == .Some(.Protocol)
+    assert problem(with("Content-Type: application/x-gnutella2", "Content-Type: application/x-example")) == .Some(.Protocol)
+    assert problem(with("Content-Type: application/x-gnutella2", "Content-Type: application/x-gnutella2\r\nContent-Type: application/x-example")) == .Some(.Protocol)
+    assert is_taken(with("Accept: application/x-gnutella2", "Accept: application/x-example, application/x-gnutella2"))
+}
+
+test "header names and known values are read in any case, with or without spaces" {
+    assert is_taken(with("X-Hub: True", "x-hub:TRUE"))
+    assert is_taken(with("Content-Type: application/x-gnutella2", "CONTENT-TYPE:  Application/X-Gnutella2 "))
+}
+
+test "the other end must say that it is a hub, under either name" {
+    assert problem(with("X-Hub: True\r\n", "")) == .Some(.Role)
+    assert problem(with("X-Hub: True", "X-Hub: False")) == .Some(.Role)
+    assert problem(with("X-Hub: True", "X-Ultrapeer: False")) == .Some(.Role)
+    assert is_taken(with("X-Hub: True\r\nX-Hub-Needed: False", "X-Ultrapeer: True\r\nX-Ultrapeer-Needed: False"))
+    assert is_taken(with("X-Hub: True", "X-Hub: True\r\nX-Ultrapeer: true"))
+    assert is_taken(with("X-Hub-Needed: False", "X-Hub-Needed: False\r\nX-Ultrapeer-Needed: False"))
+}
+
+test "a hub that asks for a hub gets a leaf that stays a leaf" {
+    assert is_taken(with("X-Hub-Needed: False", "X-Hub-Needed: True"))
+    assert is_taken(with("X-Hub-Needed: False\r\n", ""))
+}
+
+test "two names of one role header must agree" {
+    assert problem(with("X-Hub: True", "X-Hub: True\r\nX-Ultrapeer: False")) == .Some(.RoleConflict)
+    assert problem(with("X-Hub: True", "X-Ultrapeer: False\r\nX-Hub: True")) == .Some(.RoleConflict)
+    assert problem(with("X-Hub-Needed: False", "X-Hub-Needed: False\r\nX-Ultrapeer-Needed: True")) == .Some(.RoleConflict)
+}
+
+test "the hub can offer to take compressed data, and must not send any" {
+    assert is_taken(with("X-Hub: True", "Accept-Encoding: deflate\r\nX-Hub: True"))
+    assert problem(with("X-Hub: True", "Content-Encoding: deflate\r\nX-Hub: True")) == .Some(.Encoding)
+    assert problem(with("X-Hub: True", "content-encoding: example\r\nX-Hub: True")) == .Some(.Encoding)
+}
+
+test "a header line that is not a name, a colon and a value is malformed" {
+    for line in ["no colon", ": no name", "X-Hub : True", " X-Hub: True", "X-Hub: maybe", "X-Hub:", "X-Example: a\rb", "X-Example: a\nb", "X-Example: \0"] {
+        std.test.assert_eq(line, problem(with("X-Hub: True", line)), .Some(.Malformed))
+    }
+}
+
+test "an unknown header is passed over" {
+    assert is_taken(with("X-Hub: True", "X-Example: anything: at all\r\nX-Hub: True"))
+}

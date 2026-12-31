@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Four experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3) and the [generated tests](#fourth-experiment) (M4). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
+**Status.** Five experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4) and the [simulated session](#fifth-experiment) (M5). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -383,6 +383,155 @@ These hold for version 0.0.26:
 
 **Limits.** The builder and the program were written from the same reading of the reference by the same author, so an error in that reading would pass. The results are synthetic and say nothing about another client.
 
+## Fifth experiment
+
+**Question.** With the same bytes, the same order and the same logical deadlines, does a leaf rebuild the same session when the cuts of the reads and writes change?
+
+This is a simulation. Nothing here opens a connection, and no command of g2ctl uses it.
+
+### Source
+
+The source is still commit `12672e51edcd63ae82279a0f7b58e2b990bb383e` of the reference, the latest on 2026-12-31. Three kinds of expectation stay apart:
+
+| Kind | What it gives |
+|---|---|
+| Description of the protocol, [`specifications/tcp-connection.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/tcp-connection.md) | Three text blocks, Gnutella2 agreed in both directions, the roles, then packets |
+| Published observation, [`tests/run-1.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) | On a connection without compression, a Shareaza hub sent five pings `48 00 50 49`, and a gtk-gnutella leaf answered each with `08 50 4F`. The record has the events and their forms, not the whole stream |
+| Choice of this experiment | The text of the blocks, the times, the cuts, the partial writes, every limit and every rule below that is called local |
+
+The blocks are the example of the reference without its compression headers. They keep its documentation addresses and invented names. This leaf answers with `08 50 4F` because this experiment chose that form. Run 1 does not show that every client does.
+
+### Design
+
+| Part | File | Role |
+|---|---|---|
+| Handshake | [`handshake.blood`](../handshake.blood) | Makes the first and the third block, and checks the second |
+| Session | [`session.blood`](../session.blood) | The state of one connection. It could be used with a real transport |
+| Simulator | [`session_tests.blood`](../session_tests.blood) | Test code only: a hub that follows a script of literal bytes, the cuts and the logical clock |
+
+The session is a plain state machine. Its caller reports one event at a time: bytes that arrived, bytes that the transport took, the end of the input, an error, a cancellation, or that time passed. The caller then calls `step` until it says `Waiting` or `Ended`, and writes what is pending. One step reads one packet at most.
+
+**Why not typed effects.** Blood can replace a service in a test, and a small trial did this for a transport and a clock without a new capability in `package.blood`. Two things decided against it:
+
+- A layer cannot change a value that it was given. A scripted transport that moves through its script was refused with `layer_captures_borrow`, and needs a `Mutex` or an atomic.
+- Code that calls `read` and then `write` fixes their order. This experiment has to put a partial write, a clock change and a read in any order.
+
+| Phase | What happens | Ends on time |
+|---|---|---|
+| Sending the request | The first block goes out, by the number of bytes that the transport took. What arrives is kept and not read | 4000 ms from the start |
+| Waiting for the answer | The second block is collected to its empty line, then checked | 10,000 ms from the last byte of the request |
+| Sending the confirmation | The third block goes out. The session is active after its last byte | 4000 ms from the answer |
+| Active | Whole packets are read, and each empty ping gets one pong | See below |
+| Draining | Nothing more is read. The pending pongs go out, then the session ends | 5000 ms without a byte taken |
+| Ended | Every later event changes nothing, and nothing is pending | |
+
+An active session has no deadline when nothing is pending and no packet is incomplete. A packet has 8000 ms from the first byte seen of it, and more bytes do not extend this. A pong has 5000 ms, counted again after each write that takes a byte. A deadline is reached when the time is equal to it.
+
+### Rules
+
+These are local choices.
+
+- **Order of events.** The order in which the caller reports events is their order. A caller that learns several things at once should report them in this order: cancellation, bytes written, bytes read, end of the input, error, time. A write comes before a read because what arrives can be the answer to it. An error comes after both, so that the counts of the result include them.
+- **Time.** An event with bytes has the time at which it happened, so no deadline starts from an old clock after a quiet period. Bytes count before the clock in the step that follows them: a packet completed by an event at its deadline, or later, is read, unless an event reported before it already had that time. If two deadlines have passed, the earlier one is the reason.
+- **Bytes before the confirmation is out.** Packet bytes in the same read as the answer, or before the last byte of the third block, end the session as early data. The leaf does not keep them for later.
+- **End of the input.** Between two packets it is a clean end. Before the session is active, or inside a packet, it is not.
+- **Pending pongs.** An end that comes from the input, clean or not, waits for the pongs to earlier pings. An error, a cancellation or a deadline does not wait. The result has the number of bytes that did not go out. If the session was already ending because of a problem in the input, that problem stays the reason.
+- **Nothing is lost in silence.** The result also has the number of bytes that the session took and did not use. After a problem, this number depends on how much had arrived.
+- **A refusal by this leaf sends nothing.** The reference lets a node refuse in the third block. This leaf only ends the session.
+
+**The answer that this leaf takes.** The reader covers the headers of the example and is no general header parser:
+
+- Lines end with CR LF. Other control characters except a tab, a continued line, and a line without a name and a colon are malformed. Names and known values are read in any case.
+- The first line is `GNUTELLA/0.6` and a code of three digits. Any code but 200 is a refusal, and the text after it is not read.
+- `Accept` must list `application/x-gnutella2`, and `Content-Type` must be it.
+- `X-Hub`, or its other name `X-Ultrapeer`, must say `True`. Both names may be there, and must agree. The same holds for the two names of `X-Hub-Needed`, which otherwise changes nothing: a hub that asks for a hub gets a leaf.
+- `Accept-Encoding` is passed over, because it only says what the hub can receive. Any `Content-Encoding` is refused, because it says that the hub will send encoded data.
+
+**Packets.** The frame reader of the second experiment finds the end of each packet, and the codec of the first one gets exactly those bytes. A pong gets no answer. Any other whole packet is reported as such, gets no answer, and does not end the session. Its body is not checked. A header that cannot be read ends the session, because the next packet cannot be found.
+
+| Limit | Value | At the limit |
+|---|---|---|
+| Second block | 4096 bytes | Error |
+| Packet, and input kept | 8192 bytes | Error as soon as the header is there |
+| Pending output | 512 bytes, or 170 pongs | Reading stops until the transport takes bytes. The input then fills up, and the session takes no more |
+
+The limit of the codec stays 65,536 bytes of body, and that of the command line 4096 bytes.
+
+**Buffers.** The session copies what arrives into one buffer of 8192 bytes, so the caller can use its own again at once. A packet is read in place. What the session keeps from it is its kind and size, never a view, so the used bytes can go when the next ones arrive. After the start, 5000 pings through full buffers took 5000 heap allocations, all of them the pong that `encode` returns.
+
+### Results (M5)
+
+The answer is yes, for the sessions tried here. "The same" means the bytes that reached the hub, the packets in their order, the moment of activation, the end and no bytes left over. The number of reads and writes differs.
+
+| Case | Result |
+|---|---|
+| Run 1, simulated with 70 s between pings | One handshake, five pings, five pongs, a clean end |
+| Five pings in one read | Five pongs in order |
+| The answer cut at each of its places, and one byte at a time | The same session |
+| Two pings, 8 bytes, in all 128 partitions | 128 times two pongs, 6 bytes |
+| Writes of one byte, and writes that take nothing for a while | The same bytes, once each |
+| 5000 pings offered at once to a transport that takes nothing | 170 pongs pending and 8192 bytes kept, then all 5000 pongs |
+
+[`handshake_tests.blood`](../handshake_tests.blood) has the answers that are taken and refused. [`stream_tests.blood`](../stream_tests.blood) has the limits, the endings, and each deadline one millisecond before, at and after it.
+
+**A defect that the first tests did not show.** The deadlines first started from the last time that the caller had reported, and only a separate event reported it. A review found that a ping after a quiet minute could then end the session at once, if it came in two reads or its pong was not out yet. The simulator hid this, because it always reported the time before the bytes. With the simulator changed, the Run 1 test failed. Each event with bytes now has its own time. The same review found that the leaf still queued its confirmation for a hub that had closed early.
+
+**P9, generated cuts.** It uses the seeds of the [fourth experiment](#method). The packets are fixed: five pings in both forms, two pongs and two packets that this leaf does not know, in two sends. The seed draws the sizes of the reads and the writes, with up to two writes of nothing in a row. The result is compared with literals, and then with the run in whole blocks. `blood test` runs 8 cases. 20,000 seeds passed on the native engine, with 19,991 different lists of cuts. None was discarded.
+
+**Deliberate defects.** Twelve were chosen before any was run, each alone in a copy that compiled. The tests existed before, and none was added because of the outcome. The counts are from before the correction above. After it, with six more tests, each of the twelve still makes at least one test fail, and the last column is the same:
+
+| Defect | Tests that fail | P9 |
+|---|---|---|
+| The bytes after the first packet are lost | 12 | Fails |
+| The last byte of a partial write is sent again | 8 | Fails |
+| Active one byte before the end of the confirmation | 4 | Fails |
+| Each part of a packet extends its deadline | 1 | Passes |
+| The deadline of the answer stays after the answer | 7 | Passes |
+| A deadline is reached one millisecond late | 7 | Passes |
+| Used bytes stay in the buffer | 25 | Fails |
+| A pong gets a pong | 3 | Fails |
+| Pending pongs are dropped at the end of the input | 6 | Passes |
+| A ping is dropped when the output is full | 2 | Passes |
+| Early data is kept for later | 1 | Passes |
+| Pending bytes stay after the end | 2 | Passes |
+
+P9 alone would miss seven. Its session meets no deadline, no early data and no full queue, and its hub closes only after it has every pong.
+
+### Run it (M5)
+
+The smallest scenario is one test:
+
+```sh
+mise exec -- blood test session_tests.blood -k 'five pings F3'
+```
+
+The longer run of P9 took about three seconds:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test session_tests.blood -k P9 --engine native --seeds 0:20000
+```
+
+### What Blood was like to use for M5
+
+These hold for version 0.0.26:
+
+- `blood lint` reports a public function that only tests use, and has no exception for one place. The functions of the session are therefore private to their namespace, where the tests can still call them. A real transport will need some of them public.
+- `is` binds tighter than `try`, so `if try f() is .Err(e)` needs parentheses. The message was about an unbound name.
+- A list of three borrowed texts, built only to loop over them, was refused as a move. Three calls replaced the loop.
+- No confirmed compiler defect was found.
+
+**Limits.** The hub and the leaf were written by the same author from one reading of the reference. The simulation shows that this leaf does not depend on the cuts. It does not show that a real hub accepts it, and it is no evidence of interoperability.
+
+### Before a real transport
+
+A TCP adapter would be the sixth experiment, and needs the maintainer's agreement because it widens `caps`. It has to:
+
+- open the connection, and turn non-blocking reads and writes, errors and the end of the input into events, in the order above;
+- give each read, write and tick the time of a monotonic clock, and wake up at the session's `deadline`;
+- stop asking for input when `receive` takes nothing, so that a full session does not make it spin;
+- start on a loopback connection to a test hub, before any other program;
+- decide what an idle session does, whether to send a refusal in the third block, and how to treat a hub that sends packets early.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -397,4 +546,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-The meaning of any packet other than the empty ping and pong, packets in a stream, handshakes, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+The meaning of any packet other than the empty ping and pong, a real connection, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.

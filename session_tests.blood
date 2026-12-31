@@ -1,0 +1,283 @@
+/// Tests of a leaf session against a simulated hub.
+///
+/// The hub is a script with literal bytes. It shares no code with the session,
+/// opens no connection and reads no clock. The blocks are synthetic, cut down from
+/// the example in gnutella2-spec, commit 12672e51, specifications/tcp-connection.md,
+/// with its documentation addresses and invented names. The pings and pongs are F2
+/// and F3 of specifications/framing.md at the same commit.
+namespace g2ctl.session
+
+const REQUEST: str = "GNUTELLA CONNECT/0.6\r\nListen-IP: 192.0.2.1:6346\r\nRemote-IP: 198.51.100.2\r\nUser-Agent: ExampleLeaf 1.0\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+const ANSWER: str = "GNUTELLA/0.6 200 OK\r\nListen-IP: 198.51.100.2:6346\r\nRemote-IP: 192.0.2.1\r\nUser-Agent: ExampleHub 1.0\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\nX-Hub: True\r\nX-Hub-Needed: False\r\n\r\n"
+const CONFIRMED: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+const PING: [u8; 4] = [0x48, 0x00, 0x50, 0x49]
+const PONG: [u8; 3] = [0x08, 0x50, 0x4F]
+
+fn leaf() -> Identity {
+    Identity { listen_ip: "192.0.2.1:6346", remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+}
+
+/// What the hub does next. `Await` holds the script until the hub has that many
+/// bytes of the leaf in all, and `Pause` lets time pass.
+enum Act { Await { total: u64 }, Send { bytes: Vec<u8> }, Pause { ms: u64 }, Close }
+
+/// The sizes of the reads and of the writes, in turn, and then again from the
+/// first. A write of zero is a transport that takes nothing for a moment.
+struct Cuts { reads: Vec<u64>, writes: Vec<u64> }
+
+struct Run {
+    /// The bytes that reached the hub.
+    delivered: Vec<u8>,
+    packets: Vec<Received>,
+    /// How many bytes the hub had each time that the session became active.
+    connected_at: Vec<u64>,
+    end: Option<End>,
+}
+
+/// More than any script sends.
+const WHOLE: u64 = 1000000
+
+fn whole() -> Cuts { Cuts { reads: [WHOLE], writes: [WHOLE] } }
+
+fn cut(sizes: Vec<u64>, turn: u64) -> u64 {
+    sizes[turn % sizes.len()]
+}
+
+/// Runs the session against the script until it ends, or until it has made no end
+/// after many turns. One turn is a write, the hub, a read and a millisecond.
+/// The session hears of a pause only with the next event.
+fn simulate(acts: Vec<Act>, cuts: Cuts) -> Run {
+    let run = Run { delivered: [], packets: [], connected_at: [], end: .None }
+    let now: u64 = 0
+    let session = open(REQUEST, now)
+    let wire: Vec<u8> = []
+    let act: u64 = 0
+    let closed = false
+    let reads: u64 = 0
+    let writes: u64 = 0
+    settle(mut session, mut run)
+    for _ in 0..20000 {
+        if run.end.is_some() {
+            break
+        }
+        if pending(session).len() > 0 {
+            let count = std.num.min(cut(cuts.writes, writes), pending(session).len())
+            writes += 1
+            run.delivered.push_bytes(pending(session)[0..count])
+            wrote(mut session, now, count)
+            settle(mut session, mut run)
+        }
+        while act < acts.len() {
+            match acts[act] {
+                .Await { total } => if run.delivered.len() < total { break },
+                .Send { bytes } => wire.push_bytes(bytes),
+                .Pause { ms } => now += ms,
+                .Close => closed = true,
+            }
+            act += 1
+        }
+        if wire.len() > 0 {
+            let taken = receive(mut session, now, wire[0..std.num.min(cut(cuts.reads, reads), wire.len())])
+            reads += 1
+            wire.consume(taken)
+            settle(mut session, mut run)
+        } else if closed {
+            peer_closed(mut session)
+            settle(mut session, mut run)
+        }
+        now += 1
+        tick(mut session, now)
+        settle(mut session, mut run)
+    }
+    run
+}
+
+/// Lets the session go as far as it can without another event.
+fn settle(mut session: Session, mut run: Run) {
+    while run.end.is_none() {
+        match step(mut session) {
+            .Waiting => return,
+            .Connected => run.connected_at.push(run.delivered.len()),
+            .Read { packet } => run.packets.push(packet),
+            .Ended { end } => run.end = .Some(end),
+        }
+    }
+}
+
+const OPENED: u64 = REQUEST.len() + CONFIRMED.len()
+
+/// The bytes that a leaf sends in a session with this many pings.
+fn sent_with(pongs: u64) -> Vec<u8> {
+    let bytes = std.bytes.of_str(REQUEST)
+    bytes.push_str(CONFIRMED)
+    for _ in 0..pongs {
+        bytes.push_bytes(PONG)
+    }
+    bytes
+}
+
+/// The hub of Run 1: it takes the leaf, then sends each ping after the last pong.
+fn five_pings() -> Vec<Act> {
+    let acts: Vec<Act> = [
+        .Await { total: REQUEST.len() },
+        .Send { bytes: std.bytes.of_str(ANSWER) },
+        .Await { total: OPENED },
+    ]
+    for i in 0..5 {
+        acts.push(.Pause { ms: 70000 })
+        acts.push(.Send { bytes: std.slice.to_vec(PING) })
+        acts.push(.Await { total: OPENED + 3 * (i + 1) })
+    }
+    acts.push(.Close)
+    acts
+}
+
+fn is_clean(run: Run, pings: u64) -> bool {
+    std.bytes.eq(run.delivered, sent_with(pings))
+        && run.packets == Vec.filled(pings, Received.Ping)
+        && run.connected_at == [OPENED]
+        && run.end == .Some(End { reason: .Closed, unread: 0, unsent: 0 })
+}
+
+test "the request says what the identity says" {
+    assert request(leaf())? == REQUEST
+}
+
+test "five pings F3 get five pongs F2, after one handshake" {
+    assert is_clean(simulate(five_pings(), whole()), 5)
+}
+
+/// The leaf is taken, then these bytes arrive in one send, then the hub closes
+/// once it has this many bytes of pongs.
+fn after_opening(bytes: [u8], pong_bytes: u64) -> Vec<Act> {
+    [
+        .Await { total: REQUEST.len() },
+        .Send { bytes: std.bytes.of_str(ANSWER) },
+        .Await { total: OPENED },
+        .Send { bytes: std.slice.to_vec(bytes) },
+        .Await { total: OPENED + pong_bytes },
+        .Close,
+    ]
+}
+
+fn repeated(bytes: [u8], times: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..times {
+        out.push_bytes(bytes)
+    }
+    out
+}
+
+test "five pings in one read get five pongs in order" {
+    assert is_clean(simulate(after_opening(repeated(PING, 5), 15), whole()), 5)
+}
+
+test "the same session, one byte at a time" {
+    assert is_clean(simulate(five_pings(), Cuts { reads: [1], writes: [1] }), 5)
+}
+
+test "the answer cut in two at any place gives the same session" {
+    for at in 1..ANSWER.len() {
+        assert is_clean(simulate(five_pings(), Cuts { reads: [at, WHOLE], writes: [WHOLE] }), 5)
+    }
+}
+
+test "two pings in all 128 partitions of their 8 bytes get two pongs" {
+    let partitions: u64 = 0
+    for mask in 0..128u64 {
+        // The answer arrives in the first read. Bit i cuts after byte i + 1.
+        let reads: Vec<u64> = [ANSWER.len()]
+        let size: u64 = 1
+        for i in 0..7u64 {
+            if mask >> i & 1 == 1 {
+                reads.push(size)
+                size = 0
+            }
+            size += 1
+        }
+        reads.push(size)
+        assert is_clean(simulate(after_opening(repeated(PING, 2), 6), Cuts { reads, writes: [WHOLE] }), 2)
+        partitions += 1
+    }
+    assert partitions == 128
+}
+
+test "one byte written at a time, with stops, loses and repeats nothing" {
+    let patterns: Vec<Vec<u64>> = [[1, 0], [0, 0, 0, 1], [2, 0, 1], [0, 5, 0, 1]]
+    for writes in patterns {
+        assert is_clean(simulate(five_pings(), Cuts { reads: [WHOLE], writes: writes.clone() }), 5)
+        assert is_clean(simulate(after_opening(repeated(PING, 5), 15), Cuts { reads: [3], writes: writes.clone() }), 5)
+    }
+}
+
+test "a packet that cannot be read ends the session the same way for any cut" {
+    let bytes = repeated(PING, 2)
+    bytes.push(0)
+    let expected = End { reason: .BadPacket { reason: .ZeroControlByte }, unread: 1, unsent: 0 }
+    for size in 1..10u64 {
+        let run = simulate(after_opening(bytes, 6), Cuts { reads: [size], writes: [2, 0] })
+        assert std.bytes.eq(run.delivered, sent_with(2))
+        assert run.packets == [.Ping, .Ping]
+        assert run.end == .Some(expected)
+    }
+}
+
+/// Every kind of packet that the leaf tells apart, in two sends. The leaf must
+/// answer the first send before the hub goes on.
+fn mixed_packets() -> Vec<Act> {
+    let first: Vec<u8> = []
+    first.push_bytes(PING)
+    first.push_bytes(PONG)
+    first.push_bytes(PING_WITHOUT_LENGTH)
+    first.push_bytes(V1)
+    first.push_bytes(PING)
+    [
+        .Await { total: REQUEST.len() },
+        .Send { bytes: std.bytes.of_str(ANSWER) },
+        .Await { total: OPENED },
+        .Send { bytes: first },
+        .Await { total: OPENED + 9 },
+        .Send { bytes: [0x40, 0x02, 0x41, 0x01, 0x02, 0x08, 0x50, 0x49, 0x48, 0x00, 0x50, 0x49, 0x48, 0x00, 0x50, 0x4F] },
+        .Await { total: OPENED + 15 },
+        .Close,
+    ]
+}
+
+/// One to 40 sizes. A draw of the largest size comes first, so that a run has tiny
+/// cuts only, large ones only, or both.
+fn draw_sizes(mut t: std.Tape) -> Vec<u64> {
+    let most = [1u64, 2, 5, 30, 400][t.pick(5)]
+    let sizes: Vec<u64> = []
+    for _ in 0..t.pick(40) + 1 {
+        sizes.push(1 + t.pick(most))
+    }
+    sizes
+}
+
+/// Sizes of writes, with zeros, and at most two zeros in a row so that the bytes go
+/// out long before any timer.
+fn draw_writes(mut t: std.Tape) -> Vec<u64> {
+    let sizes: Vec<u64> = []
+    for size in draw_sizes(mut t) {
+        for _ in 0..t.pick(3) {
+            sizes.push(0)
+        }
+        sizes.push(size)
+    }
+    sizes
+}
+
+test "P9: the cuts of the reads and writes change nothing in the session" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cuts = Cuts { reads: draw_sizes(mut t), writes: draw_writes(mut t) }
+    let run = simulate(mixed_packets(), cuts)
+    assert std.bytes.eq(run.delivered, sent_with(5))
+    assert run.packets == [.Ping, .Pong, .Ping, .Other, .Ping, .Other, .Ping, .Ping, .Pong]
+    assert run.connected_at == [OPENED]
+    assert run.end == .Some(End { reason: .Closed, unread: 0, unsent: 0 })
+
+    let reference = simulate(mixed_packets(), whole())
+    assert std.bytes.eq(run.delivered, reference.delivered)
+    assert run.packets == reference.packets
+    assert run.end == reference.end
+}
