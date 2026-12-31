@@ -1,13 +1,8 @@
-/// The executable of the loopback experiment. It is not part of the command line of
-/// g2ctl.
+/// The executable of the loopback and interoperability experiments. It is not part of
+/// the command line of g2ctl.
 namespace g2ctl.loopback
 
-const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-loopback PORT\n\nRuns one Gnutella2 leaf session with the test hub that listens on 127.0.0.1:PORT.\nUse it only through scripts/loopback.sh. Input on stdin, or its end, stops the leaf.\n"
-
-/// Invented, with documentation addresses, as in the simulated session.
-priv fn identity() -> g2ctl.session.Identity {
-    g2ctl.session.Identity { listen_ip: "192.0.2.1:6346", remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
-}
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-loopback PORT\n\nRuns one Gnutella2 leaf session with the hub that listens on 127.0.0.1:PORT.\nUse it only for the experiments in docs/research.md. Input on stdin, or its end, stops the leaf.\n"
 
 const STDIN: i32 = 0
 

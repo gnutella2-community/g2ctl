@@ -31,3 +31,6 @@ mise.local.lock
 *.pcapng
 *.cap
 *.log
+
+# Python
+__pycache__/

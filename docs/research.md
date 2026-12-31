@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Six experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5) and the [session over TCP on one computer](#sixth-experiment) (M6a). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
+**Status.** Seven experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a) and the [session with one real hub](#seventh-experiment) (M6b). The results of the first six are synthetic only. The seventh is an observation of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -548,7 +548,7 @@ The reference is still at commit `12672e51edcd63ae82279a0f7b58e2b990bb383e`, loo
 |---|---|---|
 | Manifest | [`package.blood`](../package.blood) | [`loopback/package.blood`](../loopback/package.blood) |
 | Capabilities | `.Env`, `.Stdio` | `.Env`, `.Stdio`, `.Net`, `.Clock` |
-| Built by | `blood build`, CI | [`scripts/loopback.sh`](../scripts/loopback.sh) only |
+| Built by | `blood build`, CI | [`scripts/build-leaf.sh`](../scripts/build-leaf.sh), never in CI |
 
 `.Env` gives the leaf its one argument, the port. Without `.Net` or `.Clock`, `blood check` refuses its `main` with `service_wiring`, for example "cannot provide `std.sys.Poll`: package does not declare capability `.Net`".
 
@@ -667,7 +667,130 @@ These hold for version 0.0.26:
 
 ### Before another program
 
-A run with a program that this project did not write needs the maintainer's agreement, an isolated computer, a way to give the leaf other header values than the invented ones, and a decision on compression, which such a hub may expect. A refusal in the third block and a limit for a quiet session are open too.
+This section listed what a run with another program needed: agreement, isolation, other header values and a decision on compression. The [seventh experiment](#seventh-experiment) has them. A refusal in the third block and a limit for a quiet session are still open.
+
+## Seventh experiment
+
+**Question.** Does a hub that this project did not write accept the leaf of the sixth experiment, keep the session without compression, and send by itself an empty ping that the leaf answers on the same connection?
+
+The hub is Shareaza 2.8.0.0. The maintainer agreed to runs by hand with this one program, isolated on one computer. Nothing here starts one.
+
+### Source (M6b)
+
+The reference is still at commit `12672e51edcd63ae82279a0f7b58e2b990bb383e`, looked up on 2026-12-31. The experiment uses its pages on [opening a connection](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/tcp-connection.md), [keeping connections](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/connections.md), [neighbour information](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/neighbour-information.md) and [the structure of a packet](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/packet-structure.md), and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md).
+
+### What the leaf says of itself
+
+It is the leaf of the sixth experiment, with the same session, adapter, capabilities and limits. Only its request changed:
+
+| Header | Test hub | Another program |
+|---|---|---|
+| `Listen-IP` | A documentation address | Left out: the leaf does not listen |
+| `Remote-IP` | A documentation address | `127.0.0.1`, where the leaf sees the hub |
+| `User-Agent` | `ExampleLeaf 1.0` | `g2ctl (alpha, unreleased)` |
+
+The wiki says that `Listen-IP` should be there (H2 of the page on opening a connection). Two of the inspected clients also leave it out when they have no address to give (W1, W9). The leaf offers no compression, and it still refuses an answer that announces one.
+
+[`loopback/identity.blood`](../loopback/identity.blood) and [`interop/identity.blood`](../interop/identity.blood) hold the two sets of values, and [`scripts/build-leaf.sh`](../scripts/build-leaf.sh) builds the leaf with one of them. The address and the port argument are those of the sixth experiment.
+
+### The laboratory
+
+| | Run 1 of the reference | This experiment |
+|---|---|---|
+| Hub | Shareaza 2.7.11.10 x64, `v2.7.11.10-previ.15` | Shareaza 2.8.0.0 x64, [`v2.8.0.0-previ.16`](https://github.com/gnutella2-community/Shareaza/releases/tag/v2.8.0.0-previ.16), checked against the SHA-256 of the release |
+| Where the hub ran | Windows, with firewall rules | Windows Sandbox, a disposable virtual machine without a network adapter |
+| Leaf | gtk-gnutella 1.3.2 | g2ctl, commit `703789caa00173881ff570baab2a525b7f55105d` |
+| Where the leaf ran | A Linux network namespace with loopback only | The same |
+| Between the two | A TCP relay | A relay through files in a shared folder |
+
+- **Isolation.** Before the hub started, a script in the virtual machine found no adapter that was up, no address other than loopback and no default route, for IPv4 and IPv6. It stops otherwise. The namespace of the leaf and of its end of the relay had only `lo`. The hub did not use the settings or data of the Shareaza installed on the computer, and no step changed the computer's firewall or network settings.
+- **The hub.** A new profile without web caches: Gnutella2 only, forced hub, no compression, no UPnP. Port 26346.
+- **The relay.** It changes, adds and drops no byte: random bytes came back the same through an echo program first. Before each connection it checked that the port belonged to that Shareaza. It has one destination. It looks for new files, so it adds a delay of up to a few seconds, and the times below are those at the leaf's end.
+- **The observer.** The relay recorded each chunk with a monotonic clock. [`interop/observe.py`](../interop/observe.py) reads the record. It takes the three blocks, then goes from packet to packet by their lengths, and does not search for bytes. Its self-test has records with single bytes, joined packets, and a ping inside another packet. It shares no code with g2ctl. After the sessions, a review made its rule for a clear exchange stricter, and the three records gave the same result again. A second reader, the one used for Run 1, found the same packets in each record.
+
+### Expected before the first session
+
+These were written down before the leaf connected. They come from the reference, from the [source of the release](https://github.com/gnutella2-community/Shareaza/blob/v2.8.0.0-previ.16/shareaza/G2Neighbour.cpp) and, for the times of the plain pings, from Run 1:
+
+- the three blocks, then at once `/KHL`, `/LNI`, `/UPROC` and a ping with the compound flag from the hub, which its source shows in `CG2Neighbour::SendStartups`;
+- plain F3 pings after about 70 and 140 seconds, each with an F2 pong. Shareaza pings after 70 seconds without a packet, and at least 15 seconds after the ping before (R1 of the page on keeping connections). If it did not take the first pong as a packet, the second ping would come after about 85 seconds;
+- the end by the hub after about 180 seconds. The leaf sends no `/LNI`, and Shareaza closes a connection on which none has arrived after three minutes (R1 of the page on neighbour information). So there would be two exchanges, and not the five of Run 1.
+
+### Results (M6b)
+
+The answer is yes, for this hub and these settings, in three sessions of three.
+
+Times are in seconds after the third block.
+
+| | Session 1 | Session 2 | Session 3 |
+|---|---|---|---|
+| Handshake | Complete, no compression, one activation | The same | The same |
+| First packets of the hub: `/LNI`, `/KHL`, `/UPROC`, compound ping | 5.0 | 4.0 | 3.9 |
+| First plain ping, F3 | 77.5 | 76.4 | 76.3 |
+| Its pong, F2 | 6.2 ms later | 6.0 ms later | 6.4 ms later |
+| Second plain ping, F3 | 150.1 | 149.5 | 149.0 |
+| Its pong, F2 | 6.9 ms later | 6.9 ms later | 6.7 ms later |
+| Other packets of the hub | `/LNI` and `/KHL`, about every 62 | The same | The same |
+| End, on the side of the hub | The hub closed 180.0 after it accepted the connection | 180.1 | 180.1 |
+| Report of the leaf | 2 pings, 8 other packets, `Closed`, nothing unread or unsent, exit code 0 | The same | The same |
+| Left over in the record | Nothing | Nothing | Nothing |
+
+| Level | Evidence | Conclusion |
+|---|---|---|
+| Transport | TCP connections to the port that the checked process owned | Observed |
+| Handshake | Three whole blocks, Gnutella2 both ways, hub and leaf, no encoding | Complete, 3 of 3 |
+| Acceptance | The log of Shareaza names `g2ctl (alpha, unreleased)` and says that it accepted it as a shielded leaf. Packets followed | The hub accepted each session |
+| Exchange | A plain empty ping of the hub, then an empty pong of the leaf on the same connection, twice in each session | Observed, 6 of 6 |
+| Reception | The relay passed all the bytes of the leaf to the hub's socket. The log has no line for a pong | Indirect: from the times, for both pongs |
+
+**What the times say about the pongs.** After the third block the leaf sent nothing but pongs. By its source, Shareaza pings when 70 seconds have passed since the last packet that arrived and 15 since the ping before, and closes after 140 seconds without a packet (R1 of the page on keeping connections).
+
+- Without the first pong, the second ping was due about 15 seconds after the first. It came about 73 seconds after it, and the connection lasted longer than 140 seconds.
+- Without the second pong, a third ping was due about 15 seconds after the second. None came in the about 36 seconds that were left.
+
+So a packet of the leaf arrived each time, and it can only have been the pong. This does not show that Shareaza recognised it as a pong: any packet would have had this effect.
+
+**The end.** The time fits the missing `/LNI` (R1 of the page on neighbour information), as expected. The log gives "lack of traffic", the text that Shareaza also has for 140 seconds without a packet, so it does not settle the cause. A run in which the leaf sends an `/LNI` would.
+
+
+**Only names, sizes, relative times and the forms of the empty pings and pongs are published.** The records stay with the maintainer.
+
+### The first difference
+
+The first ping of the hub is `4C 00 50 49`: empty, with the compound flag. The leaf read it as another packet and did not answer. The limit is in g2ctl: the first experiment takes only the four plain forms, and the wiki says that the flag is ignored on a packet of zero length (H7 of the page on the structure of a packet). The hub kept the session all the same.
+
+The leaf was not changed for this, nor made to send an `/LNI`. Both are decisions for a later experiment.
+
+### Repeat it (M6b)
+
+```sh
+python3 -I interop/observe.py --self-test
+scripts/build-leaf.sh interop /tmp/g2ctl-interop
+```
+
+These two steps are offline. A run also needs the maintainer's agreement, and then:
+
+1. Start the hub where it has no network, with a new profile, and check that before it starts.
+2. Start the relay, and check which program owns the port of the hub.
+3. Start the leaf with the port of the relay in a namespace with only loopback, for example with `unshare -rn`. Keep its standard input open: input or its end stops the leaf.
+4. Stop after five exchanges, or six minutes after the confirmation. Have a longer limit outside.
+5. Give the record to `interop/observe.py`. Its first lines say which format it reads.
+
+The scripts for the virtual machine and the relay are not in the repository, because they fit one computer.
+
+### What Blood was like to use for M6b
+
+- An optional header was one `Option<str>`, and the compiler named each place that built an identity.
+- The leaf that met a real hub is the one of the sixth experiment. Its adapter needed no change.
+- No confirmed compiler defect was found.
+
+### Limits (M6b)
+
+- One release of one client with one set of settings, on one computer, without compression. It is no conformance result, and says nothing about other clients, versions, roles or networks.
+- The hub had no other neighbour, no shared files and no address that it could announce.
+- The relay adds delays, so the times say nothing about the speed of the hub or the network.
+- The hub ended each session after three minutes. A longer one was not seen.
+- The installer of Shareaza needs the Visual C++ runtime, which it downloads. Two attempts to prepare the virtual machine failed for this before the hub first started. Then Microsoft's packages were copied in.
 
 ## Three kinds of evidence
 
@@ -676,11 +799,11 @@ Keep these apart in code, tests and reports:
 | Kind | What it can show | Example |
 |---|---|---|
 | Synthetic expectation | That g2ctl does what this plan says | The byte strings above |
-| Observation of an independent client | What one build did in one run | [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) of the reference |
+| Observation of an independent client | What one build did in one run | The [seventh experiment](#seventh-experiment), and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) of the reference |
 | Statement of a specification | What a document says, at a given revision | The claims of the reference and the wiki that it cites |
 
 A passing test of g2ctl is evidence of the first kind only. It says nothing about another client.
 
 ## Deferred
 
-The meaning of any packet other than the empty ping and pong, a connection to any other program, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+An answer to an empty ping with the compound flag, an `/LNI` from the leaf, the meaning of any other packet, a connection to any program other than that of the seventh experiment, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.

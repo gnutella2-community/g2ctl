@@ -217,10 +217,15 @@ test "a ping takes one allocation, however many came before" {
     answer_5000_pings(mut s, repeated(PING, 5000))
 }
 
+test "a leaf that does not listen sends no Listen-IP" {
+    let silent = Identity { listen_ip: .None, ..leaf() }
+    assert request(silent)? == "GNUTELLA CONNECT/0.6\r\nRemote-IP: 198.51.100.2\r\nUser-Agent: ExampleLeaf 1.0\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+}
+
 test "nothing goes into the request that would add a line or pass the limit" {
     let two_lines = Identity { user_agent: "Example\r\nX-Hub: True", ..leaf() }
     assert (try request(two_lines)) is .Err(_)
-    let empty = Identity { listen_ip: "", ..leaf() }
+    let empty = Identity { listen_ip: .Some(""), ..leaf() }
     assert (try request(empty)) is .Err(_)
     let long = Identity { user_agent: Vec.filled(512, 'a').to_str()?, ..leaf() }
     assert (try request(long)) is .Err(_)

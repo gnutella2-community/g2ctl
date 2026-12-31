@@ -1,0 +1,9 @@
+/// What the leaf says of itself to a hub that this project did not write. All of it is
+/// true: the name and the state of this program, the address at which it sees the hub,
+/// and no `Listen-IP`, because it does not listen. scripts/build-leaf.sh puts this file
+/// in the place of ../loopback/identity.blood.
+namespace g2ctl.loopback
+
+priv fn identity() -> g2ctl.session.Identity {
+    g2ctl.session.Identity { listen_ip: .None, remote_ip: "127.0.0.1", user_agent: "g2ctl (alpha, unreleased)" }
+}
