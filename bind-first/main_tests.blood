@@ -1,0 +1,12 @@
+/// Tests of the arguments of this leaf.
+namespace g2ctl.loopback
+
+test "only the word zlib after a packet asks for compression" {
+    for case in [("4000 0 4001 12a7 4002410102", false), ("4000 0 4001 12a7 4002410102 zlib", true)] {
+        assert parse_call(std.text.split(case.0, " ")) is .Some(call) && call.message is .Some(message) && message.zlib == case.1 && message.frame.len() == 5
+    }
+    for bad in ["4000 0 4001 12a7 4002410102 gzip", "4000 0 4001 12a7 4002410102 zlib zlib", "4000 0 4001 zlib", "4000 0 4001 12a7 zlib", "4000 0 zlib"] {
+        assert parse_call(std.text.split(bad, " ")).is_none()
+    }
+    assert parse_call(["4000", "0", "4001"]) is .Some(call) && call.message.is_none()
+}

@@ -2,7 +2,7 @@
 /// it a third port and can give it a packet to send. It is not part of the command line of g2ctl. scripts/build-leaf.sh puts this file in the place of ../loopback/main.blood.
 namespace g2ctl.loopback
 
-const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-bind-first HUB_PORT LISTEN_PORT [SENDER_PORT [SEQUENCE PACKET]]\n\nOpens a TCP and a UDP socket on 127.0.0.1:LISTEN_PORT, or on a port that the system\npicks for 0, then runs one Gnutella2 leaf session with the test hub that listens on\n127.0.0.1:HUB_PORT. With SENDER_PORT, it also reads the Gnutella2 datagrams of\n127.0.0.1:SENDER_PORT and acknowledges them. With PACKET, one Gnutella2\npacket in hexadecimal digits, it also sends that packet there in parts, with the four\ndigits of SEQUENCE. It sends a part again until it is acknowledged or the time is over.\nUse it only for the experiments in docs/research.md. Input on stdin, or its end, stops the leaf.\n"
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-bind-first HUB_PORT LISTEN_PORT [SENDER_PORT [SEQUENCE PACKET [zlib]]]\n\nOpens a TCP and a UDP socket on 127.0.0.1:LISTEN_PORT, or on a port that the system\npicks for 0, then runs one Gnutella2 leaf session with the test hub that listens on\n127.0.0.1:HUB_PORT. With SENDER_PORT, it also reads the Gnutella2 datagrams of\n127.0.0.1:SENDER_PORT and acknowledges them. With PACKET, one Gnutella2\npacket in hexadecimal digits, it also sends that packet there in parts, with the four\ndigits of SEQUENCE. It sends a part again until it is acknowledged or the time is over.\nWith the word zlib, the packet goes compressed if that makes it shorter.\nUse it only for the experiments in docs/research.md. Input on stdin, or its end, stops the leaf.\n"
 
 const STDIN: i32 = 0
 
@@ -30,12 +30,12 @@ priv fn parse_ports(args: Vec<str>) -> Option<Ports> {
 
 /// Reads the ports, and the packet to send if there is one.
 priv fn parse_call(args: Vec<str>) -> Option<Call> {
-    let .Some(ports) = parse_ports(if args.len() == 5 { args.slice(0, 3) } else { args.clone() }) else { return .None }
-    if args.len() != 5 { return .Some(Call { ports, message: .None }) }
+    let .Some(ports) = parse_ports(if args.len() == 5 || args.len() == 6 { args.slice(0, 3) } else { args.clone() }) else { return .None }
+    if args.len() < 5 { return .Some(Call { ports, message: .None }) }
     let sequence = std.enc.hex_decode_vec(args[3]) catch { std.Malformed { .. } => return .None }
     let frame = std.enc.hex_decode_vec(args[4]) catch { std.Malformed { .. } => return .None }
-    if sequence.len() != 2 { return .None }
-    .Some(Call { ports, message: .Some(g2ctl.session.Message { sequence: [sequence[0], sequence[1]], frame }) })
+    if sequence.len() != 2 || args.len() == 6 && args[5] != "zlib" { return .None }
+    .Some(Call { ports, message: .Some(g2ctl.session.Message { sequence: [sequence[0], sequence[1]], frame, zlib: args.len() == 6 }) })
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity, g2ctl.tree.Unwritable } {

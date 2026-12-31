@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the loopback experiment and runs it: one leaf and one test hub, two
 # processes on this computer, over TCP on 127.0.0.1. Only this script,
-# bind-first.sh, udp-gnd.sh and udp-send.sh open connections, and scripts/verify.sh
-# and CI run none of them.
+# bind-first.sh, udp-gnd.sh, udp-send.sh and udp-zlib.sh open connections, and
+# scripts/verify.sh and CI run none of them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

@@ -6,8 +6,6 @@
 /// has the rules and the reasons for them.
 namespace g2ctl.session
 
-/// The most bytes of one packet: 16 parts of 476.
-const MAX_OUTGOING_BYTES: u64 = 7616
 /// The time from one attempt to send a part to the next one, in milliseconds.
 const RESEND_MS: u64 = 10000
 /// The time for the whole packet, from its start.
@@ -38,8 +36,10 @@ const SEQUENCES: u64 = 65536
 /// One packet at a time, and no queue.
 struct Outbox {
     delivery: Delivery = .Nothing,
-    /// The whole packet, while it is `Running`.
-    frame: Vec<u8> = [],
+    /// The bytes that go out in parts, while it is `Running`: the whole packet, or its zlib
+    /// stream if it is `compressed`. The choice is made once, at the start.
+    wire: Vec<u8> = [],
+    compressed: bool = false,
     parts: Vec<OutPart> = [],
     sequence: [u8; 2] = [0, 0],
     until: u64 = 0,
@@ -52,17 +52,26 @@ struct Outbox {
     bytes: u64 = 0,
 }
 
-/// Starts to send exactly one packet, with a sequence that this outbox has not used.
-priv fn begin(mut o: Outbox, now: u64, move frame: Vec<u8>) fails { Unsendable } {
+/// Starts to send exactly one packet, with a sequence that this outbox has not used. With
+/// `zip` the packet goes as one zlib stream, if that is shorter.
+priv fn begin(mut o: Outbox, now: u64, move frame: Vec<u8>, zip: bool) fails { Unsendable } {
     if o.delivery is .Running { fail .Busy }
-    if frame.len() > MAX_OUTGOING_BYTES { fail .TooLong }
+    if frame.len() > MAX_GND_PACKET { fail .TooLong }
     if try { g2ctl.frame.read(frame)? } is .Err(_) { fail .NotOnePacket }
     if o.left == 0 { fail .NoSequence }
+    o.compressed = false
+    if zip {
+        let stream = std.compress.deflate.deflate_zlib(frame)
+        if stream.len() < frame.len() {
+            frame = move stream
+            o.compressed = true
+        }
+    }
     o.sequence = [(o.next / 256).to_u8(), (o.next % 256).to_u8()]
     o.next = (o.next + 1) % SEQUENCES
     o.left -= 1
     o.parts = Vec.filled((frame.len() + MAX_GND_PAYLOAD - 1) / MAX_GND_PAYLOAD, OutPart { tries: 0, due: now, confirmed: false })
-    o.frame = move frame
+    o.wire = move frame
     o.until = now + GIVE_UP_MS
     o.blocked = false
     o.datagrams = 0
@@ -80,9 +89,10 @@ priv fn next_part(o: Outbox, now: u64) -> Option<u8> {
 /// The datagram of a part. It is the same at each attempt.
 priv fn part_datagram(o: Outbox, part: u8) -> Vec<u8> {
     let start = (part.to_u64() - 1) * MAX_GND_PAYLOAD
-    let payload = o.frame[start..std.num.min(start + MAX_GND_PAYLOAD, o.frame.len())]
+    let payload = o.wire[start..std.num.min(start + MAX_GND_PAYLOAD, o.wire.len())]
+    let flags = if o.compressed { WANTS_ACK_FLAG | COMPRESSED_FLAG } else { WANTS_ACK_FLAG }
     let out: Vec<u8> = Vec.with_capacity(GND_HEADER_BYTES + payload.len())
-    out.push_bytes(['G', 'N', 'D', WANTS_ACK_FLAG, o.sequence[0], o.sequence[1], part, o.parts.len().to_u8()])
+    out.push_bytes(['G', 'N', 'D', flags, o.sequence[0], o.sequence[1], part, o.parts.len().to_u8()])
     out.push_bytes(payload)
     out
 }
@@ -115,7 +125,7 @@ priv fn expire(mut o: Outbox, now: u64) {
 priv fn stop_sending(mut o: Outbox, delivery: Delivery) {
     if !(o.delivery is .Running) { return }
     o.delivery = delivery
-    o.frame = []
+    o.wire = []
     o.blocked = false
 }
 

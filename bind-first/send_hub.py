@@ -52,7 +52,7 @@ SO_TIMESTAMPNS = 35
 WATCHDOG = 60.0
 SENDING = re.compile(
     r"(.*) sending=SendReport \{ delivery: Delivery\.(\w+), sequence: \[(\d+), (\d+)\], datagrams: (\d+),"
-    r" bytes: (\d+), tries: \[(.*?)\], unconfirmed: \[(.*?)\] \}\n"
+    r" bytes: (\d+), tries: \[(.*?)\], unconfirmed: \[(.*?)\], compressed: (true|false) \}\n"
 )
 
 
@@ -61,10 +61,11 @@ def numbers(text):
 
 
 class Run(gnd_hub.Run):
-    """A leaf that sends PACKET, and the receiver that it sends it to."""
+    """A leaf that sends a packet, PACKET if no other is given, and the receiver that it
+    sends it to. `more` are the arguments of the leaf after the packet."""
 
-    def __init__(self, leaf_path):
-        super().__init__(leaf_path, more=(f"{SEQUENCE:04x}", PACKET.hex()), watchdog=WATCHDOG)
+    def __init__(self, leaf_path, packet=PACKET, more=()):
+        super().__init__(leaf_path, more=(f"{SEQUENCE:04x}", packet.hex(), *more), watchdog=WATCHDOG)
         self.came, self.used, self.handed, self.sending = [], {}, [], None
         self.sender.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
 
@@ -158,6 +159,7 @@ class Run(gnd_hub.Run):
         self.sending = {
             "delivery": found[2], "sequence": int(found[3]) * 256 + int(found[4]), "datagrams": int(found[5]),
             "bytes": int(found[6]), "tries": numbers(found[7]), "unconfirmed": numbers(found[8]),
+            "compressed": found[9] == "true",
         }
         return self.read_report(found[1] + "\n")
 
@@ -167,6 +169,7 @@ class Run(gnd_hub.Run):
         want = {
             "delivery": delivery, "sequence": SEQUENCE, "datagrams": sum(tries),
             "bytes": sum(size * count for size, count in zip(sizes, tries)), "tries": tries, "unconfirmed": unconfirmed,
+            "compressed": False,
         }
         expect("delivery", self.sending, want)
         expect("parts that came", [sum(number == part for _, number in self.came) for part in (1, 2, 3)], tries)
@@ -261,8 +264,8 @@ def self_test():
     expect("heads", [PARTS[part][:8] for part in (1, 2)], [bytes.fromhex(f"47 4E 44 02 12 A7 0{part} 03") for part in (1, 2)])
     expect("the whole packet", (len(PACKET), b"".join(PARTS[part][8:] for part in (1, 2, 3))), (953, PACKET))
     expect("acknowledgement", ack(SEQUENCE, 2), bytes.fromhex("47 4E 44 00 12 A7 02 00"))
-    line = "x sending=SendReport { delivery: Delivery.Confirmed, sequence: [18, 167], datagrams: 4, bytes: 1461, tries: [1, 2, 1], unconfirmed: [] }\n"
-    expect("report", SENDING.fullmatch(line).groups(), ("x", "Confirmed", "18", "167", "4", "1461", "1, 2, 1", ""))
+    line = "x sending=SendReport { delivery: Delivery.Confirmed, sequence: [18, 167], datagrams: 4, bytes: 1461, tries: [1, 2, 1], unconfirmed: [], compressed: false }\n"
+    expect("report", SENDING.fullmatch(line).groups(), ("x", "Confirmed", "18", "167", "4", "1461", "1, 2, 1", "", "false"))
     print("bind-first/send_hub.py: self-test passed")
 
 

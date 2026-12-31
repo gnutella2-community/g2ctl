@@ -1,0 +1,485 @@
+/// Tests of the compressed packets, in both directions. The streams come from Python's zlib
+/// 1.4, level 6 where nothing else is said, and the packets are built here apart from them.
+namespace g2ctl.session
+
+/// The stream of `block_packet`, 1110 bytes.
+fn block_stream() -> Vec<u8> fails { std.Malformed } {
+    let text = ""
+    for line in [
+        "789cedd309371b060000e0501a472d6a62a5a94deb8c2b74afdedc1a751471d491b8e61647a8b23a235475ac5654dc22c81a12b721aa296173a448c5",
+        "7d9bab9ee399638624643f64f9fec39706b86161ec9bde7ec377f08d08c93cb278c698bbf4a429cb4041c659a9a3d01fce38d076e306e6c45ffdd579",
+        "7aa1f663b346aa56f1aaabc889d1d4f50049a4d267b44ac5c88130903f1617547ff6011baef2a5b7069f2d159177ec3e68b5731815e5294ae98dc1cd",
+        "da005014593b03d38134420137c99ed755155baa783829ac972b929b181723d274424f67a14867f64385f87bd7f36664254e7f70b18b66b89a28b436",
+        "64a6045cfb1dbc4cae486e3769420510fa4679a3883979b2b80cac07419d0d9f0a21828a9d93be0540b6034bd310b813392b2636a97725a61e5676f7",
+        "cadbc1e29691df7ebf7a3f291bc50ccc30f32fad0fe8aa220e0e7159c71ebf9aeb460754be819fdc1981cca295fb91fd8d01fedb9fa59aa39674ddda",
+        "3894e98ca9e817d07ed66ab2cf471521da9a21b6ee5eb3e33aaf2c7660dbe77ba5cccef741cf2a41d3f3f39ebb8656f01921b3a5712621ab3f1d4e70",
+        "1fd29c2c52f7a3672ba2874af957e5055a9a8c6253d08e27ffd4370299669a4c01b6cd829e5bbfacb2fabbbdca372347e7b4319433fc56e6c880d124",
+        "7a1ba41f8929a7f3411cf55a17ebeab54bbae23a77f3da1c8feaea5cd2ab3b3605cd3dfaea1cc3a7792d8578b63752275dc87bcc8db43f5abec8b801",
+        "f0a1dddea04ea5f1855024864d285c35e3d4b268f8933ba396db3e6bec4ef192aa32cf9acdadd19394f27714ce5379709a358b8121ef0549741cc937",
+        "b489daf1f8688d504d878af1322b19b9cec357c05e72eda70e2478638375e42879e6146d0e76acde9e612f63eaef52a8c2405de077e21e537d07b0b0",
+        "e1e62bd1a248c6f30d65719082fed3a8dfc601b2357a618be7dbd31fda8975991a2939e14eaf7370b61068858830d524eee2c27cba8fdbbd429657fb",
+        "0787a235a183b3e074f8558b1429b7451d409ff416bb742f01ecc44b4bcec7ff4c1cc80eced4b3d4832213eeabee46e91bc9ec131f10f3bb43623c5d",
+        "ea0ac3dd75697e36a9dd0b0f3d68c73a896d7f3a24d6fb3e865c529c0e20e04b21650d2dd0a2dd583cef61d87b89107ec271b893e603d3e1fdd89fc8",
+        "b06475a0a1cbe3c3f2beb97c35b7484b296129e99bdd8816f0bb9b1161ab58ddc27520f3f5e15bad176662dfacd4728a77e5e4a0d6b7f37f71864d85",
+        "ecd50252bdc314f8f0099ed410c66500eb6e6543c391b030ed57950eceffb2bd5b0fed8bf67b471913b4e03e2a612b11e115d8623c423813ef72620e",
+        "7b514dc38ee335241f75247e52a342f0b6e465ce05780b5492bec8da202f94a0c6493d7e576ce811e9b462ed74e66b1585470ef83643acf84b9dca73",
+        "c4aed847e07d155ba0c233ee065bbb4d14ee9860b0497fd28a664b0723ab21451da481736841f4029a95a7da135c6c24d1ce9dc559c836706f15d84c",
+        "08d5c5210c546182ff82ff82ff82ff82ff82ff82ffffbfffff01770318a1",
+    ] { text.push(line) }
+    std.enc.hex_decode_vec(text)?
+}
+
+/// The packet /A of 3076 bytes: 1024 bytes of a fixed generator, three times.
+fn block_packet() -> Vec<u8> {
+    let out: Vec<u8> = [0x80, 0x00, 0x0C, 0x41]
+    let x: u64 = 1
+    for _ in 0..1024u64 {
+        x = (1664525 * x + 1013904223) % 4294967296
+        out.push((x / 16777216).to_u8())
+    }
+    for i in 0..2048u64 { out.push(out[4 + i]) }
+    out
+}
+
+/// A part of a compressed packet that asks for an acknowledgement.
+fn zipped_part(stream: [u8], size: u64, sequence: [u8; 2], part: u64) -> Vec<u8> {
+    let out = part_of(stream, size, sequence, part)
+    out[3] = 3
+    out
+}
+
+test "a compressed packet in three parts is opened once, and a bad checksum changes nothing but the delivery" {
+    let good = block_stream()?
+    let bad = good.clone()
+    bad[1109] = bad[1109] ^ 1u8
+    for case in [(good, true), (bad, false)] {
+        let r = Receiver {}
+        let opened: Vec<u64> = []
+        for part in [3u64, 1, 3, 2, 2] {
+            let ends = case.1 && part == 2 && opened.len() == 3
+            check_arrival("part ${part}", arrive(mut r, 0, zipped_part(case.0, 476, [0x12, 0xA7], part)), acked([0x12, 0xA7], part), if ends { block_packet()[0..3076] } else { "" })
+            opened.push(r.tally.inflations)
+        }
+        std.test.assert_eq("decoder", opened, [0u64, 0, 0, 1, 1])
+        std.test.assert_eq("tally", r.tally, Tally { data: 5, copies: 2, inflations: 1, bad_streams: if case.1 { 0 } else { 1 } })
+        // It is remembered like any other packet, for 30 seconds from its last part.
+        check_arrival("a late copy", arrive(mut r, 29999, zipped_part(case.0, 476, [0x12, 0xA7], 1)), acked([0x12, 0xA7], 1), "")
+        std.test.assert_eq("decoder", r.tally.inflations, 1)
+        check_arrival("the next packet", arrive(mut r, 29999, GND_V2), GND_V3, GND_A)
+    }
+}
+
+/// The packet /A of 5 bytes, GND_A, as one block with fixed codes.
+const ZLIB_A: [u8; 13] = [0x78, 0x9C, 0x73, 0x60, 0x72, 0x64, 0x64, 0x02, 0x00, 0x02, 0x14, 0x00, 0x87]
+
+/// The packet /A with this many bytes in all, and nothing but zeros after its name.
+fn zeros_packet(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x80, ((size - 4) % 256).to_u8(), ((size - 4) / 256).to_u8(), 0x41]
+    while out.len() < size { out.push(0) }
+    out
+}
+
+/// One stored block, which is 11 bytes longer than what it holds.
+fn stored(bytes: [u8]) -> Vec<u8> {
+    let low = (bytes.len() % 256).to_u8()
+    let high = (bytes.len() / 256).to_u8()
+    let out: Vec<u8> = [0x78, 0x01, 0x01, low, high, low ^ 0xFF, high ^ 0xFF]
+    out.push_bytes(bytes)
+    let sum = std.compress.deflate.adler32(bytes)
+    for shift in [24u32, 16, 8, 0] { out.push((sum >> shift & 0xFF).to_u8()) }
+    out
+}
+
+test "each kind of block opens to the same packet" {
+    let hex: Vec<(str, str, u64)> = [
+        ("stored", "7801010500faff400241010202140087", 5),
+        ("7615 bytes", "789cedc1c10000000804b04482c9ecbc920ba3cfb66c4f01000000000000f0ed00a4ef019a", 7615),
+        ("7616 bytes", "789cedc1c10000000804b04482c9ecc0820ba3cfb66c4f01000000000000f0ee00c448019b", 7616),
+    ]
+    std.test.assert_eq("stored", stored(GND_A), std.enc.hex_decode_vec(hex[0].1)?)
+    // Bits 1 and 2 of the third byte are the type of the first block: stored, dynamic, dynamic.
+    for i in 0..3u64 { std.test.assert_eq("type", std.enc.hex_decode_vec(hex[i].1)?[2] >> 1u8 & 3, [0u8, 2, 2][i]) }
+    std.test.assert_eq("types", (ZLIB_A[2] >> 1u8 & 3, block_stream()?[2] >> 1u8 & 3), (1u8, 2u8))
+    for case in hex {
+        let r = Receiver {}
+        let want: Vec<u8> = if case.2 == 5 { std.slice.to_vec(GND_A) } else { zeros_packet(case.2) }
+        check_arrival(case.0, arrive(mut r, 0, gnd(3, [0, 2], 1, 1, std.enc.hex_decode_vec(case.1)?)), GND_V3, want)
+        std.test.assert_eq(case.0, r.tally, Tally { data: 1, inflations: 1 })
+    }
+    let r = Receiver {}
+    check_arrival("fixed codes", arrive(mut r, 0, gnd(3, [0, 2], 1, 1, ZLIB_A)), GND_V3, GND_A)
+}
+
+test "a stream that is no use is acknowledged and remembered, and is never read as a packet" {
+    let more = std.slice.to_vec(ZLIB_A)
+    more.push(0)
+    let twice = std.slice.to_vec(ZLIB_A)
+    twice.push_bytes(ZLIB_A)
+    let no_packet = zeros_packet(7616)
+    no_packet[1] = no_packet[1] - 1
+    let bad = Tally { bad_streams: 1 }
+    let cases: Vec<(str, Vec<u8>, Tally)> = [
+        ("a byte after it", more, bad.clone()), ("two streams", twice, bad.clone()),
+        ("a packet that is not compressed", std.slice.to_vec(GND_A), bad.clone()),
+        ("raw DEFLATE", std.enc.hex_decode_vec("73607264640200")?, bad.clone()),
+        ("gzip", std.enc.hex_decode_vec("1f8b08000000000000037360726464020045d095b205000000")?, bad.clone()),
+        ("a dictionary", std.enc.hex_decode_vec("78bb040901a57360726464020002140087")?, bad.clone()),
+        ("two packets", std.enc.hex_decode_vec("789c73607264647200110006c6010d")?, Tally { bad_packets: 1 }),
+        ("nothing inside", std.enc.hex_decode_vec("789c030000000001")?, Tally { bad_packets: 1 }),
+        ("7616 bytes that are no packet", std.compress.deflate.deflate_zlib(no_packet), Tally { bad_packets: 1 }),
+        // One whole packet, one byte over the limit.
+        ("7617 bytes", std.enc.hex_decode_vec("789cedc1c10000000804b04482c9ecc4720ba3cfb66c4f01000000000000f0ef00e3a3019c")?, Tally { too_large: 1 }),
+    ]
+    for size in 0..13u64 { cases.push(("the first ${size} bytes", ZLIB_A[0..size].to_vec(), bad.clone())) }
+    for at in 9..13u64 {
+        let wrong = std.slice.to_vec(ZLIB_A)
+        wrong[at] = wrong[at] ^ 1u8
+        cases.push(("checksum byte ${at}", wrong, bad.clone()))
+    }
+    for case in cases {
+        let r = Receiver {}
+        let datagram = gnd(3, [0, 2], 1, 1, case.1)
+        check_arrival(case.0, arrive(mut r, 0, datagram), GND_V3, "")
+        check_arrival("${case.0} again", arrive(mut r, 29999, datagram), GND_V3, "")
+        std.test.assert_eq(case.0, r.tally, Tally { data: 2, copies: 1, inflations: 1, ..case.2.clone() })
+        check_arrival("after ${case.0}", arrive(mut r, 29999, gnd(3, [0, 3], 1, 1, ZLIB_A)), acked([0, 3], 1), GND_A)
+    }
+    // Without the flag, a stream is no packet either, and nothing opens it.
+    let r = Receiver {}
+    check_arrival("no flag", arrive(mut r, 0, gnd(2, [0, 2], 1, 1, ZLIB_A)), GND_V3, "")
+    std.test.assert_eq("no flag", r.tally, Tally { data: 1, bad_packets: 1 })
+}
+
+test "a stream can be cut at every byte, inside its header and its checksum too" {
+    for cut in 1..13u64 { for first in [1u8, 2] {
+        let r = Receiver {}
+        let halves: Vec<Vec<u8>> = [ZLIB_A[0..cut].to_vec(), ZLIB_A[cut..13].to_vec()]
+        check_arrival("cut ${cut}, first", arrive(mut r, 0, gnd(3, [0, 2], first, 2, halves[first.to_u64() - 1])), acked([0, 2], first.to_u64()), "")
+        check_arrival("cut ${cut}, second", arrive(mut r, 0, gnd(3, [0, 2], 3 - first, 2, halves[2 - first.to_u64()])), acked([0, 2], 3 - first.to_u64()), GND_A)
+    } }
+    let r = Receiver {}
+    for part in 1..14u64 { check_arrival("byte ${part}", arrive(mut r, 0, zipped_part(ZLIB_A, 1, [0, 2], 14 - part)), acked([0, 2], 14 - part), if part == 13 { GND_A[0..5] } else { "" }) }
+}
+
+test "a stream can be longer than its packet, up to 16 full parts" {
+    let packet = zeros_packet(7605)
+    let stream = stored(packet)
+    std.test.assert_eq("stream", stream.len(), 7616)
+    let r = Receiver {}
+    for part in 1..17u64 { check_arrival("part ${part}", arrive(mut r, 0, zipped_part(stream, 476, [0, 2], part)), acked([0, 2], part), if part == 16 { packet[0..7605] } else { "" }) }
+}
+
+test "each compressed datagram decides for itself whether it is acknowledged" {
+    let r = Receiver {}
+    let quiet = gnd(1, [0, 2], 1, 1, ZLIB_A)
+    check_arrival("quiet", arrive(mut r, 0, quiet), "", GND_A)
+    check_arrival("asks", arrive(mut r, 0, gnd(3, [0, 2], 1, 1, ZLIB_A)), GND_V3, "")
+    check_arrival("quiet again", arrive(mut r, 0, quiet), "", "")
+    std.test.assert_eq("tally", r.tally, Tally { data: 3, copies: 2, inflations: 1 })
+}
+
+test "the first datagram of a sequence says whether the packet is compressed" {
+    // The same payload with the other flag is a conflict, whichever part came first, and it
+    // does not make the time longer.
+    for zipped in [true, false] { for first in [1u64, 2, 3] {
+        let whole = if zipped { std.slice.to_vec(ZLIB_A) } else { std.slice.to_vec(GND_A) }
+        let size: u64 = if zipped { 5 } else { 2 }
+        let r = Receiver {}
+        let good: Vec<Vec<u8>> = []
+        let other: Vec<Vec<u8>> = []
+        for part in 1..4u64 {
+            let one = part_of(whole, size, [0, 2], part)
+            one[3] = if zipped { 3 } else { 2 }
+            good.push(one.clone())
+            one[3] = one[3] ^ 1u8
+            other.push(one)
+        }
+        check_arrival("first", arrive(mut r, 0, good[first - 1]), acked([0, 2], first), "")
+        for one in other { check_arrival("the other flag", arrive(mut r, 100, one), "", "") }
+        let second = first % 3 + 1
+        let third = second % 3 + 1
+        check_arrival("second", arrive(mut r, 200, good[second - 1]), acked([0, 2], second), "")
+        check_arrival("third", arrive(mut r, 29999, good[third - 1]), acked([0, 2], third), GND_A)
+        for one in other { check_arrival("the other flag after the end", arrive(mut r, 59998, one), "", "") }
+        check_arrival("a copy", arrive(mut r, 59998, good[0]), acked([0, 2], 1), "")
+        std.test.assert_eq("tally", r.tally, Tally { data: 10, conflicts: 6, copies: 1, inflations: if zipped { 1 } else { 0 } })
+        // Forgotten at 59999 ms, so the other flag now starts a packet of its own.
+        check_arrival("the other flag at 59999 ms", arrive(mut r, 59999, other[0]), acked([0, 2], 1), "")
+    } }
+}
+
+test "the parts of a compressed packet have the same 30000 ms" {
+    for case in [(29999u64, true), (30000, false)] {
+        let r = Receiver {}
+        for part in [3u64, 1, 3] { check_arrival("part ${part}", arrive(mut r, part, zipped_part(ZLIB_A, 5, [0, 2], part)), acked([0, 2], part), "") }
+        // The other flag, just before the end, is a conflict and starts no new time.
+        check_arrival("the other flag", arrive(mut r, 29998, part_of(ZLIB_A, 5, [0, 2], 1)), "", "")
+        check_arrival("part 2 at ${case.0}", arrive(mut r, 3 + case.0, zipped_part(ZLIB_A, 5, [0, 2], 2)), acked([0, 2], 2), if case.1 { GND_A[0..5] } else { "" })
+        std.test.assert_eq("decoder", r.tally.inflations, if case.1 { 1 } else { 0 })
+    }
+}
+
+test "a compressed packet and an ordinary one between each other keep their own parts" {
+    let r = Receiver {}
+    let b: [u8; 5] = [0x40, 0x02, 0x42, 0x03, 0x04]
+    check_arrival("A3", arrive(mut r, 0, zipped_part(ZLIB_A, 5, [1, 2], 3)), acked([1, 2], 3), "")
+    check_arrival("B1", arrive(mut r, 0, part_of(b, 2, [2, 1], 1)), acked([2, 1], 1), "")
+    check_arrival("A1", arrive(mut r, 0, zipped_part(ZLIB_A, 5, [1, 2], 1)), acked([1, 2], 1), "")
+    check_arrival("B3", arrive(mut r, 0, part_of(b, 2, [2, 1], 3)), acked([2, 1], 3), "")
+    check_arrival("A2", arrive(mut r, 0, zipped_part(ZLIB_A, 5, [1, 2], 2)), acked([1, 2], 2), GND_A)
+    check_arrival("B2", arrive(mut r, 0, part_of(b, 2, [2, 1], 2)), acked([2, 1], 2), b)
+    std.test.assert_eq("tally", r.tally, Tally { data: 6, inflations: 1 })
+}
+
+test "a compressed packet takes the places of its own parts, and waits when there are none" {
+    let r = Receiver {}
+    for i in 0..4u8 { check_arrival("16 places", arrive(mut r, 0, gnd(3, [9, i], 16, 16, [1])), acked([9, i], 16), "") }
+    check_arrival("no place", arrive(mut r, 29999, gnd(3, [0, 2], 1, 1, ZLIB_A)), "", "")
+    std.test.assert_eq("tally", r.tally, Tally { data: 5, full: 1 })
+    check_arrival("a place", arrive(mut r, 30000, gnd(3, [0, 2], 1, 1, ZLIB_A)), GND_V3, GND_A)
+}
+
+/// A packet of this many bytes that zlib cannot make shorter.
+fn noise_packet(size: u64) -> Vec<u8> {
+    let out = zeros_packet(size)
+    let x: u64 = 1
+    for i in 4..size {
+        x = (1664525 * x + 1013904223) % 4294967296
+        out[i] = (x / 16777216).to_u8()
+    }
+    out
+}
+
+/// Every datagram that goes out at this time.
+fn all_due(mut o: Outbox, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while next_part(o, now) is .Some(part) {
+        let bytes = part_datagram(o, part)
+        sent(mut o, now, part, bytes.len())
+        out.push(bytes)
+    }
+    out
+}
+
+test "a packet goes out compressed only if that is asked for and makes it shorter" {
+    // The packet, whether to try, the flags, and how many parts.
+    let cases: Vec<(Vec<u8>, bool, u8, u64)> = [
+        (long_packet(), false, 2, 3), (long_packet(), true, 3, 1),
+        (block_packet(), false, 2, 7), (block_packet(), true, 3, 3),
+        (std.slice.to_vec(GND_A), true, 2, 1), (noise_packet(7616), true, 2, 16), (zeros_packet(7616), true, 3, 1),
+    ]
+    for case in cases {
+        let o = outbox()
+        begin(mut o, 0, case.0.clone(), case.1)?
+        let first = all_due(mut o, 0)
+        std.test.assert_eq("parts of ${case.0.len()} bytes", first.len(), case.3)
+        let r = Receiver {}
+        let sent_bytes: u64 = 0
+        for i in 0..first.len() {
+            let number = (i + 1).to_u8()
+            std.test.assert_eq("header", first[i].slice(0, 8), [0x47u8, 0x4E, 0x44, case.2, 0x12, 0xA7, number, case.3.to_u8()])
+            assert first[i].len() == 484 || i + 1 == first.len()
+            sent_bytes += first[i].len() - 8
+            check_arrival("part ${number}", arrive(mut r, 0, first[i]), acked([0x12, 0xA7], i + 1), if i + 1 == first.len() { case.0[0..case.0.len()] } else { "" })
+        }
+        assert if case.2 == 3 { sent_bytes < case.0.len() } else { sent_bytes == case.0.len() }
+        std.test.assert_eq("decoder", r.tally.inflations, if case.2 == 3 { 1 } else { 0 })
+        // The same datagrams again, byte for byte.
+        std.test.assert_eq("nothing early", all_due(mut o, 9999).len(), 0)
+        std.test.assert_eq("again", all_due(mut o, 10000), first)
+    }
+}
+
+test "a stream of the same size is not used, and the limit is for the packet itself" {
+    let same: u64 = 0
+    for size in 260..320u64 {
+        for noisy in 0..size - 4 {
+            // Noise first and then zeros, so the stream grows with `noisy`.
+            let packet = zeros_packet(size)
+            let noise = noise_packet(size)
+            for i in 4..4 + noisy { packet[i] = noise[i] }
+            let stream = std.compress.deflate.deflate_zlib(packet)
+            if stream.len() + 1 < size || stream.len() > size + 1 { continue }
+            let o = outbox()
+            begin(mut o, 0, packet.clone(), true)?
+            assert o.compressed == (stream.len() < size)
+            if stream.len() == size { same += 1 }
+        }
+    }
+    std.test.assert_msg(same > 0, "a stream of the same size")
+    // 37 bytes would go out, and a receiver with this limit would refuse what is in them.
+    let o = outbox()
+    assert try { begin(mut o, 0, zeros_packet(7617), true)? } is .Err(why) && why == .TooLong
+    std.test.assert_eq("sequence", o.next, 0x12A7)
+}
+
+// Generated packets, streams, cuts, orders, copies and conflicts.
+
+@derive(Copy, Eq) enum Twist { Good, OtherFlag, OtherByte, OtherCount }
+
+@derive(Copy) struct ZipEvent { twist: Twist, part: u64, wants_ack: bool, wait: u64 }
+
+struct ZipPlan { packet: Vec<u8>, zipped: bool, broken: bool, parts: Vec<Vec<u8>>, events: Vec<ZipEvent> }
+
+/// A packet, the bytes that carry it and what happens to them, with all the draws of a case.
+/// The seed gives the kind of content, so eight seeds in a row have all of them.
+fn draw_zip(seed: u64, mut t: std.Tape) -> ZipPlan {
+    let size: u64 = if t.bool() { 1 + t.pick(255) } else { 256 + t.pick(7357) }
+    let period = 1 + t.pick(1024)
+    let x = t.pick(65536)
+    let packet: Vec<u8> = if size < 256 { [0x40, size.to_u8(), 0x41] } else { [0x80, (size % 256).to_u8(), (size / 256).to_u8(), 0x41] }
+    let start = packet.len()
+    for i in 0..size {
+        x = (1664525 * x + 1013904223) % 4294967296
+        let noise = (x / 16777216).to_u8()
+        packet.push(match seed % 4 { 0 => 0u8, 1 => (i % period % 256).to_u8(), 2 if i >= period => packet[start + i - period], _ => noise })
+    }
+    // Half of the seeds send a stream even if it is longer, as another writer may.
+    let stream = std.compress.deflate.deflate_zlib_level(packet, (1 + t.pick(9)).to_u8())
+    let zipped = stream.len() <= 7616 && (stream.len() < packet.len() || seed / 4 % 2 == 0)
+    let broken = t.pick(4) == 0 && zipped
+    let wire = if zipped { stream } else { packet.clone() }
+    if broken { wire[wire.len() - 1 - t.pick(4)] ^= 1u8 << t.pick(8).to_u8() }
+    let least = (wire.len() + 475) / 476
+    let count = least + t.pick(std.num.min<u64>(16, wire.len()) - least + 1)
+    let sizes: Vec<u64> = []
+    for i in 0..count { sizes.push(wire.len() / count + if i < wire.len() % count { 1 } else { 0 }) }
+    for i in 0..count - 1 {
+        let moved = t.pick(std.num.min(sizes[i], 477 - sizes[i + 1]))
+        sizes[i] -= moved
+        sizes[i + 1] += moved
+    }
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for one in sizes {
+        parts.push(wire.slice(at, at + one))
+        at += one
+    }
+    let events: Vec<ZipEvent> = []
+    for part in 0..count { events = with_inserted<ZipEvent>(events, t.pick(events.len() + 1), ZipEvent { twist: .Good, part, wants_ack: t.bool(), wait: t.pick(400) }) }
+    for _ in 0..t.pick(6) { events = with_inserted<ZipEvent>(events, t.pick(events.len() + 1), ZipEvent { twist: .Good, part: t.pick(count), wants_ack: t.bool(), wait: t.pick(400) }) }
+    for _ in 0..t.pick(5) {
+        let after = t.pick(events.len())
+        let twist: Twist = match t.pick(4) { 0 => .OtherByte, 1 => .OtherCount, _ => .OtherFlag }
+        events = with_inserted<ZipEvent>(events, after + 1 + t.pick(events.len() - after), ZipEvent { twist, part: events[after].part, wants_ack: true, wait: t.pick(400) })
+    }
+    ZipPlan { packet, zipped, broken, parts, events }
+}
+
+fn zip_datagram(plan: ZipPlan, event: ZipEvent) -> Vec<u8> {
+    let bytes = plan.parts[event.part].clone()
+    let count = plan.parts.len()
+    if event.twist == .OtherByte { bytes[bytes.len() / 2] ^= 1u8 }
+    if event.twist == .OtherCount { count = if count == 16 && event.part < 15 { 15 } else { count + 1 } }
+    let flags: u8 = (if event.wants_ack { 2u8 } else { 0u8 }) | if plan.zipped != (event.twist == .OtherFlag) { 1u8 } else { 0u8 }
+    gnd(flags, [0x12, 0xA7], (event.part + 1).to_u8(), count.to_u8(), bytes)
+}
+
+test "a packet with or without zlib arrives once or never, whatever its content, cuts, order, copies and conflicts" (seed: u64, mut t: std.Tape) {
+    let plan = draw_zip(seed, mut t)
+    let seen: Vec<bool> = Vec.filled(plan.parts.len(), false)
+    let left = plan.parts.len()
+    let r = Receiver {}
+    let now: u64 = 0
+    for event in plan.events {
+        now += event.wait
+        let got = arrive(mut r, now, zip_datagram(plan, event))
+        let ends = event.twist == .Good && !seen[event.part] && left == 1
+        if event.twist == .Good && !seen[event.part] {
+            seen[event.part] = true
+            left -= 1
+        }
+        if event.twist == .Good && event.wants_ack {
+            assert got.ack is .Some(ack) && std.slice.eq(ack, acked([0x12, 0xA7], event.part + 1))
+        } else {
+            assert got.ack.is_none()
+        }
+        if ends && !plan.broken {
+            assert got.packet is .Some(packet) && packet.bytes == plan.packet
+        } else {
+            assert got.packet.is_none()
+        }
+        assert r.tally.inflations == if plan.zipped && left == 0 { 1 } else { 0 }
+    }
+    assert left == 0 && r.tally.bad_streams == if plan.broken { 1 } else { 0 }
+    assert r.tally.too_large + r.tally.bad_packets + r.tally.full == 0
+}
+
+test "the first 64 seeds have every kind of stream and event" {
+    let names: Vec<str> = ["compressed", "not compressed", "longer stream", "bad checksum", "one part", "several parts", "16 parts", "a copy", "other flag", "other byte", "other count", "over 5000 bytes"]
+    let found: Vec<u64> = Vec.filled(names.len(), 0)
+    for seed in 0..64u64 {
+        let t = std.tape.fresh(seed)
+        let plan = draw_zip(seed, mut t)
+        let wire: u64 = 0
+        for part in plan.parts { wire += part.len() }
+        let good: u64 = 0
+        for event in plan.events {
+            match event.twist { .Good => { good += 1 }, .OtherFlag => { found[8] += 1 }, .OtherByte => { found[9] += 1 }, .OtherCount => { found[10] += 1 } }
+        }
+        let count = plan.parts.len()
+        for case in [(plan.zipped, 0u64), (!plan.zipped, 1), (plan.zipped && wire > plan.packet.len(), 2), (plan.broken, 3), (count == 1, 4), (count > 1, 5), (count == 16, 6), (good > count, 7), (plan.packet.len() > 5000, 11)] { if case.0 { found[case.1] += 1 } }
+    }
+    for i in 0..names.len() { std.test.assert_msg(found[i] > 0, names[i]) }
+}
+
+// The sums were measured with Blood 0.0.26. They count every allocation and not what is held
+// at one time.
+test "zlib takes 391408 bytes of allocations at most for a packet that goes out, and 15768 for one that comes in" {
+    let most_out: u64 = 0
+    let most_in: u64 = 0
+    for packet in [std.slice.to_vec(GND_A), long_packet(), block_packet(), zeros_packet(7616), noise_packet(7616), zeros_packet(7605)] {
+        let o = outbox()
+        let copy = packet.clone()
+        let before = std.perf.heap_bytes()
+        begin(mut o, 0, move copy, true)?
+        most_out = std.num.max(most_out, std.perf.heap_bytes() - before)
+        for stream in [std.compress.deflate.deflate_zlib(packet), stored(packet)] {
+            if stream.len() > 7616 { continue }
+            let r = Receiver {}
+            let count = (stream.len() + 475) / 476
+            for part in 1..count + 1 {
+                let datagram = zipped_part(stream, 476, [0, 2], part)
+                let start = std.perf.heap_bytes()
+                let _ = arrive(mut r, 0, datagram)
+                most_in = std.num.max(most_in, std.perf.heap_bytes() - start)
+            }
+            std.test.assert_eq("opened", (r.tally.inflations, r.tally.bad_streams, r.tally.too_large), (1u64, 0u64, 0u64))
+        }
+    }
+    std.test.assert_msg(most_out <= 391408 && most_in <= 15768, "${most_out} and ${most_in}")
+}
+
+test "a stream of a million bytes stops at the limit, and takes less than 16 KiB of allocations" {
+    let zeros: Vec<u8> = Vec.filled(1000000, 0u8)
+    let stream = std.compress.deflate.deflate_zlib(zeros)
+    let count = (stream.len() + 475) / 476
+    let r = Receiver {}
+    let most: u64 = 0
+    for part in 1..count + 1 {
+        let datagram = zipped_part(stream, 476, [0, 2], part)
+        let start = std.perf.heap_bytes()
+        let got = arrive(mut r, 0, datagram)
+        most = std.num.max(most, std.perf.heap_bytes() - start)
+        check_arrival("part ${part}", got, acked([0, 2], part), "")
+    }
+    std.test.assert_eq("tally", r.tally, Tally { data: count, inflations: 1, too_large: 1 })
+    std.test.assert_msg(most <= 15977, "${most}")
+}
+
+test "a compressed packet can run out of time or be cancelled, and its stream is let go" {
+    for cancelled in [false, true] {
+        let o = outbox()
+        begin(mut o, 0, block_packet(), true)?
+        let first = all_due(mut o, 0)
+        confirm(mut o, 1, PartName { sequence: [0x12, 0xA7], part: 1 })
+        if cancelled { stop_sending(mut o, .Cancelled) } else {
+            std.test.assert_eq("at 10000 ms", all_due(mut o, 10000), [first[1].clone(), first[2].clone()])
+            std.test.assert_eq("at 20000 ms", all_due(mut o, 20000), [first[1].clone(), first[2].clone()])
+            expire(mut o, 25999)
+            assert o.delivery is .Running
+            expire(mut o, 26000)
+        }
+        std.test.assert_eq("end", (o.delivery, o.wire.cap(), next_part(o, 20000)), (if cancelled { Delivery.Cancelled } else { Delivery.TimedOut }, 0u64, Option.None))
+    }
+}

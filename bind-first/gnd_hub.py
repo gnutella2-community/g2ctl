@@ -23,7 +23,6 @@ import re
 import select
 import socket
 import sys
-import zlib
 
 spec = importlib.util.spec_from_file_location("bind_first_hub", pathlib.Path(__file__).resolve().parent / "hub.py")
 sys.dont_write_bytecode = True
@@ -207,7 +206,6 @@ def outside(leaf_path):
         ("bad_parts", gnd(9, part=0)), ("bad_parts", gnd(9, part=2)),
         ("too_many_parts", gnd(9, part=1, count=17)), ("too_many_parts", gnd(9, part=17, count=17)),
         ("empty_parts", gnd(9, b"", part=1, count=2)),
-        ("compressed", gnd(9, zlib.compress(PACKET), flags=3)),
         ("extended_acks", gnd(9, b"", flags=0x10, count=0)),
         ("extended_acks", gnd(9, b"\x48\x00PI", flags=0x20, count=0)),
         ("bad_acks", gnd(9, count=0)),

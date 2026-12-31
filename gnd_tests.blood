@@ -75,8 +75,6 @@ test "an acknowledgement of any form gets no answer and hands nothing on" {
 }
 
 test "what is outside the profile is dropped without an answer, and leaves nothing behind" {
-    // The zlib form of the packet /A, as Python's zlib writes it.
-    let zlib: Vec<u8> = [0x78, 0x9C, 0x73, 0x60, 0x72, 0x64, 0x64, 0x02, 0x00, 0x02, 0x14, 0x00, 0x87]
     let cases: Vec<(str, Vec<u8>, Tally)> = [
         ("another tag", [0x47, 0x4E, 0x45, 0x02, 0x00, 0x02, 0x01, 0x01, 0x40, 0x02, 0x41, 0x01, 0x02], Tally { no_tag: 1 }),
         ("flag 04", gnd(6, [0, 2], 1, 1, GND_A), Tally { unknown_flags: 1 }),
@@ -89,7 +87,7 @@ test "what is outside the profile is dropped without an answer, and leaves nothi
         ("part zero of 3", gnd(2, [0, 2], 0, 3, GND_A), Tally { bad_parts: 1 }),
         ("an empty part of 2", gnd(2, [0, 2], 1, 2, ""), Tally { empty_parts: 1 }),
         ("477 bytes of a part of 2", gnd(2, [0, 2], 1, 2, packet_of(477)), Tally { too_long: 1 }),
-        ("compressed", gnd(3, [0, 2], 1, 1, zlib), Tally { compressed: 1 }),
+        ("477 bytes, compressed", gnd(3, [0, 2], 1, 1, packet_of(477)), Tally { too_long: 1 }),
         ("477 bytes", gnd(2, [0, 2], 1, 1, packet_of(477)), Tally { too_long: 1 }),
     ]
     for case in cases {

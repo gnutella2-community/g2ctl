@@ -5,9 +5,8 @@
 /// Nothing here has a socket or reads a clock. The command line does not use it. Tests and
 /// the experiment with datagrams do, from this same namespace.
 ///
-/// It is a part of the layer on purpose: it takes packets of 16 parts at most that are not
-/// compressed, and writes only plain acknowledgements. docs/research.md has the rules and
-/// the reasons for them.
+/// It is a part of the layer on purpose: it takes packets of 16 parts at most, and writes only
+/// plain acknowledgements. docs/research.md has the rules and the reasons for them.
 namespace g2ctl.session
 
 const GND_HEADER_BYTES: u64 = 8
@@ -25,8 +24,11 @@ const EXTENDED_FLAGS: u8 = 0x30
 const MORE_BYTES_FLAG: u8 = 0x20
 const KNOWN_FLAGS: u8 = 0x33
 
-/// The most parts of one packet, which then has 7616 bytes at most.
+/// The most parts of one packet.
 const MOST_PARTS: u8 = 16
+/// The most bytes of one packet: 16 parts of 476. It is the limit for what comes out of a
+/// compressed packet too, however few parts that one has.
+const MAX_GND_PACKET: u64 = 7616
 
 /// How long the parts of a packet can take to arrive, from the first one, and how long the
 /// packet is remembered after the last one, in milliseconds.
@@ -41,14 +43,14 @@ const MOST_PLACES: u64 = 64
 
 /// What a datagram says. The two bytes of a sequence are never read as a number.
 @derive(Copy) enum Datagram {
-    Data { sequence: [u8; 2], part: u8, count: u8, wants_ack: bool, payload: [u8] },
+    Data { sequence: [u8; 2], part: u8, count: u8, compressed: bool, wants_ack: bool, payload: [u8] },
     /// The other end says that a part arrived. `extended` is the form with more flags. Only
     /// one that is `plain` has none of the flags that mean something.
     Ack { named: PartName, extended: bool, plain: bool },
 }
 
 /// Why a datagram is dropped before anything is looked up.
-@derive(Copy) enum Drop { Short, NoTag, UnknownFlag, BadPart, BadAck, TooManyParts, EmptyPart, Compressed, TooLong }
+@derive(Copy) enum Drop { Short, NoTag, UnknownFlag, BadPart, BadAck, TooManyParts, EmptyPart, TooLong }
 
 /// How often each thing happened with the datagrams of the sender. Only `too_long` counts
 /// those of anybody: such a datagram is lost before the leaf learns who sent it.
@@ -57,12 +59,19 @@ const MOST_PLACES: u64 = 64
     /// no room.
     pub data: u64 = 0,
     pub copies: u64 = 0,
-    /// A sequence came back with another count, or a part with other bytes, while the packet
-    /// was remembered.
+    /// A sequence came back with another count or another compression flag, or a part with
+    /// other bytes, while the packet was remembered.
     pub conflicts: u64 = 0,
     pub full: u64 = 0,
-    /// All parts have arrived, and frame.blood does not read them as exactly one whole packet.
+    /// All parts have arrived, and what is in them is not exactly one whole packet for
+    /// frame.blood.
     pub bad_packets: u64 = 0,
+    /// All parts of a compressed packet have arrived, and the decoder has started.
+    pub inflations: u64 = 0,
+    /// They are not exactly one good zlib stream.
+    pub bad_streams: u64 = 0,
+    /// More than `MAX_GND_PACKET` would come out of them.
+    pub too_large: u64 = 0,
     pub acks: u64 = 0,
     pub extended_acks: u64 = 0,
     pub short: u64 = 0,
@@ -72,7 +81,6 @@ const MOST_PLACES: u64 = 64
     pub bad_acks: u64 = 0,
     pub too_many_parts: u64 = 0,
     pub empty_parts: u64 = 0,
-    pub compressed: u64 = 0,
     pub too_long: u64 = 0,
 }
 
@@ -86,7 +94,8 @@ struct Arrival { packet: Option<Packet> = .None, ack: Option<[u8; 8]> = .None, c
 /// A packet of which at least one part has arrived.
 struct Held {
     sequence: [u8; 2],
-    /// A place for each part, in the order of the numbers.
+    compressed: bool,
+    /// A place for each part, in the order of the numbers, with the bytes that arrived.
     parts: Vec<Option<Vec<u8>>>,
     missing: u64,
     /// When it is forgotten. The first part sets this, and the last one that was missing.
@@ -114,10 +123,9 @@ priv fn read_datagram(input: [u8]) -> Datagram fails { Drop } {
     }
     if part == 0 || part > count { fail .BadPart }
     if count > MOST_PARTS { fail .TooManyParts }
-    if flags & COMPRESSED_FLAG != 0 { fail .Compressed }
     if payload.len() > MAX_GND_PAYLOAD { fail .TooLong }
     if count > 1 && payload.len() == 0 { fail .EmptyPart }
-    .Data { sequence: [input[4], input[5]], part, count, wants_ack: flags & WANTS_ACK_FLAG != 0, payload }
+    .Data { sequence: [input[4], input[5]], part, count, compressed: flags & COMPRESSED_FLAG != 0, wants_ack: flags & WANTS_ACK_FLAG != 0, payload }
 }
 
 /// The plain acknowledgement of a part.
@@ -136,14 +144,14 @@ priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
             return Arrival {}
         }
     }
-    let .Data { sequence, part, count, wants_ack, payload } = datagram else {
+    let .Data { sequence, part, count, compressed, wants_ack, payload } = datagram else {
         let .Ack { named, extended, plain } = datagram else { return Arrival {} }
         if extended { r.tally.extended_acks += 1 } else { r.tally.acks += 1 }
         return Arrival { confirms: if plain { .Some(named) } else { .None } }
     }
     r.tally.data += 1
     r.held.retain(|one| now < one.until)
-    let at = match place_for(mut r, now, sequence, count.to_u64()) {
+    let at = match place_for(mut r, now, sequence, count.to_u64(), compressed) {
         .Some(at) => at,
         .None => {
             r.tally.full += 1
@@ -152,7 +160,7 @@ priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
     }
     let index = part.to_u64() - 1
     // An acknowledgement of a conflict would say that the other bytes have arrived.
-    if r.held[at].parts.len() != count.to_u64() {
+    if r.held[at].parts.len() != count.to_u64() || r.held[at].compressed != compressed {
         r.tally.conflicts += 1
         return Arrival {}
     }
@@ -170,6 +178,10 @@ priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
     if r.held[at].missing > 0 { return Arrival { ack } }
     r.held[at].until = now + REMEMBER_MS
     let bytes = joined_parts(r.held[at].parts)
+    if compressed {
+        let .Some(opened) = inflated(mut r.tally, bytes) else { return Arrival { ack } }
+        bytes = move opened
+    }
     if try { g2ctl.frame.read(bytes)? } is .Err(_) {
         r.tally.bad_packets += 1
         return Arrival { ack }
@@ -177,16 +189,28 @@ priv fn arrive(mut r: Receiver, now: u64, input: [u8]) -> Arrival {
     Arrival { packet: .Some(Packet { sequence, bytes }), ack }
 }
 
+/// What is in a compressed packet, if that is exactly one zlib stream within the limit.
+priv fn inflated(mut t: Tally, stream: Vec<u8>) -> Option<Vec<u8>> {
+    t.inflations += 1
+    let bytes = std.compress.deflate.inflate_zlib(stream, std.compress.deflate.Options { max_out: MAX_GND_PACKET }) catch {
+        e => {
+            if e == .OutputTooLarge { t.too_large += 1 } else { t.bad_streams += 1 }
+            return .None
+        },
+    }
+    .Some(bytes)
+}
+
 /// Finds the packet with this sequence, or takes places for a new one of `count` parts.
 /// Nothing is given up early for it.
-priv fn place_for(mut r: Receiver, now: u64, sequence: [u8; 2], count: u64) -> Option<u64> {
+priv fn place_for(mut r: Receiver, now: u64, sequence: [u8; 2], count: u64, compressed: bool) -> Option<u64> {
     if r.held.find_index(|one| one.sequence == sequence) is .Some(at) { return .Some(at) }
     let taken: u64 = 0
     for one in r.held { taken += one.parts.len() }
     if taken + count > MOST_PLACES { return .None }
     let parts: Vec<Option<Vec<u8>>> = Vec.with_capacity(count)
     for _ in 0..count { parts.push(.None) }
-    r.held.push(Held { sequence, parts, missing: count, until: now + REMEMBER_MS })
+    r.held.push(Held { sequence, compressed, parts, missing: count, until: now + REMEMBER_MS })
     .Some(r.held.len() - 1)
 }
 
@@ -215,7 +239,6 @@ priv fn count_drop(mut t: Tally, why: Drop) {
         .BadAck => { t.bad_acks += 1 }
         .TooManyParts => { t.too_many_parts += 1 }
         .EmptyPart => { t.empty_parts += 1 }
-        .Compressed => { t.compressed += 1 }
         .TooLong => { t.too_long += 1 }
     }
 }
