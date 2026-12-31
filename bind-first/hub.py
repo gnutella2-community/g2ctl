@@ -185,7 +185,9 @@ class Peer(loopback.Peer):
 class Run:
     """The leaf of one run, and the listener that it connects to."""
 
-    def __init__(self, leaf_path, listen_port=0, watchdog=WATCHDOG, answers=True):
+    most_waits = MAX_QUIET_WAITS
+
+    def __init__(self, leaf_path, listen_port=0, watchdog=WATCHDOG, answers=True, more_ports=()):
         self.deadline = time.monotonic() + watchdog
         self.listener = socket.socket()
         self.listener.bind((HERE, 0))
@@ -197,7 +199,7 @@ class Run:
         self.output = b""
         pipe = subprocess.PIPE
         self.leaf = subprocess.Popen(
-            [leaf_path, str(self.hub_port), str(listen_port)], stdin=pipe, stdout=pipe, stderr=pipe
+            [leaf_path, *map(str, (self.hub_port, listen_port, *more_ports))], stdin=pipe, stdout=pipe, stderr=pipe
         )
 
     def __enter__(self):
@@ -299,7 +301,7 @@ class Run:
         if self.port:
             expect("port in the report", int(found[1]), self.port)
         expect("report", f"{found[3]} {found[5]}", f"tcp={tcp} udp={udp} connected={connected} pings={pings} pongs=0 others=0 held=0 outcome={outcome}")
-        if int(found[4]) > MAX_QUIET_WAITS:
+        if int(found[4]) > self.most_waits:
             raise Failure(f"the leaf waited {found[4]} times")
         self.exits(code)
         self.no_more_connections()
