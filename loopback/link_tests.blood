@@ -290,13 +290,13 @@ test "stop ends an attempt to connect" {
     std.test.assert_eq("time", ran.seen.now, 100)
 }
 
-// A leaf with a GUID. The packet is written out here, in the form of V1 in the reference,
-// commit 12672e51, tests/neighbour-information.json.
+// A leaf with a GUID. The packet is written out here, as in ../node_information_tests.blood.
 
 const GUID: [u8; 16] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF]
-const LNI: [u8; 25] = [
-    0x54, 0x14, 'L', 'N', 'I',
+const LNI: [u8; 28] = [
+    0x54, 0x17, 'L', 'N', 'I',
     0x48, 0x10, 'G', 'U', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+    0x08, 'F', 'W',
 ]
 
 fn greeted(pongs: u64) -> Vec<u8> {
