@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and nine experiments with their results.
+[Research](docs/research.md) has the two questions, and ten experiments with their results.
 
 ## What works today
 
@@ -19,9 +19,10 @@ g2ctl is a command-line experiment with two aims:
 | Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `packet tree`, which also reads the packets inside it; `--help` and `--version` |
 | Tests only | A [simulated session](docs/research.md#fifth-experiment) of a leaf with a scripted hub: the handshake, pings and pongs, and deadlines. No command uses it |
 | Separate experiment | The same session [over TCP on this computer](docs/research.md#sixth-experiment), with a test hub that the experiment starts. It is another executable, and no command uses it |
+| Separate experiment | A leaf that [opens a TCP and a UDP socket first](docs/research.md#tenth-experiment), on `127.0.0.1` only, and tells a test hub where they are. The hub checks the address with the kernel and reaches both |
 | Observed by hand | The same leaf [with one real hub](docs/research.md#seventh-experiment), Shareaza 2.8.0.0, isolated on one computer. The leaf now answers [every empty ping that this hub sent](docs/research.md#eighth-experiment). The hub closed each session after three minutes, and kept it until the leaf stopped, after five to six, when the leaf sent one `/LNI`, a packet about itself, [with children in it](docs/research.md#ninth-experiment) |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
-| Out of scope for now | Connections to any other program or to another computer, GWebCache, UDP, searches, transfers and any test on a public network |
+| Out of scope for now | Connections to any other program or to another computer, GWebCache, Gnutella2 over UDP, searches, transfers and any test on a public network |
 
 The commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
@@ -58,7 +59,7 @@ Each line is one packet, in the order of the input: its depth, the offset of its
 
 For input that a command does not read, it writes a short error to stderr and exits with code 2. The error names the first problem met, such as text that is not hexadecimal pairs, a packet that is not complete, or something outside the experiment. Exit code 1 means that g2ctl itself failed: it could not rebuild the bytes that it read, or it could not write its answer.
 
-The command line cannot connect to anything, and cannot send or receive a packet. The simulated session passes bytes between the session code and a scripted hub in a test. The [loopback experiment](#run-the-loopback-experiment) does open connections, only on `127.0.0.1` and only to its own test hub. The experiments use synthetic bytes, apart from fifteen isolated sessions with one release of one client. Those say what that release did there, and nothing about other clients or networks. Nothing has been released, and there are no binaries to download.
+The command line cannot connect to anything, and cannot send or receive a packet. The simulated session passes bytes between the session code and a scripted hub in a test. The [loopback and bind-first experiments](#run-the-experiments-on-this-computer) do open connections, only on `127.0.0.1` and only between their own processes. The experiments use synthetic bytes, apart from fifteen isolated sessions with one release of one client. Those say what that release did there, and nothing about other clients or networks. Nothing has been released, and there are no binaries to download.
 
 ## Build and run it
 
@@ -98,17 +99,20 @@ The script runs these steps with the pinned compiler and stops at the first fail
 
 To run a step alone, put `mise exec --` before the `blood` command. A longer run of the generated packets, and how to repeat a failure, are in [Research](docs/research.md#run-it).
 
-## Run the loopback experiment
+## Run the experiments on this computer
 
-This is the only part that opens a connection, so neither `scripts/verify.sh` nor CI runs it. It needs Python 3.9 or later besides the tools above:
+These are the only parts that open a connection, so neither `scripts/verify.sh` nor CI runs them. They need Python 3.9 or later besides the tools above:
 
 ```sh
 scripts/loopback.sh
+scripts/bind-first.sh
 ```
 
-The script builds the experimental leaf in a temporary directory, runs the offline tests of its adapter, and then runs the leaf against [`loopback/hub.py`](loopback/hub.py), a test hub in Python. Both are processes on this computer, connected over TCP on `127.0.0.1` with a port that the system chooses. It takes about 15 seconds, 10 of them for a hub that stays silent. A number after the command changes how often the two main scenarios run, 20 by default.
+**The loopback experiment.** The first script builds the experimental leaf in a temporary directory, runs the offline tests of its adapter, and then runs the leaf against [`loopback/hub.py`](loopback/hub.py), a test hub in Python. Both are processes on this computer, connected over TCP on `127.0.0.1` with a port that the system chooses. It takes about 15 seconds, 10 of them for a hub that stays silent. A number after the command changes how often the two main scenarios run, 20 by default.
 
-The leaf has [its own manifest](loopback/package.blood), with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that this leaf works with this test hub. It shows no interoperability with another client. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
+**The bind-first experiment.** The second script does the same for a leaf that opens a TCP listener and a UDP socket on one port of `127.0.0.1` before it connects, and says so in `Listen-IP` and in its `/LNI`. The test hub, [`bind-first/hub.py`](bind-first/hub.py), compares that with the sockets that the kernel shows, then connects and sends one datagram. It takes about 15 seconds too.
+
+Each leaf has a manifest of its own, [one](loopback/package.blood) and [the other](bind-first/package.blood), with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that this leaf works with these test hubs, on one computer. It shows no interoperability with another client, and not that another computer could reach the leaf. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
 
 ## The maturity of Blood
 
@@ -116,7 +120,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-None is planned. The `/LNI` that the leaf sends is for an experiment and incomplete: it has no node address, because the leaf does not listen. What such a node writes there is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference, which advises a node to bind its sockets first. The other [deferred work](docs/research.md#deferred) is in Research.
+None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, and it takes no Gnutella2 on those sockets. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
 
 ## Related work
 
