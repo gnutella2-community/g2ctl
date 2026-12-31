@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and five experiments with their results.
+[Research](docs/research.md) has the two questions, and six experiments with their results.
 
 ## What works today
 
@@ -18,8 +18,9 @@ g2ctl is a command-line experiment with two aims:
 |---|---|
 | Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `packet tree`, which also reads the packets inside it; `--help` and `--version` |
 | Tests only | A [simulated session](docs/research.md#fifth-experiment) of a leaf with a scripted hub: the handshake, pings and pongs, and deadlines. No command uses it |
+| Separate experiment | The same session [over TCP on this computer](docs/research.md#sixth-experiment), with a test hub that the experiment starts. It is another executable, and no command uses it |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
-| Out of scope for now | Real connections, GWebCache, UDP, searches, transfers and any test on a public network |
+| Out of scope for now | Connections to any other program or computer, GWebCache, UDP, searches, transfers and any test on a public network |
 
 The commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
@@ -56,7 +57,7 @@ Each line is one packet, in the order of the input: its depth, the offset of its
 
 For input that a command does not read, it writes a short error to stderr and exits with code 2. The error names the first problem met, such as text that is not hexadecimal pairs, a packet that is not complete, or something outside the experiment. Exit code 1 means that g2ctl itself failed: it could not rebuild the bytes that it read, or it could not write its answer.
 
-g2ctl cannot connect to anything, and cannot send or receive a packet. The simulated session passes bytes between the session code and a scripted hub in a test. The experiments use synthetic bytes, so no interoperability result follows from them. Nothing has been released, and there are no binaries to download.
+The command line cannot connect to anything, and cannot send or receive a packet. The simulated session passes bytes between the session code and a scripted hub in a test. The [loopback experiment](#run-the-loopback-experiment) does open connections, only on `127.0.0.1` and only to its own test hub. The experiments use synthetic bytes, so no interoperability result follows from them. Nothing has been released, and there are no binaries to download.
 
 ## Build and run it
 
@@ -96,13 +97,25 @@ The script runs these steps with the pinned compiler and stops at the first fail
 
 To run a step alone, put `mise exec --` before the `blood` command. A longer run of the generated packets, and how to repeat a failure, are in [Research](docs/research.md#run-it).
 
+## Run the loopback experiment
+
+This is the only part that opens a connection, so neither `scripts/verify.sh` nor CI runs it. It needs Python 3.9 or later besides the tools above:
+
+```sh
+scripts/loopback.sh
+```
+
+The script builds the experimental leaf in a temporary directory, runs the offline tests of its adapter, and then runs the leaf against [`loopback/hub.py`](loopback/hub.py), a test hub in Python. Both are processes on this computer, connected over TCP on `127.0.0.1` with a port that the system chooses. It takes about 15 seconds, 10 of them for a hub that stays silent. A number after the command changes how often the two main scenarios run, 20 by default.
+
+The leaf has [its own manifest](loopback/package.blood), with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that this leaf works with this test hub. It shows no interoperability with another client.
+
 ## The maturity of Blood
 
 The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26, the pinned version, calls itself early pre-alpha, with no backward compatibility before 1.0. Its [security policy](https://github.com/anomalyco/blood/blob/v0.0.26/.github/SECURITY.md) says that the ownership checker still accepts some unsafe programs and that its cryptography and TLS are unaudited. g2ctl uses neither, and makes no promise of memory safety, interoperability or stability.
 
 ## Next milestone
 
-Choose and plan the sixth experiment. The candidate is a [real transport](docs/research.md#before-a-real-transport) for the session, on a loopback connection first. The [deferred work](docs/research.md#deferred) lists the others.
+Decide whether the leaf should meet a program that this project did not write, on an isolated computer. That needs the maintainer's agreement and a plan of its own. [What it would need](docs/research.md#before-another-program) is in Research, with the other [deferred work](docs/research.md#deferred).
 
 ## Related work
 

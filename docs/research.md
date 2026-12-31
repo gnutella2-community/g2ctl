@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Five experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4) and the [simulated session](#fifth-experiment) (M5). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
+**Status.** Six experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5) and the [session over TCP on one computer](#sixth-experiment) (M6a). Their results are synthetic only. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -515,7 +515,7 @@ BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test session_tests.blood -k P9 --eng
 
 These hold for version 0.0.26:
 
-- `blood lint` reports a public function that only tests use, and has no exception for one place. The functions of the session are therefore private to their namespace, where the tests can still call them. A real transport will need some of them public.
+- `blood lint` reports a public function that only tests use, and has no exception for one place. The functions of the session are therefore private to their namespace, where the tests can still call them. The adapter of the sixth experiment is in the same namespace, so they stayed private.
 - `is` binds tighter than `try`, so `if try f() is .Err(e)` needs parentheses. The message was about an unbound name.
 - A list of three borrowed texts, built only to loop over them, was refused as a move. Three calls replaced the loop.
 - No confirmed compiler defect was found.
@@ -524,13 +524,150 @@ These hold for version 0.0.26:
 
 ### Before a real transport
 
-A TCP adapter would be the sixth experiment, and needs the maintainer's agreement because it widens `caps`. It has to:
+The [sixth experiment](#sixth-experiment) did what this list asked for. A TCP adapter has to:
 
 - open the connection, and turn non-blocking reads and writes, errors and the end of the input into events, in the order above;
 - give each read, write and tick the time of a monotonic clock, and wake up at the session's `deadline`;
 - stop asking for input when `receive` takes nothing, so that a full session does not make it spin;
 - start on a loopback connection to a test hub, before any other program;
 - decide what an idle session does, whether to send a refusal in the third block, and how to treat a hub that sends packets early.
+
+## Sixth experiment
+
+**Question.** Can the session of the fifth experiment run on a real non-blocking TCP socket with Blood 0.0.26, and keep its bytes, the order of its events, its deadlines and its limits, while the command line gets no access to the network?
+
+Two processes on one computer take part: a leaf in Blood and a test hub in Python. The maintainer agreed to this for `127.0.0.1` only.
+
+### Source (M6a)
+
+The reference is still at commit `12672e51edcd63ae82279a0f7b58e2b990bb383e`, looked up on 2026-12-31. The pages on [opening a connection](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/tcp-connection.md), [framing](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/specifications/framing.md) and [Run 1](https://github.com/gnutella2-community/gnutella2-spec/blob/12672e51edcd63ae82279a0f7b58e2b990bb383e/tests/run-1.md) are those of the fifth experiment. The forms of the ping and the pong are those of Run 1. The blocks of the handshake are synthetic.
+
+### Isolation
+
+| | Command line | Loopback leaf |
+|---|---|---|
+| Manifest | [`package.blood`](../package.blood) | [`loopback/package.blood`](../loopback/package.blood) |
+| Capabilities | `.Env`, `.Stdio` | `.Env`, `.Stdio`, `.Net`, `.Clock` |
+| Built by | `blood build`, CI | [`scripts/loopback.sh`](../scripts/loopback.sh) only |
+
+`.Env` gives the leaf its one argument, the port. Without `.Net` or `.Clock`, `blood check` refuses its `main` with `service_wiring`, for example "cannot provide `std.sys.Poll`: package does not declare capability `.Net`".
+
+**The compiler does not limit the leaf to this computer.** `.Net` allows any address. The code does the rest: the address is a constant, [`link.blood`](../loopback/link.blood) has no other, and the only argument is a port number. There is no host name to give.
+
+**One copy of the session.** A package reads one directory, and Blood 0.0.26 refuses a symbolic link in it. The script therefore copies the four shared sources and the manifest to a temporary directory for each build. The repository has them once.
+
+### Design (M6a)
+
+| Service of Blood | Use |
+|---|---|
+| `std.sys.Net.connect_start`, `connect_finish` | Start a connection without waiting, then ask how it went |
+| `std.sys.Net.send_vectored2`, `recv_upto` | One write and one read, each with the count of bytes. Nothing ready is the error `WouldBlock` |
+| `std.sys.Poll` | Wait until the socket can be read or written, with a limit in nanoseconds (`epoll` on Linux) |
+| `std.sys.Clock.now` | Monotonic clock |
+
+`Net.send` is not used: on a socket that does not wait, it can send a part and fail without the count.
+
+One turn of the adapter is one wait and what it found, reported in the order of the [fifth experiment](#rules). After each event the session steps until it waits or ends.
+
+- **Connection.** It has 4000 ms. `connect_finish` is asked only when the socket can be written, because before that it finds no error. The session starts after its answer.
+- **Waiting.** The limit is the session's deadline, less the time that has passed. With no deadline there is no limit. The adapter asks for readiness to write only with bytes pending, and to read only while it holds no bytes.
+- **Reading.** One read takes at most 8192 bytes, all that a session can use. The adapter holds what the session refuses, offers it again after each write, and reads nothing more until it is gone.
+- **Errors.** `WouldBlock` and an interruption change nothing. A write that takes nothing without an error counts as an error, because it could repeat forever. After a failed write, the adapter first reads what had arrived. That no more bytes come then says nothing about the hub, so the session gets an error and not the end of the input.
+- **Stop.** The leaf stops when its standard input has data or ends. The hub uses this, and a leaf whose hub dies does not stay behind.
+- **Closing.** Blood does not compile a path on which the socket is not closed, or is closed twice. The queue has no such check, so a test counts both.
+
+**Decisions left open by the fifth experiment.**
+
+| Case | Choice |
+|---|---|
+| A quiet active session | No deadline. The hub ends a scenario after 30 s, which is a failure of the test and not a rule |
+| The leaf refuses the answer | It closes and sends no third block. The reference allows a refusal there, and this leaf does not send one |
+| Packets before the confirmation is out | Refused as early data, by the order that the leaf sees. TCP does not tell when the hub sent them |
+
+### Results (M6a)
+
+The answer is yes, for this hub and the cases below.
+
+**Over TCP.** The hub is [`loopback/hub.py`](../loopback/hub.py). It has its own literals and compares every byte that it gets, the report of the leaf and its exit code.
+
+| Scenario | Runs | Result |
+|---|---|---|
+| Right after the confirmation, five pings in one write and the end of the hub's side | 20 of 20 | One activation, exactly 15 bytes `08 50 4F` five times, then the end. Nothing left over |
+| Five pings, each byte in a write of its own | 20 of 20 | The same. The leaf waited between 15 and 30 times, so the bytes did arrive in different groups |
+| 5000 pings in one write | 1 | 15,000 bytes, then the end |
+| Code 503, and an answer without Gnutella2 | 1 each | No third block, and the reason in the report |
+| The answer ends after 100 bytes | 1 | `CutShort` with 100 bytes unread |
+| A ping, three bytes of another one, then the end | 1 | One pong, then `CutShort` with 3 bytes unread |
+| A quiet session is stopped | 1 | `Cancelled` |
+| The hub resets a quiet connection | 1 | `Failed` |
+| Nobody listens on the port, which the hub holds | 1 | No session, `Connection refused` |
+| The hub says nothing | 1 | `TimedOut` after 10.01 s and three waits. 9.9 to 11.0 s is accepted: the leaf starts to count a little before the hub has the whole request, and the computer can be busy |
+
+**With a scripted socket.** The 29 tests in [`link_tests.blood`](../loopback/link_tests.blood) run the same adapter with other services in place of the socket, the queue and the clock. They open no connection and wait for no real time. They force what the runs above did not show:
+
+- writes of one byte, writes that block, a write that takes nothing, an interrupted read;
+- a hub that does not read: the session keeps 8192 bytes and 170 pongs, the adapter holds 7512 bytes, and the rest stays in the socket. With 5000 pings, all pongs go out when the hub reads again;
+- the last byte of the confirmation and the first ping in one wait, and the same case with that byte missing, which is early data;
+- a quiet minute, then a ping in two parts, with its deadline one millisecond before, at and after;
+- waits that end early, a clock that is late, stop together with other events, and a connection that never opens.
+
+A wait that nothing can end fails there at once. An adapter that spins fails after a fixed number of waits, or in the tests that count them.
+
+**A separate try, not in the script.** A leaf with a silent hub was suspended and continued five times in the first four seconds. Five waits ended early, and it still gave up after 10.01 s.
+
+**A defect that the first tests did not show.** After a failed write, the adapter took the end of the reads for the end of the input. A reset in the middle of a packet was then reported as a cut packet. The scripted socket hid this, because it gave its error to every operation, and Linux gives it to one. A review found the difference. The script now does as Linux does, and a test has the case.
+
+**Memory.** The adapter holds at most 8192 bytes, besides the 8192 and 512 of the session. In a run with five pings, both and Blood's queue asked for 25,912 bytes in 15 allocations. 5000 pings add one allocation each, the pong that `encode` returns.
+
+**Deliberate defects.** Twelve were chosen before any was run, each alone in a temporary copy that compiled. Over TCP, the two scenarios with five pings ran three times each. The table is from a second run, after the correction above. Its only difference is one more failing test in the first row:
+
+| Defect in the adapter | Scripted tests that fail | Over TCP |
+|---|---|---|
+| No step after a write | 3 | 5000 pings |
+| The refused rest of a read is lost | 2 | 5000 pings |
+| A wait without a deadline | 6 | Silent hub, only by the limit of 30 s |
+| Readiness to write always asked for | 9 | Silent hub and stop, by the number of waits |
+| A partial write counts as whole | 4 | Passes |
+| Reading goes on while bytes are held | 3 | Passes |
+| Any wake-up means connected | 1 | Passes |
+| A failed write hides what had arrived | 1 | Passes |
+| The time left is not computed again | 2 | Passes |
+| Stop waits for other events | 1 | Passes |
+| Reads of half the size | 4 | Passes |
+| `WouldBlock` is an error | 1 | Passes |
+
+The real socket finds four. The other eight need an event that this connection did not give, such as a partial write or a wait that ends early, or change nothing that the hub can see. The five pings alone find neither of the first two: the ping came in a later wait than the end of the confirmation.
+
+### Run it (M6a)
+
+```sh
+scripts/loopback.sh
+```
+
+Python 3 needs only its standard library. The script stops at the first step that fails, and the hub ends the leaf also after a failed comparison.
+
+### What Blood was like to use for M6a
+
+These hold for version 0.0.26:
+
+- Every service that this needed was in the standard library, without `ffi`. The documentation of each operation says what it does on a socket that does not wait.
+- Tests can replace `Net`, `Poll` and `Clock`, so the scripted tests run the adapter itself and not a copy with hooks. The replacement had to keep its state behind a `Mutex`, and to write out every operation of `Net` without a default.
+- The socket is a linear value. Forgetting to close it does not compile.
+- A capability covers a whole service. There is none for one address or for this computer only.
+- The text that `Show` gives for an enum has its type in front, `Reason.Closed`. The first run of the hub expected `Closed`, and failed on that text alone.
+- No confirmed compiler defect was found.
+
+### Limits (M6a)
+
+- The hub and the leaf come from one author and one reading of the reference. This is no evidence of interoperability.
+- One computer, Linux x86-64 under WSL2. Loopback loses nothing and is fast, so a slow or full connection was only forced, never seen.
+- If the program was stopped for a while, one wait can find room to write and the rest of a late packet together. The write comes first, with the late time, and the session ends for that packet. This is the order of the fifth experiment, and a test has the case.
+- A leaf that closes while the hub still sends can make the system reset the connection, and pongs that the hub has not read can then be lost. The leaf does not wait for the hub to end.
+- CI does not run any of this, not even the scripted tests.
+
+### Before another program
+
+A run with a program that this project did not write needs the maintainer's agreement, an isolated computer, a way to give the leaf other header values than the invented ones, and a decision on compression, which such a hub may expect. A refusal in the third block and a limit for a quiet session are open too.
 
 ## Three kinds of evidence
 
@@ -546,4 +683,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-The meaning of any packet other than the empty ping and pong, a real connection, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.
+The meaning of any packet other than the empty ping and pong, a connection to any other program, the handshake of a hub, compression, GWebCache, UDP, searches, transfers and tests on a public network. Each needs a plan of its own.

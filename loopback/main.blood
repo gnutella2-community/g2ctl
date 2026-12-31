@@ -1,0 +1,40 @@
+/// The executable of the loopback experiment. It is not part of the command line of
+/// g2ctl.
+namespace g2ctl.loopback
+
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-loopback PORT\n\nRuns one Gnutella2 leaf session with the test hub that listens on 127.0.0.1:PORT.\nUse it only through scripts/loopback.sh. Input on stdin, or its end, stops the leaf.\n"
+
+/// Invented, with documentation addresses, as in the simulated session.
+priv fn identity() -> g2ctl.session.Identity {
+    g2ctl.session.Identity { listen_ip: "192.0.2.1:6346", remote_ip: "198.51.100.2", user_agent: "ExampleLeaf 1.0" }
+}
+
+const STDIN: i32 = 0
+
+/// Reads a port number: digits only, and not zero.
+pub fn parse_port(text: str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 5 {
+        return .None
+    }
+    let port: u64 = 0
+    let bytes: [u8] = text
+    for byte in bytes {
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        port = port * 10 + (byte - '0').to_u64()
+    }
+    if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity } {
+    let args = std.os.args()
+    let port: Option<u16> = if args.len() == 1 { parse_port(args[0]) } else { .None }
+    let .Some(port) = port else {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let report = g2ctl.session.run(port, STDIN, identity())?
+    std.sys.Stdio.write_out("connected=${report.connected} pings=${report.pings} pongs=${report.pongs} others=${report.others} held=${report.held} waits=${report.waits} outcome=${report.outcome}\n")?
+    if report.outcome is .Over { end } && end.reason == .Closed { 0 } else { 1 }
+}

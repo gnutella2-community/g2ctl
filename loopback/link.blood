@@ -1,0 +1,250 @@
+/// Runs one leaf session over a TCP connection to a test hub on this computer.
+///
+/// The session decides everything about Gnutella2 and time limits. This file only
+/// turns what the socket, the clock and the stop signal do into its events, in the
+/// order that docs/research.md gives: stop, bytes written, bytes read, end of the
+/// input, error, time.
+namespace g2ctl.session
+
+/// The time for the connection to open, in milliseconds.
+const CONNECT_MS: u64 = 4000
+
+/// The most bytes read at once. A session never takes more, so one read has all that
+/// it can use.
+const READ_BYTES: u64 = MAX_PACKET_BYTES
+
+const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+const STOP: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// How the attempt ended.
+@derive(Copy, Eq, Show) pub enum Outcome {
+    /// The connection did not open, for this reason.
+    NotConnected { reason: std.sys.IoKind },
+    ConnectTimedOut,
+    /// The stop signal came before the connection was open.
+    ConnectCancelled,
+    Over { end: End },
+}
+
+/// What happened, in counts.
+@derive(Eq, Show) pub struct Report {
+    pub outcome: Outcome,
+    /// How often the session became active.
+    pub connected: u64,
+    pub pings: u64,
+    pub pongs: u64,
+    pub others: u64,
+    /// The bytes that this adapter read and the session never took.
+    pub held: u64,
+    /// How often the adapter waited for an event.
+    pub waits: u64,
+}
+
+struct Link {
+    session: Session,
+    /// The bytes that arrived and the session has not taken. Nothing more is read
+    /// until it is empty.
+    chunk: std.bytes.Bytes,
+    /// The other end sends nothing more.
+    input_ended: bool,
+    report: Report,
+}
+
+/// What a wait found. With all of them false, only time has passed.
+@derive(Copy) struct Ready { stop: bool, readable: bool, writable: bool }
+
+struct Waiter {
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    /// The clock at the start. Times in milliseconds count from here.
+    start: u64,
+    waits: u64,
+}
+
+/// Opens a connection to 127.0.0.1 and runs one session on it to its end. No other
+/// address is possible here. The session stops when the descriptor `stop` can be
+/// read, or its other end closes.
+pub fn run(port: u16, stop: i32, identity: Identity) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity } {
+    let first = request(identity)?
+    let report = Report { outcome: .ConnectTimedOut, connected: 0, pings: 0, pongs: 0, others: 0, held: 0, waits: 0 }
+    let w = Waiter { poller: std.sys.Poll.open()?, events: Vec.with_capacity(2), start: std.sys.Clock.now(), waits: 0 }
+    defer { let _ = try std.sys.Poll.close(mut w.poller) }
+    std.sys.Poll.register(mut w.poller, stop, STOP, std.sys.Interest.of(.Readable))?
+
+    let address = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = match try std.sys.Net.connect_start(address) {
+        .Ok(.Connected { fd }) => move fd,
+        .Ok(.InProgress { fd }) => move fd,
+        .Err(e) => {
+            report.outcome = .NotConnected { reason: e.kind }
+            return report
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.register_fd(mut w.poller, fd.borrow(), SOCKET, std.sys.Interest.of(.Writable))?
+
+    let refused = finish_connect(mut w, fd)?
+    report.waits = w.waits
+    if refused is .Some(outcome) {
+        report.outcome = outcome
+        return report
+    }
+    let link = Link {
+        session: open(first, now_ms(w)),
+        chunk: std.bytes.Bytes.with_capacity(READ_BYTES),
+        input_ended: false,
+        report,
+    }
+    let interest = std.sys.Interest.of(.Writable)
+    loop {
+        let wanted = wants(link)
+        if wanted != interest {
+            std.sys.Poll.modify_fd(mut w.poller, fd.borrow(), SOCKET, wanted)?
+            interest = wanted
+        }
+        let ready = wait_until(mut w, deadline(link.session))?
+        if turn(mut link, w, fd, ready) is .Some(end) {
+            link.report.outcome = .Over { end }
+            link.report.held = link.chunk.len()
+            link.report.waits = w.waits
+            return link.report.clone()
+        }
+    }
+}
+
+/// Waits until the connection is open. Returns why it is not.
+priv fn finish_connect(mut w: Waiter, fd: std.os.Fd) -> Option<Outcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let ready = wait_until(mut w, .Some(CONNECT_MS))?
+        if ready.stop {
+            return .Some(.ConnectCancelled)
+        }
+        // Before the socket is writable, `connect_finish` finds no error and would
+        // take a connection in progress for an open one.
+        if ready.writable {
+            return match try std.sys.Net.connect_finish(fd) {
+                .Ok(_) => .None,
+                .Err(e) => .Some(.NotConnected { reason: e.kind }),
+            }
+        }
+        if now_ms(w) >= CONNECT_MS {
+            return .Some(.ConnectTimedOut)
+        }
+    }
+}
+
+/// What to wait for. A session that goes on wants one of the two, always: with
+/// nothing to write it takes all that arrives.
+priv fn wants(link: Link) -> std.sys.Interest {
+    let interest = std.sys.Interest.empty()
+    if !link.input_ended && link.chunk.len() == 0 {
+        interest = interest.with(.Readable)
+    }
+    if pending(link.session).len() > 0 {
+        interest = interest.with(.Writable)
+    }
+    interest
+}
+
+/// Waits for an event, or until this time. The wait can also end early with nothing.
+priv fn wait_until(mut w: Waiter, at_ms: Option<u64>) -> Ready needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let timeout: Option<u64> = if at_ms is .Some(at) {
+        .Some((w.start + at * 1000000).saturating_sub(std.sys.Clock.now()))
+    } else {
+        .None
+    }
+    w.waits += 1
+    let _ = std.sys.Poll.wait(mut w.poller, mut w.events, timeout)?
+    let ready = Ready { stop: false, readable: false, writable: false }
+    for event in w.events {
+        if event.token == STOP {
+            ready.stop = true
+        } else {
+            ready.readable = ready.readable || event.readable
+            ready.writable = ready.writable || event.writable
+        }
+    }
+    ready
+}
+
+priv fn now_ms(w: Waiter) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - w.start) / 1000000
+}
+
+/// Reports to the session all that one wait found. Returns its end, if it is over.
+priv fn turn(mut link: Link, w: Waiter, fd: std.os.Fd, ready: Ready) -> Option<End> needs { std.sys.Net, std.sys.Clock } {
+    if ready.stop {
+        cancel(mut link.session)
+        return settle(mut link)
+    }
+    let broken = false
+    if ready.writable && pending(link.session).len() > 0 {
+        match try std.sys.Net.send_vectored2(fd, pending(link.session), "") {
+            // A socket that takes nothing and does not say why would be asked forever.
+            .Ok(0) => { broken = true }
+            .Ok(count) => {
+                wrote(mut link.session, now_ms(w), count)
+                if settle(mut link) is .Some(end) { return .Some(end) }
+                if offer(mut link, now_ms(w)) is .Some(end) { return .Some(end) }
+            }
+            .Err(e) => { broken = !is_temporary(e.kind) }
+        }
+    }
+    // After a failed write, what had arrived before is read first.
+    let reading = ready.readable || broken
+    while reading && !link.input_ended && link.chunk.len() == 0 {
+        match try std.sys.Net.recv_upto(fd, mut link.chunk, READ_BYTES) {
+            // On a broken connection this says only that nothing is left.
+            .Ok(0) if broken => break,
+            .Ok(0) => {
+                link.input_ended = true
+                peer_closed(mut link.session)
+                if settle(mut link) is .Some(end) { return .Some(end) }
+            }
+            .Ok(_) => if offer(mut link, now_ms(w)) is .Some(end) { return .Some(end) },
+            .Err(e) => {
+                reading = false
+                broken = broken || !is_temporary(e.kind)
+            }
+        }
+        reading = reading && broken
+    }
+    if broken {
+        transport_failed(mut link.session)
+    } else {
+        tick(mut link.session, now_ms(w))
+    }
+    settle(mut link)
+}
+
+/// The operation did nothing, and a later one can succeed.
+priv fn is_temporary(kind: std.sys.IoKind) -> bool {
+    kind == .WouldBlock || kind == .Other { code: std.os.EINTR }
+}
+
+/// Gives the session the bytes that it did not take yet, as long as it takes some.
+priv fn offer(mut link: Link, now: u64) -> Option<End> {
+    while link.chunk.len() > 0 {
+        let taken = receive(mut link.session, now, link.chunk)
+        if taken == 0 {
+            break
+        }
+        link.chunk.consume(taken)
+        if settle(mut link) is .Some(end) { return .Some(end) }
+    }
+    .None
+}
+
+/// Lets the session go on until it waits, and counts what it says.
+priv fn settle(mut link: Link) -> Option<End> {
+    loop {
+        match step(mut link.session) {
+            .Waiting => return .None,
+            .Connected => { link.report.connected += 1 }
+            .Read { packet: .Ping } => { link.report.pings += 1 }
+            .Read { packet: .Pong } => { link.report.pongs += 1 }
+            .Read { packet: .Other } => { link.report.others += 1 }
+            .Ended { end } => return .Some(end),
+        }
+    }
+}

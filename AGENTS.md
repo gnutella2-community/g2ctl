@@ -18,13 +18,14 @@ mise install --locked github:anomalyco/blood
 scripts/verify.sh
 ```
 
-Run it before every commit. `blood test` alone is not enough: with Blood 0.0.26 it passes while `main` does not compile. When you add an option or change an exit code, change `main_tests.blood` and `scripts/smoke.sh` too.
+Run it before every commit. After a change to `session.blood`, `handshake.blood`, `frame.blood`, `packet.blood` or `loopback/`, run `scripts/loopback.sh` too: CI does not. `blood test` alone is not enough: with Blood 0.0.26 it passes while `main` does not compile. When you add an option or change an exit code, change `main_tests.blood` and `scripts/smoke.sh` too.
 
 Changes reach `main` through a pull request, never a direct push. `.repository-policy.yaml` declares this.
 
 ## Limits
 
 - **Offline.** No code, test or script here contacts a G2 peer, hub or web cache. `caps` in `package.blood` enforces this for what `main` can reach: do not widen it, and do not add `ffi`, without the maintainer's agreement.
+- **One exception, on this computer only.** `scripts/loopback.sh` opens TCP connections on `127.0.0.1` between two processes that it starts itself. Its leaf has its own manifest, `loopback/package.blood`. Do not give it another address, a host name or another protocol, do not point it at another program, and do not call it from `scripts/verify.sh` or CI, without the maintainer's agreement.
 - **Synthetic data only.** No real captures, addresses or identifiers of peers, and no secrets.
 - **No placeholders.** Do not add a command, module or dependency before it does something.
 - **Alpha status.** Keep it in the README, `--help`, `--version` and `SECURITY.md`.
