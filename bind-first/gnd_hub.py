@@ -6,7 +6,8 @@ usage: python3 -I bind-first/gnd_hub.py LEAF [RUNS]
 It starts the leaf of the bind-first experiment with a third port, that of a UDP socket
 which this program has open. While the TCP session runs, it sends Gnutella2 datagrams from
 that socket to the port that the leaf declared and that the kernel shows. It checks each
-acknowledgement byte by byte, with the address that it came from.
+acknowledgement byte by byte, with the address that it came from. Some packets go in parts,
+and this program decides the order of the parts and which are left out.
 
 An acknowledgement does not show how often a packet was handed on. The leaf's consumer
 writes down each packet that it gets, and the list is compared with what was sent.
@@ -38,11 +39,16 @@ V2 = bytes.fromhex("47 4E 44 02 00 02 01 01 40 02 41 01 02")
 V3 = bytes.fromhex("47 4E 44 00 00 02 01 00")
 UNEVEN = bytes.fromhex("47 4E 44 02 12 A7 01 01 40 02 41 01 02")
 UNEVEN_ACK = bytes.fromhex("47 4E 44 00 12 A7 01 00")
+# The packet /A as three parts of the sequence 12 A7.
+PART_1 = bytes.fromhex("47 4E 44 02 12 A7 01 03 40")
+PART_2 = bytes.fromhex("47 4E 44 02 12 A7 02 03 02 41")
+PART_3 = bytes.fromhex("47 4E 44 02 12 A7 03 03 01 02")
+A_PARTS = (PACKET[:1], PACKET[1:3], PACKET[3:])
 # How long to wait for an acknowledgement, in seconds. It is no time limit of the protocol.
 ACK_WAIT = 5.0
 REPORT = re.compile(
     r"(.*) consumed=(\d+)((?: [0-9a-f]{4}:[0-9a-f]*)*) strangers=(\d+) acks_sent=(\d+)"
-    r" acks_failed=(\d+) failed=Option\.None tally=Tally \{ (.*) \}\n"
+    r" acks_failed=(\d+) unfinished=(\d+) failed=Option\.None tally=Tally \{ (.*) \}\n"
 )
 
 
@@ -50,8 +56,13 @@ def gnd(sequence, payload=PACKET, flags=2, part=1, count=1):
     return b"GND" + bytes([flags]) + sequence.to_bytes(2, "big") + bytes([part, count]) + payload
 
 
-def ack(sequence):
-    return b"GND\x00" + sequence.to_bytes(2, "big") + b"\x01\x00"
+def ack(sequence, part=1):
+    return b"GND\x00" + sequence.to_bytes(2, "big") + bytes([part, 0])
+
+
+def divided(sequence, *payloads):
+    """The datagrams of one packet, by the number of the part. Each asks for an answer."""
+    return {part: gnd(sequence, payload, part=part, count=len(payloads)) for part, payload in enumerate(payloads, 1)}
 
 
 def packet_of(size):
@@ -109,8 +120,8 @@ class Run(hub.Run):
             raise Failure(f"report: {text!r}")
         self.consumed = [(int(one[:4], 16), bytes.fromhex(one[5:])) for one in found[3].split()]
         expect("packets that the consumer counted", int(found[2]), len(self.consumed))
-        self.tally = {name: int(count) for name, count in (pair.split(": ") for pair in found[7].split(", "))}
-        self.tally.update(strangers=int(found[4]), acks_sent=int(found[5]), acks_failed=int(found[6]))
+        self.tally = {name: int(count) for name, count in (pair.split(": ") for pair in found[8].split(", "))}
+        self.tally.update(strangers=int(found[4]), acks_sent=int(found[5]), acks_failed=int(found[6]), unfinished=int(found[7]))
         self.tally = {name: count for name, count in self.tally.items() if count}
         return found[1] + "\n"
 
@@ -192,7 +203,8 @@ def outside(leaf_path):
         ("no_tag", b"GNE" + V2[3:]),
         ("unknown_flags", gnd(9, flags=6)), ("unknown_flags", gnd(9, flags=10)),
         ("bad_parts", gnd(9, part=0)), ("bad_parts", gnd(9, part=2)),
-        ("fragments", gnd(9, part=1, count=2)), ("fragments", gnd(9, part=2, count=2)),
+        ("too_many_parts", gnd(9, part=1, count=17)), ("too_many_parts", gnd(9, part=17, count=17)),
+        ("empty_parts", gnd(9, b"", part=1, count=2)),
         ("compressed", gnd(9, zlib.compress(PACKET), flags=3)),
         ("extended_acks", gnd(9, b"", flags=0x10, count=0)),
         ("extended_acks", gnd(9, b"\x48\x00PI", flags=0x20, count=0)),
@@ -288,14 +300,126 @@ def cancelled(leaf_path):
     return "both sockets closed"
 
 
+def out_of_order(leaf_path):
+    """The case that the parts are about: 3, 1, 3 again, 2, 2 again. The answer to each is
+    read before the next is sent, with a ping while part 2 is missing and one after it."""
+    with Run(leaf_path) as run:
+        run.active()
+        for datagram, part in ((PART_3, 3), (PART_1, 1), (PART_3, 3)):
+            run.send(datagram)
+            run.acked(ack(0x12A7, part))
+        run.ping(PING)
+        for _ in range(2):
+            run.send(PART_2)
+            run.acked(ack(0x12A7, 2))
+        run.ping(PING)
+        run.finish(2)
+        run.check([(0x12A7, PACKET)], data=5, copies=2, acks_sent=5)
+    return "five acknowledgements, one packet at the consumer"
+
+
+def interleaved(leaf_path):
+    """Two packets between each other, with the same numbers. The second one ends first."""
+    other = bytes.fromhex("40 02 42 03 04")
+    a, b = divided(0x0102, *A_PARTS), divided(0x0201, other[:1], other[1:3], other[3:])
+    with Run(leaf_path) as run:
+        run.active()
+        for name, part in (("a", 2), ("b", 2), ("b", 1), ("a", 3), ("b", 3)):
+            run.send((a if name == "a" else b)[part])
+            run.acked(ack(0x0102 if name == "a" else 0x0201, part))
+        run.ping(PING)
+        run.send(a[1])
+        run.acked(ack(0x0102, 1))
+        run.ping(PING)
+        run.finish(2)
+        run.check([(0x0201, other), (0x0102, PACKET)], data=6, acks_sent=6)
+    return "two packets, each with its own bytes"
+
+
+def not_completed(leaf_path):
+    """This hub never sends part 2. A stranger does, and so does the sender with other bytes
+    for part 1 and with another count. None of them ends the packet."""
+    with Run(leaf_path) as run:
+        run.active()
+        run.send(PART_1)
+        run.acked(ack(0x12A7, 1))
+        run.send(PART_3)
+        run.acked(ack(0x12A7, 3))
+        run.send(PART_2, run.stranger)
+        run.send(gnd(0x12A7, b"\x41", part=1, count=3))
+        run.send(gnd(0x12A7, PACKET[1:3], part=2, count=4))
+        run.send(PART_1)
+        run.acked(ack(0x12A7, 1))
+        run.ping(PING)
+        run.finish(1)
+        run.check([], data=5, copies=1, conflicts=2, strangers=1, acks_sent=3, unfinished=1)
+    return "nothing at the consumer, no answer to the stranger or to a conflict"
+
+
+def conflict_first(leaf_path):
+    """Other bytes for a part that is there, and then the right ones for the missing parts."""
+    with Run(leaf_path) as run:
+        run.active()
+        run.send(PART_3)
+        run.acked(ack(0x12A7, 3))
+        run.send(gnd(0x12A7, b"\x01\x03", part=3, count=3))
+        for datagram, part in ((PART_1, 1), (PART_2, 2)):
+            run.send(datagram)
+            run.acked(ack(0x12A7, part))
+        run.ping(PING)
+        run.finish(1)
+        run.check([(0x12A7, PACKET)], data=4, conflicts=1, acks_sent=3)
+    return "the first bytes stay, and the packet ends"
+
+
+def all_places(leaf_path):
+    """Four packets of 16 parts of 476 bytes take all places. A fifth packet finds none, and
+    the first can still be finished."""
+    largest = packet_of(7616)
+    parts = [largest[at:at + 476] for at in range(0, 7616, 476)]
+    with Run(leaf_path) as run:
+        run.most_waits = 200
+        run.active()
+        for number in range(4):
+            run.send(divided(0x0800 + number, *parts)[16])
+            run.acked(ack(0x0800 + number, 16))
+        run.send(gnd(0x0900))
+        run.ping(PING)
+        for part in range(1, 16):
+            run.send(divided(0x0800, *parts)[part])
+            run.acked(ack(0x0800, part))
+        run.send(gnd(0x0900))
+        run.send(divided(0x0800, *parts)[1])
+        run.acked(ack(0x0800, 1))
+        run.ping(PING)
+        run.finish(2)
+        run.check([(0x0800, largest)], data=22, full=2, copies=1, acks_sent=20, unfinished=3)
+    return "7616 bytes in 16 parts, no answer to a fifth packet"
+
+
+def cancelled_between(leaf_path):
+    """Stops the leaf while part 2 is missing."""
+    with Run(leaf_path) as run:
+        peer = run.active()
+        run.send(PART_1)
+        run.acked(ack(0x12A7, 1))
+        run.stop()
+        expect("bytes after the /LNI", peer.rest(), b"")
+        run.over("nothing", "nothing", 0, hub.loopback.over("Cancelled"), 1, 1)
+        run.nothing_more()
+        run.check([], data=1, acks_sent=1, unfinished=1)
+    return "both sockets closed, nothing at the consumer"
+
+
 def self_test():
     """Checks the bytes of this file against each other, and the reader of the report."""
     expect("V2", gnd(2), V2)
     expect("V1", gnd(1, flags=0), V1)
     expect("V3", ack(2), V3)
     expect("uneven", (gnd(0x12A7), ack(0x12A7)), (UNEVEN, UNEVEN_ACK))
+    expect("parts", [divided(0x12A7, *A_PARTS)[part] for part in (1, 2, 3)], [PART_1, PART_2, PART_3])
     expect("largest", (len(gnd(1, packet_of(476))), packet_of(476)[:4]), (484, b"\x80\xD8\x01A"))
-    line = "port=1 outcome=x consumed=2 0001:4002410102 12a7:40 strangers=0 acks_sent=1 acks_failed=0 failed=Option.None tally=Tally { data: 2, copies: 0 }\n"
+    line = "port=1 outcome=x consumed=2 0001:4002410102 12a7:40 strangers=0 acks_sent=1 acks_failed=0 unfinished=0 failed=Option.None tally=Tally { data: 2, copies: 0 }\n"
     expect("report", REPORT.fullmatch(line).groups()[1:3], ("2", " 0001:4002410102 12a7:40"))
     expect("a failed socket", REPORT.fullmatch(line.replace("Option.None", "Option.Some")), None)
     print("bind-first/gnd_hub.py: self-test passed")
@@ -312,7 +436,11 @@ def main():
     good = sum(hub.attempt(full, leaf_path, number) is not None for number in range(runs))
     print(f"full path: {good} of {runs} passed")
     failures = runs - good
-    for scenario in (lost_ack, outside, sizes, bad_packets, reused, saturated, cancelled):
+    scenarios = (
+        lost_ack, outside, sizes, bad_packets, reused, saturated, cancelled,
+        out_of_order, interleaved, not_completed, conflict_first, all_places, cancelled_between,
+    )
+    for scenario in scenarios:
         note = hub.attempt(scenario, leaf_path)
         failures += note is None
         if note is not None:

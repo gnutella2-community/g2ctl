@@ -6,8 +6,10 @@
 /// single datagram and answers nothing.
 namespace g2ctl.session
 
-/// The most packets that the consumer keeps. It counts the others.
+/// The most packets and bytes that the consumer keeps. It counts every packet, and keeps
+/// each one that still fits.
 const MOST_KEPT: u64 = 64
+const MOST_KEPT_BYTES: u64 = 30464
 
 /// Stands where a reader of packets would be, and writes down what it is given.
 @derive(Eq, Show) pub struct Consumer { pub count: u64 = 0, pub kept: Vec<Packet> = [] }
@@ -27,10 +29,10 @@ pub struct Mail {
 }
 
 /// What a leaf did with its datagrams.
-@derive(Eq) pub struct MailReport { pub consumer: Consumer, pub tally: Tally, pub strangers: u64, pub acks_sent: u64, pub acks_failed: u64, pub failed: Option<std.sys.IoKind> }
+@derive(Eq) pub struct MailReport { pub consumer: Consumer, pub unfinished: u64, pub tally: Tally, pub strangers: u64, pub acks_sent: u64, pub acks_failed: u64, pub failed: Option<std.sys.IoKind> }
 
 priv fn mail_report(mail: Mail) -> MailReport {
-    MailReport { consumer: mail.consumer.clone(), tally: mail.receiver.tally.clone(), strangers: mail.strangers, acks_sent: mail.acks_sent, acks_failed: mail.acks_failed, failed: mail.failed }
+    MailReport { consumer: mail.consumer.clone(), unfinished: unfinished(mail.receiver), tally: mail.receiver.tally.clone(), strangers: mail.strangers, acks_sent: mail.acks_sent, acks_failed: mail.acks_failed, failed: mail.failed }
 }
 
 /// Takes one datagram, if there is one. Returns false after an error that would come back
@@ -42,7 +44,7 @@ priv fn take_mail(mut mail: Mail, fd: std.os.Fd, sender: Endpoint, now: u64) -> 
         .Ok(info) if info.addr != from => { mail.strangers += 1 }
         .Ok(_) => {
             let Arrival { packet, ack } = arrive(mut mail.receiver, now, bytes)
-            if packet is .Some(whole) { hand_on(mut mail.consumer, whole) }
+            if move packet is .Some(whole) { hand_on(mut mail.consumer, move whole) }
             if ack is .Some(answer) { send_ack(mut mail, fd, from, answer) }
         }
         .Err(e) if is_temporary(e.kind) => {}
@@ -57,9 +59,11 @@ priv fn take_mail(mut mail: Mail, fd: std.os.Fd, sender: Endpoint, now: u64) -> 
 }
 
 /// The one place where a packet leaves this layer.
-priv fn hand_on(mut consumer: Consumer, packet: Packet) {
+priv fn hand_on(mut consumer: Consumer, move packet: Packet) {
     consumer.count += 1
-    if consumer.kept.len() < MOST_KEPT { consumer.kept.push(packet.clone()) }
+    let size = packet.bytes.len()
+    for one in consumer.kept { size += one.bytes.len() }
+    if consumer.kept.len() < MOST_KEPT && size <= MOST_KEPT_BYTES { consumer.kept.push(move packet) }
 }
 
 /// Tries once. A datagram goes whole or is lost, and the sender asks again for one that is

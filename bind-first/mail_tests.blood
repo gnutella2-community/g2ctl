@@ -174,3 +174,82 @@ test "without a sender the leaf takes one datagram and answers nothing" {
     std.test.assert_eq("letters", ran.seen.letters.len(), 0)
     check_probes(ran, .Nothing, whole(DATA_V2))
 }
+
+/// Part `number` of the packet /A, cut into one byte, two bytes and two bytes. Each asks for
+/// an acknowledgement.
+fn part_a(number: u8) -> Vec<u8> {
+    let head: Vec<u8> = [0x47, 0x4E, 0x44, 0x02, 0x12, 0xA7, number, 0x03]
+    head.push_bytes(match number { 1 => FRAME_A[0..1], 2 => FRAME_A[1..3], _ => FRAME_A[3..5] })
+    head
+}
+
+fn acked_a(number: u8) -> Vec<u8> { [0x47, 0x4E, 0x44, 0x00, 0x12, 0xA7, number, 0x00] }
+
+test "parts 3, 1, 3, 2 and 2 of three give five acknowledgements and one packet" {
+    let cues: Vec<Cue> = []
+    for number in [3u8, 1, 3, 2, 2] { cues.push(mail(5, part_a(number))) }
+    let (bound, seen) = play_mail(move cues, [], [])?
+    check_acks(seen, [acked_a(3), acked_a(1), acked_a(3), acked_a(2), acked_a(2)])
+    check_consumer(bound, [[0x12, 0xA7]])
+    std.test.assert_eq("tally", bound.mail.tally, Tally { data: 5, copies: 2 })
+    std.test.assert_eq("unfinished", bound.mail.unfinished, 0)
+}
+
+test "a stranger cannot finish the packet of the sender" {
+    let other_address: Cue = comes(5, .Datagram { bytes: part_a(2), port: SENDER, ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]) })
+    let (bound, seen) = play_mail([mail(5, part_a(1)), mail(5, part_a(3)), mail_from(SENDER + 1, 5, part_a(2)), other_address], [], [])?
+    check_acks(seen, [acked_a(1), acked_a(3)])
+    check_consumer(bound, [])
+    std.test.assert_eq("strangers and unfinished", (bound.mail.strangers, bound.mail.unfinished), (2u64, 1u64))
+}
+
+test "an acknowledgement of a part that cannot be sent loses neither the part nor the packet" {
+    // The attempts for part 1 and for part 2, which ends the packet, fail.
+    for failing in [1u8, 2] {
+        let order: Vec<u8> = if failing == 1 { [1, 3, 2, 1] } else { [2, 1, 3, 2] }
+        let cues: Vec<Cue> = []
+        let want: Vec<Vec<u8>> = []
+        for number in order {
+            cues.push(mail(5, part_a(number)))
+            want.push(acked_a(number))
+        }
+        let (bound, seen) = play_mail(move cues, [], [std.os.EAGAIN])?
+        check_acks(seen, want)
+        check_consumer(bound, [[0x12, 0xA7]])
+        std.test.assert_eq("sent and failed", (bound.mail.acks_sent, bound.mail.acks_failed), (3u64, 1u64))
+    }
+}
+
+test "with the clock of the leaf the last part comes in time at 29999 ms and late at 30000 ms" {
+    for case in [(29999u64, 1u64), (30000, 0), (30001, 0)] {
+        let (bound, seen) = play_mail([mail(5, part_a(1)), mail(10000, part_a(2)), mail(case.0 - 10000, part_a(3))], [], [])?
+        std.test.assert_eq("acknowledgements", seen.letters.len(), 3)
+        std.test.assert_eq("packets after ${case.0} ms", (bound.mail.consumer.count, bound.mail.unfinished), (case.1, 1 - case.1))
+    }
+}
+
+test "with the clock of the leaf a packet that ends at 29999 ms is remembered for 30000 ms more" {
+    for case in [(29999u64, 1u64), (30000, 2)] {
+        // Ends 29999 ms after its first part, and comes again whole `case.0` ms after that.
+        let cues: Vec<Cue> = [mail(5, part_a(1)), mail(1, part_a(2)), mail(29998, part_a(3)), mail(case.0, part_a(1)), mail(0, part_a(2)), mail(0, part_a(3))]
+        let (bound, seen) = play_mail(move cues, [], [])?
+        std.test.assert_eq("acknowledgements", seen.letters.len(), 6)
+        std.test.assert_eq("packets after ${case.0} ms", bound.mail.consumer.count, case.1)
+    }
+}
+
+test "a stop between two parts closes both sockets and hands nothing on" {
+    let first = Cue { after: announced(), delay: 0, act: .Datagram { bytes: part_a(1), port: SENDER } }
+    let ran = play_with(0, .Some(SENDER), World { cues: [send(PICKED_REQUEST.len(), 0, ANSWER), first], stop_at: .Some(1000) })?
+    check_released(RanBound { bound: ran.bound.clone(), seen: ran.seen.clone() }, over(.Cancelled, 0, 0), told(0))
+    std.test.assert_eq("acknowledgements", ran.seen.letters.len(), 1)
+    assert ran.bound is .Ok(bound) && bound.mail.consumer.count == 0 && bound.mail.unfinished == 1
+}
+
+test "the consumer keeps 30464 bytes, counts what does not fit, and keeps what still does" {
+    let consumer = Consumer {}
+    for size in [7616u64, 7616, 7616, 7611, 6, 5, 1] { hand_on(mut consumer, Packet { sequence: [0, 1], bytes: Vec.filled(size, 0x55) }) }
+    let kept: Vec<u64> = []
+    for one in consumer.kept { kept.push(one.bytes.len()) }
+    std.test.assert_eq("kept", (consumer.count, kept), (7u64, [7616u64, 7616, 7616, 7611, 5]))
+}
