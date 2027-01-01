@@ -1,0 +1,234 @@
+/// Tests of the whole way from the answer of the cache to the end of the plan, with the scripted
+/// sockets, queue and clock of ../discovery/trip_tests.blood. The first world has the web cache, and
+/// each other one a hub, in the order in which they have to be tried. Every test but that of the broken
+/// waits compares the whole list of calls, so an attempt to any other address, or one more, is seen.
+namespace g2ctl.session
+
+const A: u16 = 41001
+const B: u16 = 41002
+const C: u16 = 41003
+/// The three permits are in another order than the lines of the cache and than the ages.
+const PORTS: str = "41000 41002 41003 41001"
+const LINES: str = "i|pong|lab|gnutella2\nh|127.0.0.1:41003|30\nh|127.0.0.1:41001|10\nh|127.0.0.1:41002|20\n"
+const HEARD: str = "cache=answer network=gnutella2 hosts=3 candidates=3"
+/// What the leaf says to the second hub: it listens on the second port that the script picked,
+/// 40002, which is 0x9C42.
+const HELLO_AGAIN: str = "GNUTELLA CONNECT/0.6\r\nListen-IP: 127.0.0.1:40002\r\nRemote-IP: 127.0.0.1\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+const ABOUT_AGAIN: [u8; 35] = [
+    0x54, 0x1E, 'L', 'N', 'I',
+    0x48, 0x06, 'N', 'A', 127, 0, 0, 1, 0x42, 0x9C,
+    0x48, 0x10, 'G', 'U', 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+]
+const BUSY: str = "GNUTELLA/0.6 503 Busy\r\nX-Try-Hubs: 127.0.0.1:41002 2027-01-01T00:00Z,127.0.0.1:41003 2027-01-01T00:00Z\r\n\r\n"
+
+struct Went { line: str, code: u8, broken: bool, seen: Seen }
+
+fn go(move trip: Trip) -> Went {
+    provide { WireOfTrip(move trip), WireClock, WirePoll, WireNet } {
+        let broken = false
+        let (line, code): (str, u8) = try { g2ctl.second_hub.ran(PORTS, STOP_FD)? } catch {
+            std.sys.IoError { .. } => {
+                broken = true
+                ("", 1)
+            }
+        }
+        Went { line, code, broken, seen: Wire.seen() }
+    }
+}
+
+/// The cache with the three lines, and then these hubs.
+fn to(move hubs: Vec<World>) -> Trip {
+    let worlds: Vec<World> = [whole_of(LINES)]
+    while hubs.len() > 0 { worlds.push(hubs.remove(0) catch { std.NotFound { .. } => break }) }
+    Trip { worlds }
+}
+
+fn refusing() -> World { World { refuses: true } }
+fn silent() -> World { World { opens_at: .None } }
+fn busy() -> World { World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(BUSY) }] } }
+
+/// All calls of a run with an attempt at each of these ports.
+fn calls_of(ports: [u16]) -> Vec<str> {
+    let calls: Vec<str> = ["connect 127.0.0.1:41000", "close session"]
+    for i in 0..ports.len() {
+        for call in ["listen 127.0.0.1:0", "bind 127.0.0.1:${40001 + i}", "connect 127.0.0.1:${ports[i]}", "close session", "close datagrams", "close listener"] { calls.push(call.clone()) }
+    }
+    calls
+}
+
+/// What the report says of one attempt, the first with leaf port 40001.
+fn part(port: u16, outcome: str, leaf: u64, pings: u64, ended: str) -> str {
+    " hub=127.0.0.1:$port age=${(port - 41000).to_u64() * 10} attempt=Outcome.$outcome leaf=127.0.0.1:$leaf tries=1 pings=$pings pongs=0 others=0 held=0 outcome=Outcome.$ended"
+}
+
+const REFUSED: str = "NotConnected { reason: Connection refused }"
+
+fn over_as(reason: str) -> str { "Over { end: End { reason: Reason.$reason, unread: 0, unsent: 0 } }" }
+
+fn no_to(port: u16, leaf: u64) -> str { part(port, "TcpRefused", leaf, 0, REFUSED) }
+
+fn check_went(name: str, went: Went, calls: Vec<str>, line: str, code: u8) needs { std.test.Asserts } {
+    std.test.assert_eq("$name, calls", went.seen.calls, calls)
+    std.test.assert_eq(name, went.line, "$line\n")
+    std.test.assert_eq("$name, exit code", went.code, code)
+    std.test.assert_eq("$name, datagrams", went.seen.letters.len(), 0)
+    assert !went.broken
+}
+
+/// The session with B after A, with a whole exchange.
+fn good_b(pings: u64, exchange: str) -> str {
+    " hub=127.0.0.1:41002 age=20 attempt=Outcome.Active exchange=$exchange leaf=127.0.0.1:40002 tries=1 pings=$pings pongs=0 others=0 held=0 outcome=Outcome.${over_as("Closed")} plan=End.Active"
+}
+
+test "A refuses the connection, B gets the session, and nobody asks C" {
+    let went = go(to([refusing(), good_hub()]))
+    check_went("B", went, calls_of([A, B]), "$HEARD${no_to(A, 40001)}${good_b(1, "answered")}", 0)
+    let sent = std.bytes.of_str("$HELLO_AGAIN$AGREED")
+    sent.push_bytes(ABOUT_AGAIN)
+    sent.push_bytes(EMPTY_PONG)
+    std.test.assert_eq("bytes at B", went.seen.got, sent)
+    // One for the cache, one for each hub, and one for each look at the signal before a hub.
+    std.test.assert_eq("queues closed", went.seen.queues_closed, 5)
+}
+
+test "without a whole and valid answer no hub is tried" {
+    let size = LINES.len()
+    let cut = cache_of("${status("200 OK", size)}${LINES[0..size - 1]}")
+    cut.cues.push(Cue { after: 0, delay: 0, act: .Close })
+    check_went("cut", go(Trip { worlds: [move cut, good_hub()] }), calls_of([]), "cache=Outcome.CutShort { missing: 1 }", 1)
+    check_went("silence", go(Trip { worlds: [cache_of("${status("200 OK", size)}${LINES[0..size - 1]}"), good_hub()] }), calls_of([]), "cache=Outcome.TimedOut", 1)
+    check_went("bad last line", go(Trip { worlds: [whole_of("${LINES}h|127.0.0.1:41001|xx\n"), good_hub()] }), calls_of([]), "cache=Outcome.Refused { problem: Problem { reason: Reason.BadAge, line: 5 } }", 1)
+    let strangers = "i|pong|lab|gnutella2\nh|192.0.2.10:41001|1\nh|127.0.0.1:41009|1\nh|127.0.0.1:41000|1\n"
+    check_went("strangers", go(Trip { worlds: [whole_of(strangers), good_hub()] }), calls_of([]), "$HEARD plan=End.NoneAllowed", 1)
+    check_went("no host", go(Trip { worlds: [whole_of("i|pong|lab|gnutella2\n"), good_hub()] }), calls_of([]), "cache=answer network=gnutella2 hosts=0 candidates=0 plan=End.NoHost", 1)
+}
+
+test "a connection that does not open in time leads to B, which has its whole time" {
+    let slow = good_hub()
+    // A is given up after 4000 ms, at 4010. B opens 3900 ms later, and says nothing for 9900 ms.
+    slow.opens_at = .Some(7910)
+    slow.cues[0].delay = 9900
+    let went = go(to([silent(), move slow]))
+    check_went("B", went, calls_of([A, B]), "$HEARD${part(A, "TcpTimedOut", 40001, 0, "ConnectTimedOut")}${good_b(1, "answered")}", 0)
+    std.test.assert_eq("time", went.seen.now, 17810)
+}
+
+test "a late event of A is not taken for one of B, which has the same descriptor" {
+    let slow = good_hub()
+    slow.opens_at = .Some(6000)
+    let trip = to([silent(), move slow])
+    trip.late_at = .Some(5000)
+    check_went("B", go(move trip), calls_of([A, B]), "$HEARD${part(A, "TcpTimedOut", 40001, 0, "ConnectTimedOut")}${good_b(1, "answered")}", 0)
+}
+
+test "once A has opened the connection, nobody else is tried" {
+    check_went("503 that names B and C", go(to([busy(), good_hub(), good_hub()])), calls_of([A]), "$HEARD${part(A, "HubRefused", 40001, 0, over_as("Refused { code: 503 }"))} plan=End.HubRefused", 1)
+    let quiet = go(to([World {}, good_hub(), good_hub()]))
+    check_went("silence", quiet, calls_of([A]), "$HEARD${part(A, "ProtocolError", 40001, 0, over_as("TimedOut { on: Timeout.Answer }"))} plan=End.ProtocolError", 1)
+    std.test.assert_eq("time", quiet.seen.now, 10010)
+    let ended = World { cues: [Cue { after: HELLO.len(), delay: 0, act: .Close }] }
+    check_went("end", go(to([move ended, good_hub()])), calls_of([A]), "$HEARD${part(A, "ProtocolError", 40001, 0, over_as("CutShort"))} plan=End.ProtocolError", 1)
+    let reset = World { cues: [Cue { after: HELLO.len(), delay: 0, act: .Reset }] }
+    check_went("reset", go(to([move reset, good_hub()])), calls_of([A]), "$HEARD${part(A, "ProtocolError", 40001, 0, over_as("Failed"))} plan=End.ProtocolError", 1)
+    let other = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of("GNUTELLA/0.6 200 OK\r\nX-Hub: True\r\n\r\n") }] }
+    let went = go(to([move other, good_hub()]))
+    std.test.assert_eq("no Gnutella2, calls", went.seen.calls, calls_of([A]))
+    assert went.line.contains("attempt=Outcome.ProtocolError") && went.line.ends_with(" plan=End.ProtocolError\n")
+}
+
+test "a stop counts at every place" {
+    let early = good_hub()
+    // It comes in the same millisecond as the last byte of the answer.
+    early.stop_at = .Some(10)
+    check_went("before A", go(to([move early])), calls_of([]), "$HEARD plan=End.Stopped", 1)
+    let between = good_hub()
+    between.stop_at = .Some(10)
+    check_went("between A and B", go(to([refusing(), move between])), calls_of([A]), "$HEARD${no_to(A, 40001)} plan=End.Stopped", 1)
+    let connecting = silent()
+    connecting.stop_at = .Some(500)
+    check_went("while B connects", go(to([refusing(), move connecting, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${part(B, "Stopped", 40002, 0, "ConnectCancelled")} plan=End.Stopped", 1)
+    let greeted = World { stop_at: .Some(500) }
+    check_went("in the handshake with B", go(to([refusing(), move greeted, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${part(B, "Stopped", 40002, 0, over_as("Cancelled"))} plan=End.Stopped", 1)
+}
+
+test "an error on this side ends the plan" {
+    let full = World { listen_errors: [std.os.EMFILE] }
+    check_went("no listener", go(to([move full, good_hub()])), ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:0"], "$HEARD hub=127.0.0.1:41001 age=10 attempt=Outcome.LocalError unbound=Transport.Tcp tries=1 error=Too many open files plan=End.LocalError", 1)
+    let calls = calls_of([A])
+    calls.push("listen 127.0.0.1:0")
+    let later = World { listen_errors: [0, std.os.EMFILE] }
+    check_went("no second listener", go(to([refusing(), move later])), calls, "$HEARD${no_to(A, 40001)} hub=127.0.0.1:41002 age=20 attempt=Outcome.LocalError unbound=Transport.Tcp tries=1 error=Too many open files plan=End.LocalError", 1)
+    // There is no socket to close when the system refuses to begin a connection.
+    let lost: Vec<str> = ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:0", "bind 127.0.0.1:40001", "connect 127.0.0.1:41001", "close datagrams", "close listener"]
+    check_went("no route", go(to([World { dial: .Fails }, good_hub()])), lost, "$HEARD${part(A, "LocalError", 40001, 0, "NotConnected { reason: Network is unreachable }")} plan=End.LocalError", 1)
+}
+
+test "after three refusals the list is exhausted" {
+    // The last world has no hub: a world ends only when its connection is closed and another follows.
+    check_went("none", go(to([refusing(), refusing(), refusing(), World {}])), calls_of([A, B, C]), "$HEARD${no_to(A, 40001)}${no_to(B, 40002)}${no_to(C, 40003)} plan=End.Exhausted", 1)
+}
+
+test "a session that ends before its ping ends the plan, and has no exchange" {
+    let brief = good_hub()
+    brief.cues = [Cue { after: HELLO.len(), delay: 0, act: text_of(TAKEN) }, Cue { after: introduced(), delay: 0, act: .Close }]
+    check_went("B", go(to([refusing(), move brief, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${good_b(0, "unfinished")}", 1)
+}
+
+test "whichever wait fails, all is closed, and no other hub is tried" {
+    let waits = go(to([refusing(), good_hub(), good_hub()])).seen.waits
+    assert waits > 8
+    let before: u64 = 0
+    for broken in 1..waits + 1 {
+        let trip = to([refusing(), good_hub(), good_hub()])
+        trip.broken_wait = broken
+        let went = go(move trip)
+        let opened: u64 = 0
+        let hubs: Vec<str> = []
+        for call in went.seen.calls {
+            if !call.starts_with("close") { opened += 1 }
+            if call.starts_with("connect") { hubs.push(call.clone()) }
+        }
+        std.test.assert_eq("$broken, sockets", went.seen.sockets_closed, opened)
+        // The queues follow one another. If one stayed open when its wait fails, the count would
+        // stand still there and then jump.
+        assert went.seen.queues_closed == before || went.seen.queues_closed == before + 1
+        if broken == 1 { assert went.seen.queues_closed == 1 }
+        before = went.seen.queues_closed
+        assert went.code == 1 && hubs.len() <= 3
+        if hubs.len() > 1 { assert hubs[1] == "connect 127.0.0.1:41001" && went.line.ends_with(" plan=End.LocalError\n") }
+        if hubs.len() > 2 { std.test.assert_eq("the last one", hubs[2], "connect 127.0.0.1:41002") }
+    }
+    std.test.assert_eq("queues of a run", before, 5)
+}
+
+test "a generated row of hubs is tried up to the first that does not lead on" (seed: u64, mut t: std.Tape) {
+    let hubs: Vec<World> = []
+    let calls: Vec<u16> = []
+    let line = HEARD
+    let end = "Exhausted"
+    let code: u8 = 1
+    let over = false
+    for i in 0..3 {
+        let port = [A, B, C][i]
+        let leaf = 40001 + i
+        let kind = t.pick(8)
+        hubs.push(match kind {
+            0 | 1 | 2 => refusing(),
+            3 | 4 => silent(),
+            5 => busy(),
+            6 => World { cues: [Cue { after: HELLO.len(), delay: t.pick(9000), act: .Close }] },
+            _ => good_hub(),
+        })
+        if over { continue }
+        calls.push(port)
+        match kind {
+            0 | 1 | 2 => line.push(no_to(port, leaf)),
+            3 | 4 => line.push(part(port, "TcpTimedOut", leaf, 0, "ConnectTimedOut")),
+            5 => { line.push(part(port, "HubRefused", leaf, 0, over_as("Refused { code: 503 }"))); end = "HubRefused"; over = true }
+            6 => { line.push(part(port, "ProtocolError", leaf, 0, over_as("CutShort"))); end = "ProtocolError"; over = true }
+            _ => { line.push(part(port, "Active exchange=answered", leaf, 1, over_as("Closed"))); end = "Active"; over = true; code = 0 }
+        }
+    }
+    hubs.push(World {})
+    check_went("row", go(to(move hubs)), calls_of(calls), "$line plan=End.$end", code)
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the three experimental clients of a web cache. CI runs the first part, and the second one
+# Checks the four experimental clients of a web cache. CI runs the first part, and the second one
 # runs by hand, because the hosted runner lets no user make a network namespace.
 #
 #   scripts/verify-gwc.sh offline     builds the clients and runs their tests without a connection
@@ -32,7 +32,7 @@ blood_end="all-tests: all [1-9][0-9]* Blood tests ran"
 python_end="channel_tests: all [1-9][0-9]* tests ran"
 scenarios_end="\([1-9][0-9]*\) of \1 scenarios passed.*"
 summary=
-for client in http discovery https; do
+for client in http discovery second-hub https; do
   echo "== scripts/gwc-$client.sh $option"
   # shellcheck disable=SC2086 # No option is no argument.
   scripts/gwc-$client.sh $option 2>&1 | tee "$TMPDIR/log"

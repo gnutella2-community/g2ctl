@@ -1,0 +1,96 @@
+/// The executable of the experiment that goes on to another hub when one refuses the connection. It
+/// is not part of the command line of g2ctl.
+namespace g2ctl.second_hub
+
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-second-hub CACHE_PORT HUB_PORT HUB_PORT HUB_PORT\n\nAsks the test cache at 127.0.0.1:CACHE_PORT for Gnutella2 hosts, once. If its whole answer\nnames any of the three hubs at 127.0.0.1:HUB_PORT, tries them one after another, the lowest\nage first, and runs one leaf session with the first that opens a connection. Only a refused\nor an unfinished connection leads to the next hub. The order of the three ports has no\nmeaning, and all ports are different. The leaf listens on a port that the system picks, a new\none for each attempt. Use it only for the experiment in docs/research.md. Input on stdin, or\nits end, stops it.\n"
+
+const STDIN: i32 = 0
+
+/// The port of the cache and the three permitted hubs, all different.
+@derive(Copy) struct Ports { cache: u16, hubs: g2ctl.hub_plan.Three }
+
+@derive(Eq) enum Ending {
+    /// Without a whole and valid answer there is no plan.
+    NoAnswer { outcome: g2ctl.gwc_http.Outcome },
+    Planned { names_network: bool, hosts: u64, candidates: u64, tried: Vec<g2ctl.hub_plan.Tried>, end: g2ctl.hub_plan.End },
+}
+
+/// Reads the four ports. Anything but four different ones gives nothing.
+priv fn parse_ports(args: Vec<str>) -> Option<Ports> {
+    if args.len() != 4 { return .None }
+    let ports: Vec<u16> = []
+    for arg in args {
+        let .Some(port) = g2ctl.loopback.parse_port(arg) else { return .None }
+        ports.push(port)
+    }
+    let .Some(hubs) = g2ctl.hub_plan.three([ports[1], ports[2], ports[3]]) else { return .None }
+    if ports[0] == ports[1] || ports[0] == ports[2] || ports[0] == ports[3] { return .None }
+    .Some(Ports { cache: ports[0], hubs })
+}
+
+/// Asks the cache once, and then carries out one plan, one attempt at a time. The run ends early
+/// when the descriptor `stop` can be read, or its other end closes.
+priv fn run(ports: Ports, stop: i32) -> Ending needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let answer = match g2ctl.gwc_http.run(ports.cache, stop)? {
+        .Answer { answer } => answer,
+        outcome => return .NoAnswer { outcome },
+    }
+    let tried: Vec<g2ctl.hub_plan.Tried> = []
+    let turn = g2ctl.hub_plan.begin(answer, ports.hubs, g2ctl.loopback.is_stopped(stop)?)
+    loop {
+        match move turn {
+            .Over { end } => return .Planned { names_network: answer.names_network, hosts: answer.hosts, candidates: answer.candidates.len(), tried, end },
+            .Try { attempt } => {
+                let (one, next) = g2ctl.hub_plan.carry_out(move attempt, stop, g2ctl.loopback.who())
+                tried.push(move one)
+                turn = move next
+            }
+        }
+    }
+}
+
+/// One line on how far the run came, with the exit code: 0 only if a session became active, the
+/// leaf answered a ping, and the hub then ended the session. That the hub received the pong is for
+/// the hub to say.
+priv fn told(ending: Ending) -> (str, u8) {
+    let .Planned { names_network, hosts, candidates, tried, end } = ending else {
+        let .NoAnswer { outcome } = ending else { return ("", 1) }
+        return ("cache=$outcome\n", 1)
+    }
+    let text = "cache=answer network=${if names_network { "gnutella2" } else { "unstated" }} hosts=$hosts candidates=$candidates"
+    let code: u8 = 1
+    for one in tried {
+        text.push(" hub=127.0.0.1:${one.port} age=${one.age} attempt=${one.outcome}")
+        match one.ending {
+            .Ran { bound } => {
+                let now = bound.report
+                let answered = now.pings > 0 && now.outcome is .Over { end } && end.unsent == 0
+                if one.outcome == .Active { text.push(" exchange=${if answered { "answered" } else { "unfinished" }}") }
+                if answered && now.outcome is .Over { end } && end.reason == .Closed { code = 0 }
+                text.push(" leaf=127.0.0.1:${bound.endpoint.port} tries=${bound.tries} pings=${now.pings} pongs=${now.pongs} others=${now.others} held=${now.held} outcome=${now.outcome}")
+            }
+            .NotBound { problem } => text.push(" unbound=${problem.on} tries=${problem.tries} error=${problem.reason}"),
+            .Broken { reason } => text.push(" broken=$reason"),
+            .NoIdentity => text.push(" identity=none"),
+        }
+    }
+    ("$text plan=$end\n", code)
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(ports) = parse_ports(std.os.args()) else {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let ending = try { run(ports, STDIN)? } catch {
+        // For one, Linux cannot wait for a plain file or /dev/null on standard input.
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_err_bytes("g2ctl-second-hub: the system cannot wait for the sockets and standard input\n")?
+            return 1
+        }
+    }
+    let (text, code) = told(ending)
+    std.sys.Stdio.write_out(text)?
+    g2ctl.loopback.stay()?
+    code
+}

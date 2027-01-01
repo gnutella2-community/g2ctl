@@ -1,0 +1,79 @@
+/// Carries out the proposals of a plan, one leaf session for each, with hubs on this computer.
+///
+/// This file shares the namespace of ../hub_plan.blood, whose functions stay private. From outside,
+/// a plan goes on only with `carry_out`, which takes the hub from the attempt and finds the outcome
+/// itself. So nobody can give it the outcome of another hub.
+namespace g2ctl.hub_plan
+
+/// The only address that this experiment connects to.
+const HERE: [u8; 4] = [127, 0, 0, 1]
+
+/// Exactly three hubs on 127.0.0.1, all different. No other namespace can make one.
+@derive(Copy) pub struct Three { priv permits: [Permit; 3] }
+
+/// What the leaf did in one attempt.
+@derive(Eq) pub enum Ending {
+    /// The session ran, as far as its report says.
+    Ran { bound: g2ctl.session.Bound },
+    /// The leaf had no pair of sockets, so it did not connect.
+    NotBound { problem: g2ctl.session.NotBound },
+    /// The system did not let the leaf wait. Whether it had connected is not known.
+    Broken { reason: std.sys.IoKind },
+    /// The leaf cannot say who it is, so it did not connect.
+    NoIdentity,
+}
+
+/// One attempt that is over. An outcome of `.Active` says that the session became active, and
+/// `ending` has the packets and the end that came after.
+@derive(Eq) pub struct Tried { pub port: u16, pub age: u32, pub outcome: Outcome, pub ending: Ending }
+
+/// Permits these three ports. There is none for zero or for a port that is there twice.
+pub fn three(ports: [u16; 3]) -> Option<Three> {
+    for i in 0..3 { if ports[i] == 0 || ports[i] == ports[(i + 1) % 3] { return .None } }
+    .Some(Three { permits: [Permit { ip: HERE, port: ports[0] }, Permit { ip: HERE, port: ports[1] }, Permit { ip: HERE, port: ports[2] }] })
+}
+
+/// Begins the plan for a whole answer.
+pub fn begin(answer: g2ctl.gwc.Answer, three: Three, stopped: bool) -> Turn { start(answer, three.permits, stopped) }
+
+/// Runs one leaf session with the proposed hub to its end, and gives what the plan says next. The
+/// session opens its own listener, UDP socket, connection, queue and clock, and closes them before
+/// it returns. So nothing of one attempt is left for the next: no event, no time limit, no port.
+pub fn carry_out(move attempt: Attempt, stop: i32, move about: g2ctl.session.Identity) -> (Tried, Turn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let to = hub(attempt)
+    // No port of a sender and no message: this leaf sends no datagram.
+    let ending: Ending = try {
+        .Ran { bound: g2ctl.session.run_bound(to.port, 0, .None, .None, stop, move about)? }
+    } catch {
+        g2ctl.session.NotBound { on, reason, tries } => .NotBound { problem: g2ctl.session.NotBound { on, reason, tries } },
+        std.sys.IoError { kind, .. } => .Broken { reason: kind },
+        g2ctl.session.BadIdentity { .. } | g2ctl.tree.Unwritable { .. } => .NoIdentity,
+    }
+    let outcome = outcome_of(ending)
+    let tried = Tried { port: to.port, age: to.age, outcome, ending }
+    if outcome != .TcpRefused && outcome != .TcpTimedOut { return (tried, report(move attempt, outcome, false)) }
+    // Just before the next proposal, and not before the next connection: a signal that comes in
+    // between reaches the session, which then ends at its first wait.
+    match try g2ctl.loopback.is_stopped(stop) {
+        .Ok(stopped) => (tried, report(move attempt, outcome, stopped)),
+        .Err(_) => (tried, report(move attempt, .LocalError, false)),
+    }
+}
+
+/// Only an error that the system gives for a connection that the other end refused, and the time
+/// limit of this leaf for a connection, say that this leaf used no connection to the hub and
+/// that nothing is wrong here. Every other error is taken for a local one.
+priv fn outcome_of(ending: Ending) -> Outcome {
+    let .Ran { bound } = ending else { return .LocalError }
+    if bound.report.connected > 0 { return .Active }
+    match bound.report.outcome {
+        .NotConnected { reason } => if reason == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) { .TcpRefused } else { .LocalError },
+        .ConnectTimedOut => .TcpTimedOut,
+        .ConnectCancelled => .Stopped,
+        .Over { end } => match end.reason {
+            .Cancelled => .Stopped,
+            .Refused { .. } => .HubRefused,
+            _ => .ProtocolError,
+        },
+    }
+}

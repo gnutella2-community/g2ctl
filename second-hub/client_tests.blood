@@ -1,0 +1,21 @@
+/// Tests of the arguments, and a door into this namespace for route_tests.blood.
+namespace g2ctl.second_hub
+
+/// Runs the client with these arguments. Returns its line and exit code.
+pub fn ran(args: str, stop: i32) -> (str, u8) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(ports) = parse_ports(std.text.split(args, " ")) else { return ("usage", 2) }
+    told(run(ports, stop)?)
+}
+
+test "four different ports, and neither a fourth hub nor another address" {
+    for good in ["41000 41002 41003 41001", "41000 41001 41002 41003", "1 2 3 65535"] { assert parse_ports(std.text.split(good, " ")) is .Some(_) }
+    for bad in [
+        "", "41000", "41000 41001", "41000 41001 41002", "41000 41001 41002 41003 41004",
+        "41000 41001 41001 41002", "41000 41001 41002 41001", "41000 41002 41001 41001", "41000 41001 41001 41001",
+        "41000 41000 41001 41002", "41000 41001 41000 41002", "41000 41001 41002 41000",
+        "0 41001 41002 41003", "41000 0 41002 41003", "41000 41001 0 41003", "41000 41001 41002 0",
+        "41000 41001 41002 65536", "41000 41001 41002 192.0.2.10:41003", "41000 41001 41002 127.0.0.1:41003", "41000 41001 41002 localhost",
+    ] {
+        assert parse_ports(std.text.split(bad, " ")).is_none()
+    }
+}

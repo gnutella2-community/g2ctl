@@ -1,8 +1,9 @@
 /// Proposes Gnutella2 hubs from the whole answer of a web cache, one after another and at most
 /// three, and only those that are permitted beforehand.
 ///
-/// Nothing here opens a connection, reads a clock or is used by a client. The order, the limit and
-/// what ends a plan are rules of a laboratory, not of Gnutella2. docs/research.md has the reasons.
+/// Nothing here opens a connection or reads a clock, and only the client in second-hub/ uses it. The
+/// order, the limit and what ends a plan are rules of a laboratory, not of Gnutella2.
+/// docs/research.md has the reasons.
 namespace g2ctl.hub_plan
 
 /// The most hubs that one plan proposes.
