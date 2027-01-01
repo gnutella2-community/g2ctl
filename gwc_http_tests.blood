@@ -3,11 +3,11 @@
 namespace g2ctl.gwc_http
 
 /// The two fragments that this experiment starts from, of 42 and 21 bytes.
-const A: str = "i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n"
-const B: str = "h|192.0.2.10:6346|12\n"
+priv const A: str = "i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n"
+priv const B: str = "h|192.0.2.10:6346|12\n"
 
 /// An exchange whose request went out at once.
-fn asked() -> Exchange {
+priv fn asked() -> Exchange {
     let x = open(4242)
     let size = pending(x).len()
     wrote(mut x, 0, size)
@@ -17,12 +17,12 @@ fn asked() -> Exchange {
 fn head(length: u64) -> str { "HTTP/1.1 200 OK\r\nContent-Length: $length\r\n\r\n" }
 
 /// An answer with one candidate of this age.
-fn one(age: u32, hosts: u64) -> Option<Outcome> {
+priv fn one(age: u32, hosts: u64) -> Option<Outcome> {
     let found = g2ctl.gwc.Candidate { ip: [192, 0, 2, 10], port: 6346, age }
     .Some(.Answer { answer: g2ctl.gwc.Answer { candidates: [found], hosts, names_network: true } })
 }
 
-fn refused(reason: g2ctl.gwc.Reason, line: u64) -> Option<Outcome> { .Some(.Refused { problem: g2ctl.gwc.Problem { reason, line } }) }
+priv fn refused(reason: g2ctl.gwc.Reason, line: u64) -> Option<Outcome> { .Some(.Refused { problem: g2ctl.gwc.Problem { reason, line } }) }
 
 test "the result is there when the declared length is, and not before" {
     std.test.assert_eq("sizes", (A.len(), B.len()), (42u64, 21u64))
@@ -66,7 +66,7 @@ test "the result is there when the declared length is, and not before" {
 const REQUEST: str = "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:4242\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
 
 /// What comes of these pieces, one in each millisecond, and then of the end of the connection.
-fn play(pieces: [[u8]]) -> Outcome {
+priv fn play(pieces: [[u8]]) -> Outcome {
     let x = asked()
     let now: u64 = 1
     for piece in pieces {
@@ -79,7 +79,7 @@ fn play(pieces: [[u8]]) -> Outcome {
 
 /// Gives the answer whole, one byte at a time, and cut in two at every place, which must all
 /// end the same.
-fn check_answer(name: str, text: str, want: Outcome) needs { std.test.Asserts } {
+priv fn check_answer(name: str, text: str, want: Outcome) needs { std.test.Asserts } {
     let bytes: [u8] = text
     std.test.assert_eq(name, play([bytes]), want)
     let x = asked()
@@ -91,10 +91,10 @@ fn check_answer(name: str, text: str, want: Outcome) needs { std.test.Asserts } 
     }
 }
 
-fn fault(fault: Fault) -> Outcome { .Framing { fault } }
+priv fn fault(fault: Fault) -> Outcome { .Framing { fault } }
 
 /// What the reader of `g2ctl gwc inspect` makes of this body, all at once.
-fn inspected(body: str) -> Outcome {
+priv fn inspected(body: str) -> Outcome {
     let r = g2ctl.gwc.Reader {}
     let _ = g2ctl.gwc.feed(mut r, body)
     match try g2ctl.gwc.finish(move r) {
@@ -103,7 +103,7 @@ fn inspected(body: str) -> Outcome {
     }
 }
 
-fn whole(body: str) -> str { "${head(body.len())}$body" }
+priv fn whole(body: str) -> str { "${head(body.len())}$body" }
 
 test "the request asks for Gnutella2 hosts once, and names g2ctl" {
     let x = open(4242)
@@ -172,7 +172,7 @@ test "a head outside the profile is refused" {
         ("${ok}Content-Length: 42, 42\r\n", .BadLength), ("${ok}Content-Length: +42\r\n", .BadLength), ("${ok}Content-Length: -42\r\n", .BadLength),
         ("${ok}Content-Length:\r\n", .BadLength), ("${ok}Content-Length: 4 2\r\n", .BadLength), ("${ok}Content-Length: 0x2A\r\n", .BadLength), ("${ok}Content-Length: 42.0\r\n", .BadLength),
         ("${ok}Content-Length: 65537\r\n", .BodyTooLong), ("${ok}Content-Length: 18446744073709551658\r\n", .BodyTooLong), ("${ok}Content-Length: ${"9".repeat(300)}\r\n", .BodyTooLong),
-        ("${ok}Transfer-Encoding: chunked\r\n", .TransferCoding), ("$ok${size}Transfer-Encoding: chunked\r\n", .TransferCoding), ("${ok}transfer-encoding: identity\r\n$size", .TransferCoding),
+        ("$ok${size}Transfer-Encoding: chunked\r\n", .LengthAndChunks), ("${ok}transfer-encoding: identity\r\n$size", .TransferCoding),
         ("$ok${size}Content-Encoding: gzip\r\n", .ContentCoding), ("$ok${size}Content-Encoding: identity, gzip\r\n", .ContentCoding),
         ("$ok${size}X: a\n", .BadLine), ("$ok${size}X: a\rb\r\n", .BadLine), ("$ok${size}X: a\r\r\n", .BadLine), ("$ok${size}X: \0\r\n", .BadLine), ("$ok${size}X: \u{7f}\r\n", .BadLine),
         ("$ok${size}X : a\r\n", .BadLine), ("$ok${size} folded\r\n", .BadLine), ("$ok${size}no colon\r\n", .BadLine), ("$ok${size}: a\r\n", .BadLine), ("$ok${size}X(: a\r\n", .BadLine),
@@ -275,7 +275,7 @@ test "a declared length allocates nothing, and the head is not kept" {
 // Generated exchanges. All is drawn before anything is played.
 
 /// One answer, and how it arrives.
-struct Plan {
+priv struct Plan {
     text: Vec<u8>,
     /// The outcome, and how many bytes settle it. One more than there are: the end settles it.
     want: Outcome,
@@ -287,12 +287,12 @@ struct Plan {
 
 const ROWS: [str; 8] = ["h|192.0.2.10:6346|90", "h|192.0.2.10:6346|12", "h|198.51.100.8:6347|5|x", "u|http://cache.invalid/|0", "i|support|gnutella2", "", "x|y", "h|192.0.2.10:65536|1"]
 const NAMES: [str; 4] = ["Content-Length:", "content-length: ", "CONTENT-LENGTH:\t ", "Content-length:  "]
-const PLAIN: [str; 4] = ["Server: lab", "x-any:", "Date: a:b", "Content-Encoding: identity"]
+priv const PLAIN: [str; 4] = ["Server: lab", "x-any:", "Date: a:b", "Content-Encoding: identity"]
 
 /// A line that refuses the head when it comes before the end of it, and why.
 fn bad_field(which: u64) -> (str, Outcome) {
     match which {
-        0 => ("Transfer-Encoding: chunked", fault(.TransferCoding)),
+        0 => ("Transfer-Encoding: gzip", fault(.TransferCoding)),
         1 => ("Content-Encoding: gzip", fault(.ContentCoding)),
         2 => ("no colon", fault(.BadLine)),
         3 => (" folded: x", fault(.BadLine)),
@@ -301,10 +301,15 @@ fn bad_field(which: u64) -> (str, Outcome) {
     }
 }
 
-fn draw_plan(mut t: std.Tape) -> Plan {
+priv fn draw_body(mut t: std.Tape) -> str {
     let body = if t.pick(8) == 0 { "" } else { "i|pong|lab|gnutella2\n" }
     for _ in 0..t.pick(6) { body.push("${ROWS[t.pick(if t.pick(4) == 0 { 8 } else { 7 })]}${["\n", "\r", "\r\n"][t.pick(3)]}") }
     if t.pick(8) == 0 { body.push("h|192.0.2.11:1|1") }
+    body
+}
+
+fn draw_plan(mut t: std.Tape) -> Plan {
+    let body = draw_body(mut t)
     let text = "HTTP/1.1 200 OK\r\n"
     let want = inspected(body)
     let settles: u64 = 0
@@ -344,6 +349,11 @@ fn draw_plan(mut t: std.Tape) -> Plan {
     } else if t.bool() {
         text.push(B)
     }
+    plan_of(mut t, text, move want, settles)
+}
+
+/// Draws the pieces and the times for this answer.
+priv fn plan_of(mut t: std.Tape, text: str, move want: Outcome, settles: u64) -> Plan {
     let pieces: Vec<(u64, u64)> = []
     for _ in 0..1 + t.pick(12) { pieces.push((1 + t.pick(if t.bool() { 3 } else { 80 }), if t.pick(4) == 0 { t.pick(400) } else { 0 })) }
     let plan = Plan { text: std.bytes.of_str(text), want, settles, pieces, start: 0 }
@@ -366,8 +376,8 @@ fn settled_at(plan: Plan) -> u64 {
     now
 }
 
-test "a generated answer ends as it was made to, whatever the pieces and the times" (seed: u64, mut t: std.Tape) {
-    let plan = draw_plan(mut t)
+/// Plays the plan. Nothing may be told before the byte that settles it, or the deadline.
+priv fn check_plan(plan: Plan) needs { std.test.Asserts } {
     let x = asked()
     let now = plan.start
     let at: u64 = 0
@@ -381,10 +391,13 @@ test "a generated answer ends as it was made to, whatever the pieces and the tim
         }
         let stop = std.num.min(at + piece.0, plan.text.len())
         receive(mut x, now, plan.text[at..stop])
-        // Nothing is told before the byte that settles it, or the deadline.
         if stop < plan.settles && now < DEADLINE_MS { std.test.assert_eq("before", outcome(x), .None) }
         at = stop
         i += 1
     }
     std.test.assert_eq("outcome", outcome(x), .Some(if settled_at(plan) < DEADLINE_MS { plan.want.clone() } else { .TimedOut }))
+}
+
+test "a generated answer ends as it was made to, whatever the pieces and the times" (seed: u64, mut t: std.Tape) {
+    check_plan(draw_plan(mut t))
 }

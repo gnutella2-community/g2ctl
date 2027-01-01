@@ -96,3 +96,29 @@ test "bytes after the length are never waited for" {
     let _ = check("with the body", World { cues: [send(10, "${head(42)}$BODY$MORE")] }, found(90, 1), 10)?
     let _ = check("later", World { cues: [send(10, "${head(42)}$BODY"), send(1, MORE)] }, found(90, 1), 10)?
 }
+
+/// The answer with both fragments in two chunks, up to the line of the last chunk.
+const CHUNKS: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2a\r\ni|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n\r\n15\r\nh|192.0.2.10:6346|12\n\r\n0\r\n"
+
+test "after the last chunk the adapter waits for the empty line, and not for the end of the connection" {
+    let _ = check("whole", World { cues: [send(10, "$CHUNKS\r\n")] }, found(12, 2), 10)?
+    let _ = check("pause", World { cues: [send(10, CHUNKS), send(4000, "\r\n")] }, found(12, 2), 4010)?
+    let _ = check("CR, pause", World { cues: [send(10, "$CHUNKS\r"), send(4000, "\n")] }, found(12, 2), 4010)?
+    let _ = check("more", World { cues: [send(10, "$CHUNKS\r\n$MORE"), send(1, MORE)] }, found(12, 2), 10)?
+    for more in ["", "\r"] {
+        let _ = check("end", World { cues: [send(10, "$CHUNKS$more"), cue(5, .Close)] }, .ChunksCutShort, 15)?
+        let _ = check("silence", World { cues: [send(10, "$CHUNKS$more")] }, .TimedOut, 5000)?
+        let _ = check("cancelled", World { cues: [send(10, "$CHUNKS$more")], stop_at: .Some(300) }, .Cancelled, 300)?
+        let _ = check("reset", World { cues: [send(10, "$CHUNKS$more"), cue(5, .Reset)] }, .Broken, 15)?
+    }
+    // The head comes at once, so that only the chunks could gain time.
+    let size = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".len()
+    let slow: Vec<Cue> = [send(0, CHUNKS[0..size])]
+    for i in size..CHUNKS.len() { slow.push(send(100, CHUNKS[i..i + 1])) }
+    let _ = check("a byte every 100 ms", World { cues: move slow }, .TimedOut, 5000)?
+}
+
+test "a chunked answer is the same wherever its bytes are cut" {
+    let text = "$CHUNKS\r\n"
+    for cut in 1..text.len() { let _ = check("$cut", World { cues: [send(1, text[0..cut]), send(1, text[cut..text.len()])] }, found(12, 2), 2)? }
+}

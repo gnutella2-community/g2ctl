@@ -174,7 +174,7 @@ class Run(leaf.Run):
         """Waits until the client has read all that C sent, or has closed."""
         here, seen = (HERE, self.net.ports["C"]), 0
         while seen < 2:
-            rows = web.tcp_rows()
+            rows = web.tcp_rows(self.net.ports["C"])
             ours, theirs = rows.get((here, self.cache_peer)), rows.get((self.cache_peer, here))
             done = theirs is None or theirs[2] == "0" or (ours and ours[0] == 0 and theirs[1] == 0)
             seen = seen + 1 if done else 0
@@ -273,35 +273,44 @@ class Lab:
 
     # The decisive answer.
 
-    def decisive(self, order, hubs):
+    def decisive(self, order, hubs, by_chunks=False):
+        """With chunks the body is there before the pause, and only the empty line comes after it."""
         tie = order[0]
         for last, name, age in ((12, "A", 12), (99, "B", 30), (30, tie, 30), ("xx", None, None)):
             tail = self.net.line("A", last)
             body = self.prefix(order) + tail
             with self.run(hubs=hubs) as run:
                 run.asked()
-                run.say(web.head(len(body)) + body[: -len(tail)])
+                first, rest = web.head(len(body)) + body[: -len(tail)], tail
+                if by_chunks:
+                    first, rest = web.chunks(body[:30], body[30:-4], body[-4:]), b"\r\n"
+                run.say(first)
                 run.quiet()
                 time.sleep(QUIET)
                 run.quiet()
-                run.say(tail)
+                run.say(rest)
                 run.cache_closed()
                 if name is None:
                     run.ends("cache=Outcome.Refused { problem: Problem { reason: Reason.BadAge, line: 5 } }", 1, 1)
                     continue
                 run.full(name)
                 run.ends(self.session_text(self.heard(4, 3, name, age), CLOSED, negotiated=1, pings=1), 0, 2)
-                self.keep_times(run)
+                if not by_chunks:
+                    self.keep_times(run)
 
-    def cuts(self, first, step):
-        """Cuts the decisive answer in two at every place. The client reads each part alone."""
+    def texts(self):
+        """The decisive answer with a length, and in chunks that divide its lines."""
         body = self.prefix() + self.net.line("A", 12)
-        text = web.whole(body)
+        return web.whole(body), web.chunks(*web.divided(body, 37)) + b"\r\n"
+
+    def cuts(self, by_chunks, first, step):
+        """Cuts the decisive answer in two at every place. The client reads each part alone."""
+        text = self.texts()[by_chunks]
         for cut in range(first, len(text), step):
             self.pieces(text[:cut], text[cut:])
 
-    def byte_by_byte(self):
-        self.pieces(*(bytes([byte]) for byte in web.whole(self.prefix() + self.net.line("A", 12))))
+    def byte_by_byte(self, by_chunks):
+        self.pieces(*(bytes([byte]) for byte in self.texts()[by_chunks]))
 
     def pieces(self, *pieces):
         with self.run() as run:
@@ -330,11 +339,10 @@ class Lab:
             run.cache_closed()
             run.ends(text, 1, connections)
 
-    def timeout(self):
-        body = self.prefix() + self.net.line("A", 12)
+    def timeout(self, start):
         with self.run() as run:
             run.asked()
-            run.say(web.head(len(body)) + self.prefix())
+            run.say(start)
             run.cache_closed()
             if run.marks["cache closed"] - run.marks["start"] < web.DEADLINE:
                 raise Failure("the client gave up too early")
@@ -391,11 +399,10 @@ class Lab:
 
     # The stop signal.
 
-    def stop_in_pause(self):
-        body = self.prefix() + self.net.line("A", 12)
+    def stop_in_pause(self, start):
         with self.run() as run:
             run.asked()
-            run.say(web.head(len(body)) + self.prefix())
+            run.say(start)
             run.quiet()
             run.stop()
             run.cache_closed()
@@ -464,16 +471,27 @@ def scenarios(lab):
     late = "cache=Outcome.Refused { problem: Problem { reason: Reason.WrongNetwork, line: 6 } }"
     away = b"302 Found", b"Location: http://127.0.0.1:%d/\r\n" % net.ports["S"]
     others = PONG_LINE + net.line("A", 1, "192.0.2.10") + net.line("S", 1) + net.line("C", 1)
+    in_chunks = web.chunks(body[:30], body[30:-4], body[-4:])
+    no_end = "cache=Outcome.ChunksCutShort"
     stream, datagram = socket.SOCK_STREAM, socket.SOCK_DGRAM
     return [
         *((f"the four last lines, {order[0]} before {order[1]}, set given as {hubs}", lambda order=order, hubs=hubs: lab.decisive(order, hubs)) for order in ("AB", "BA") for hubs in ("AB", "BA")),
-        *((f"cut in two at every place, {i + 1} of 4", lambda i=i: lab.cuts(i + 1, 4)) for i in range(4)),
-        ("one byte at a time", lab.byte_by_byte),
+        *((f"the four last lines in chunks, {order[0]} before {order[1]}", lambda order=order: lab.decisive(order, "AB", by_chunks=True)) for order in ("AB", "BA")),
+        *((f"{name}cut in two at every place, {i + 1} of 4", lambda k=k, i=i: lab.cuts(k, i + 1, 4)) for k, name in enumerate(("", "chunks ")) for i in range(4)),
+        ("one byte at a time", lambda: lab.byte_by_byte(0)),
+        ("chunks, one byte at a time", lambda: lab.byte_by_byte(1)),
         ("only B is named", lambda: lab.one_session(PONG_LINE + net.line("B", 30), lab.heard(1, 1, "B", 30), "B")),
         ("another address with the port of A", lambda: lab.one_session(PONG_LINE + net.line("A", 1, "192.0.2.10") + net.line("B", 30), lab.heard(2, 2, "B", 30), "B")),
         ("a pong without networks", lambda: lab.one_session(b"i|pong|lab\n" + net.line("A", 5), lab.heard(1, 1, "A", 5, network="unstated"), "A")),
         ("the cache ends early", lambda: lab.no_session(f"cache=Outcome.CutShort {{ missing: {len(tail)} }}", web.head(size) + prefix, then=lambda run: run.cache.shutdown(socket.SHUT_WR))),
-        ("the cache stops sending", lab.timeout),
+        ("the cache stops sending", lambda: lab.timeout(web.head(size) + prefix)),
+        ("chunks, end before the empty line", lambda: lab.no_session(no_end, in_chunks, then=lambda run: run.cache.shutdown(socket.SHUT_WR))),
+        ("chunks, end in the empty line", lambda: lab.no_session(no_end, in_chunks + b"\r", then=lambda run: run.cache.shutdown(socket.SHUT_WR))),
+        ("chunks, silence before the empty line", lambda: lab.timeout(in_chunks)),
+        ("chunks, stopped before the empty line", lambda: lab.stop_in_pause(in_chunks)),
+        ("chunks without the last line end of the body", lambda: lab.no_session(line_end, web.chunks(body[:30], body[30:-1]) + b"\r\n")),
+        ("chunks and a trailer field", lambda: lab.no_session("cache=Outcome.Framing { fault: Fault.Trailer }", in_chunks + b"X: y\r\n\r\n")),
+        ("chunks and a length", lambda: lab.no_session("cache=Outcome.Framing { fault: Fault.LengthAndChunks }", in_chunks.replace(b"chunked\r\n", b"chunked\r\nContent-Length: %d\r\n" % size) + b"\r\n")),
         ("no last line end", lambda: lab.no_session(line_end, web.whole(body[:-1]))),
         ("another network in the last line", lambda: lab.no_session(late, web.whole(body + b"i|networks|gnutella\n"))),
         ("302 to S", lambda: lab.no_session("cache=Outcome.Status { code: 302 }", web.head(size, *away) + body)),
@@ -486,7 +504,7 @@ def scenarios(lab):
         ("the chosen hub ends without a ping", lab.hub_says_no_ping),
         ("the TCP port of the leaf is in use", lambda: lab.port_in_use(stream, datagram, "Tcp")),
         ("the UDP port of the leaf is in use", lambda: lab.port_in_use(datagram, stream, "Udp")),
-        ("stopped in the pause", lab.stop_in_pause),
+        ("stopped in the pause", lambda: lab.stop_in_pause(web.head(size) + prefix)),
         ("stopped together with the last line", lab.stop_with_last_line),
         ("stopped in the handshake", lab.stop_in_handshake),
         ("stopped after the pong", lab.stop_after_pong),

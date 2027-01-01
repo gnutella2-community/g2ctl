@@ -117,6 +117,21 @@ fn cache_of(text: str) -> World { World { cues: [Cue { after: ASK.len(), delay: 
 
 fn whole_of(body: str) -> World { cache_of("${status("200 OK", body.len())}$body") }
 
+/// This body in two chunks, which divide its last line, up to the line of the last chunk.
+fn chunks_of(body: str) -> str {
+    let cut = body.len() - 5
+    let text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let places: [(u64, u64); 2] = [(0, cut), (cut, body.len())]
+    for (start, stop) in places {
+        let size = stop - start
+        text.push("${"0123456789abcdef"[size / 16..size / 16 + 1]}${"0123456789abcdef"[size % 16..size % 16 + 1]}\r\n${body[start..stop]}\r\n")
+    }
+    "${text}0\r\n"
+}
+
+/// A cache that gives this body in chunks.
+fn chunked_of(body: str) -> World { cache_of("${chunks_of(body)}\r\n") }
+
 /// What the hub has when the leaf has said all that it says by itself.
 fn introduced() -> u64 { HELLO.len() + AGREED.len() + ABOUT.len() }
 
@@ -221,6 +236,9 @@ const CHOSEN: str = "cache=answer network=gnutella2 hosts=4 candidates=3 hub=127
 
 fn to_a(move hub: World) -> Trip { Trip { worlds: [whole_of("${first_lines(false)}h|127.0.0.1:$A|12\n"), hub] } }
 
+/// The same with an answer in chunks.
+fn to_a_by_chunks(move hub: World) -> Trip { Trip { worlds: [chunked_of("${first_lines(false)}h|127.0.0.1:$A|12\n"), hub] } }
+
 fn session_text(tcp: str, negotiated: u64, pings: u64, outcome: str) -> str {
     "$CHOSEN leaf=127.0.0.1:40001 tries=1 tcp=$tcp negotiated=$negotiated pings=$pings pongs=0 others=0 held=0 outcome=Outcome.$outcome"
 }
@@ -270,17 +288,55 @@ test "a stop counts at every place, and also between the two connections" {
     check_ran("after the pong", travel(0, false, to_a(move active))?, calls_to(A, 0), session_text("open", 1, 1, over_text("Cancelled", 0)), 1)
 }
 
+test "an answer in chunks leads to the same hub, and to none before its empty line" {
+    let start = first_lines(false)
+    for (last, port, age) in [(12u32, A, 12u32), (99, B, 30), (30, A, 30)] {
+        let ran = travel(0, false, Trip { worlds: [chunked_of("${start}h|127.0.0.1:$A|$last\n"), good_hub()] })?
+        check_ran("$last", ran, calls_to(port, 0), "cache=answer network=gnutella2 hosts=4 candidates=3 hub=127.0.0.1:$port age=$age $GOOD_END", 0)
+    }
+    let refused: [(str, str)] = [("h|127.0.0.1:$A|xx\n", "BadAge"), ("h|127.0.0.1:$A|12", "NoLineEnd")]
+    for (last, reason) in refused {
+        let ran = travel(0, false, Trip { worlds: [chunked_of("$start$last"), good_hub()] })?
+        check_ran(reason, ran, asked_only(), "cache=Outcome.Refused { problem: Problem { reason: Reason.$reason, line: 5 } }", 1)
+    }
+    let text = chunks_of("${start}h|127.0.0.1:$A|12\n")
+    for more in ["", "\r"] {
+        let ended = cache_of("$text$more")
+        ended.cues.push(Cue { after: 0, delay: 0, act: .Close })
+        check_ran("end", travel(0, false, Trip { worlds: [move ended, good_hub()] })?, asked_only(), "cache=Outcome.ChunksCutShort", 1)
+        check_ran("silence", travel(0, false, Trip { worlds: [cache_of("$text$more"), good_hub()] })?, asked_only(), "cache=Outcome.TimedOut", 1)
+        let stopped = cache_of("$text$more")
+        stopped.stop_at = .Some(300)
+        check_ran("stop", travel(0, false, Trip { worlds: [move stopped, good_hub()] })?, asked_only(), "cache=Outcome.Cancelled", 1)
+        let paused = cache_of("$text$more")
+        paused.cues.push(Cue { after: 0, delay: 4000, act: text_of("\r\n"[more.len()..2]) })
+        check_ran("pause", travel(0, false, Trip { worlds: [move paused, good_hub()] })?, calls_to(A, 0), "$CHOSEN $GOOD_END", 0)
+    }
+    check_ran("trailer", travel(0, false, Trip { worlds: [cache_of("${text}X: y\r\n\r\n"), good_hub()] })?, asked_only(), "cache=Outcome.Framing { fault: Fault.Trailer }", 1)
+}
+
+test "after an answer in chunks a stop and a failed hub count as after any other" {
+    let between = good_hub()
+    between.stop_at = .Some(10)
+    check_ran("between", travel(0, false, to_a_by_chunks(move between))?, asked_only(), "$CHOSEN tcp=none reason=stopped", 1)
+    let refused = travel(0, false, to_a_by_chunks(World { refuses: true }))?
+    check_ran("refused", refused, calls_to(A, 0), session_text("failed", 0, 0, "NotConnected { reason: Connection refused }"), 1)
+    let busy = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of("GNUTELLA/0.6 503 Busy\r\n\r\n") }] }
+    check_ran("503 of the hub", travel(0, false, to_a_by_chunks(move busy))?, calls_to(A, 0), session_text("open", 0, 0, over_text("Refused { code: 503 }", 0)), 1)
+}
+
 test "every cut of the decisive answer gives the same run" {
     let body = "${first_lines(false)}h|127.0.0.1:$A|12\n"
-    let text = "${status("200 OK", body.len())}$body"
     let want = "$CHOSEN $GOOD_END"
-    for cut in 1..text.len() {
-        let cache = World { cues: [Cue { after: ASK.len(), delay: 1, act: text_of(text[0..cut]) }, Cue { after: 0, delay: 1, act: text_of(text[cut..text.len()]) }] }
-        check_ran("$cut", travel(0, false, Trip { worlds: [move cache, good_hub()] })?, calls_to(A, 0), want, 0)
+    for text in ["${status("200 OK", body.len())}$body", "${chunks_of(body)}\r\n"] {
+        for cut in 1..text.len() {
+            let cache = World { cues: [Cue { after: ASK.len(), delay: 1, act: text_of(text[0..cut]) }, Cue { after: 0, delay: 1, act: text_of(text[cut..text.len()]) }] }
+            check_ran("$cut", travel(0, false, Trip { worlds: [move cache, good_hub()] })?, calls_to(A, 0), want, 0)
+        }
+        let bytes = World {}
+        for i in 0..text.len() { bytes.cues.push(Cue { after: ASK.len(), delay: 1, act: text_of(text[i..i + 1]) }) }
+        check_ran("bytes", travel(0, false, Trip { worlds: [move bytes, good_hub()] })?, calls_to(A, 0), want, 0)
     }
-    let bytes = World {}
-    for i in 0..text.len() { bytes.cues.push(Cue { after: ASK.len(), delay: 1, act: text_of(text[i..i + 1]) }) }
-    check_ran("bytes", travel(0, false, Trip { worlds: [move bytes, good_hub()] })?, calls_to(A, 0), want, 0)
 }
 
 test "whichever wait fails, all that was opened is closed" {
@@ -347,7 +403,8 @@ test "a generated run makes only the calls that its answer allows" (seed: u64, m
     let kind = t.pick(13)
     let hub_kind = t.pick(8)
     let body = if kind == 10 { "${d.body}h|127.0.0.1:$A|xx\n" } else { d.body.clone() }
-    let text = "${status(if kind == 11 { "503 Service Unavailable" } else { "200 OK" }, body.len())}$body"
+    let by_chunks = t.bool() && kind != 11
+    let text = if by_chunks { "${chunks_of(body)}\r\n" } else { "${status(if kind == 11 { "503 Service Unavailable" } else { "200 OK" }, body.len())}$body" }
     let sent = if kind == 8 || kind == 9 || kind == 12 { text.len() - 1 - t.pick(body.len()) } else { text.len() }
     let cache = World {}
     let at: u64 = 0
@@ -375,7 +432,7 @@ test "a generated run makes only the calls that its answer allows" (seed: u64, m
     let heard = "cache=answer network=gnutella2 hosts=${d.hosts} candidates=${d.known}"
     if kind >= 8 {
         want.text = match kind {
-            8 => "cache=Outcome.CutShort { missing: ${text.len() - sent} }",
+            8 => if by_chunks { "cache=Outcome.ChunksCutShort" } else { "cache=Outcome.CutShort { missing: ${text.len() - sent} }" },
             9 => "cache=Outcome.TimedOut",
             10 => "cache=Outcome.Refused { problem: Problem { reason: Reason.BadAge, line: ${d.hosts + 2} } }",
             11 => "cache=Outcome.Status { code: 503 }",
