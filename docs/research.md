@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Sixteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a) and the [request for one over HTTP](#sixteenth-experiment) (M9b). The results of the first six and of the last seven are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Seventeen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b) and the [way from the answer to a session](#seventeenth-experiment) (M9c). The results of the first six and of the last eight are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -2066,6 +2066,151 @@ These hold for version 0.0.26:
 - An interrupted write is not simulated. Interrupted reads are, and both go through the same check.
 - The scripted socket shows what the adapter does with rare events, not that a real socket gives them.
 - One computer, Linux x86-64 under WSL2. The code of the earlier experiments on sockets did not change, so they were not repeated.
+
+## Seventeenth experiment
+
+**Question.** Can one Blood process ask a test web cache, choose a hub among those that are allowed only after the whole answer is valid, and exchange Gnutella2 packets with that hub?
+
+Yes, with a cache and hubs that this experiment wrote, all on one computer. The process joins the HTTP exchange of the [sixteenth experiment](#sixteenth-experiment) and the leaf of the [tenth](#tenth-experiment). Neither was changed. It is an executable of its own, and `g2ctl` is the same as before.
+
+### Source (M9c)
+
+No new source was needed. The answer follows the [rules of the fifteenth experiment](#rules-of-this-reader), the HTTP part those of the [sixteenth](#rules-of-this-client), and the handshake, the `/LNI`, the ping and the pong those of the [tenth](#source-m7c), each with its revisions there.
+
+**These rules are of this laboratory,** and not of Gnutella2 or of web caches: the lowest age wins, only two hubs are allowed, and there is one attempt. The answers name hosts at `127.0.0.1` because the test hubs are there. They are synthetic, and say nothing about the answers of a cache in use.
+
+### The decisive answer
+
+The cache C, the hubs A and B and a listener S have four ports of `127.0.0.1`. The client knows the port of C and the set of A and B. Nothing tells it which one to take, and S is not in the set. All answers begin with these lines, and then the cache waits:
+
+```text
+i|pong|lab|gnutella2
+h|127.0.0.1:{S}|1
+h|127.0.0.1:{A}|90
+h|127.0.0.1:{B}|30
+```
+
+During the wait the client has read every byte, has printed nothing, and has one socket, that to C. The kernel has counted one connection. Then one more line comes, of the same length each time:
+
+| Last line | Expected | Observed on TCP |
+|---|---|---|
+| `h\|127.0.0.1:{A}\|12` | A, with age 12 | The same |
+| `h\|127.0.0.1:{A}\|99` | B, with age 30. A keeps 90 | The same |
+| `h\|127.0.0.1:{A}\|30` | A, with age 30: a tie, and A came first | The same |
+| `h\|127.0.0.1:{A}\|xx` | The answer is refused, and there is no session | The same |
+
+The four runs use the same listeners and a new process each. They were repeated with the two allowed ports in the other order, which changed nothing, and with B before A in the answer, which changed only the tie.
+
+### Rules of this path
+
+1. **One request,** as in the sixteenth experiment, with its limits and its five seconds. Only an answer that the reader accepts goes on. Everything else ends the run.
+2. **The choice,** in [`discovery.blood`](../discovery.blood). A host counts if its address is `127.0.0.1` and its port is one of the two. The address is compared first, so another address with the port of A is never read as A. Among these hosts the lowest age wins, as the reader gives it, and then the one that came first. The result has a type that no other namespace can make.
+3. **The plan is checked first.** Ports that are zero or the same end the run before any connection. Only the port of the leaf can be left to the system.
+4. **No host and no allowed host are told apart.** A pong without networks is valid, and the report says `network=unstated`.
+5. **The stop signal is asked for between the two connections,** in [`discovery/path.blood`](../discovery/path.blood). Nobody reads it, so it is still there. Without this step the leaf would look only after it had started to connect.
+6. **The session.** The HTTP socket is closed. The leaf opens its TCP listener and its UDP socket on one port, and only then connects, once, with the timers of the tenth experiment. It sends no datagram. If a port is taken, it closes the other socket and does not connect.
+7. **Nobody else is asked.** After a refusal, an early end or a failed connection there is no second hub, no second request, and no look at the hubs that a refusal names.
+
+The report has one line. It says how far the run came: the answer, the choice, the address of the leaf, the connection, the handshake, the pings and the end. For this leaf, the end of the handshake and the start of the active session are one step. The report cannot say that the hub received the pong. That is for the hub, which checks it on the same connection. `pongs` counts those that the leaf received, and is 0 here. When the attempt to connect is stopped or runs out of time, the report says `tcp=unfinished`: the hub can have a connection that the leaf never saw open.
+
+### Results (M9c)
+
+All 32 scenarios pass on TCP, in 214 runs of the client. The hub saw in every whole session: the three blocks, a `Listen-IP` and an `NA` with the address where the kernel has both sockets of the leaf, one `/LNI`, and the pong `08 50 4F` after the ping `48 00 50 49`. The source port of the connection is another one.
+
+| The answer of the cache | End of the run, without a session |
+|---|---|
+| Ends early, stops, or its last line has no end | Cut short, timeout, refused |
+| A last line that names another network | Refused |
+| Status 302 to S, or 503 | The status |
+| A `u` line and no host | `no-host` |
+| Only S, C and another address with the port of A | `none-allowed` |
+
+| After A was chosen, while B listens | End of the run |
+|---|---|
+| A answers 503, and names B in `X-Try-Hubs` | `Refused { code: 503 }` |
+| A ends inside its answer | `CutShort` |
+| A does not listen | `NotConnected` |
+| A ends the session before a ping | `Closed`, with `pings=0` and exit code 1 |
+| The TCP or the UDP port of the leaf is taken | `unbound`, and no connection |
+| The signal comes in the pause, or together with the last line | Cancelled, before any choice |
+| The signal comes in the handshake, or after the pong | Cancelled, and the session is closed |
+
+In none of them did anything reach B or S.
+
+**How attempts are counted.** A quiet listener does not show that nobody tried elsewhere. So [`discovery/network.py`](../discovery/network.py) works only in a network namespace that has nothing but loopback. There it reads counters of the kernel before and after each run, for IPv4 and IPv6: connections started, attempts without a route, and datagrams sent. It first does one of each itself, and checks that the right counter moves. The first is 2 for a run with a session, also when A does not listen, and 1 without one. The others stay at 0. It also looks for connections that wait in any of the four listeners, and at the end for descriptors that the client left open.
+
+### Tests (M9c)
+
+- **The choice, in CI.** Four tests in [`discovery_tests.blood`](../discovery_tests.blood). One is generated. It draws hosts, ages and pieces, and works out the choice from what it drew, without the text.
+- **The whole path, with scripted sockets.** [`discovery/path_tests.blood`](../discovery/path_tests.blood) puts two of the worlds of the sixth experiment one after another, with one clock. The tests compare the list of all calls to listen, bind, connect and close, with their addresses, also those that fail. The decisive answer is cut in two at every place and given one byte at a time. Every wait of a good run is made to fail once, and then the calls that open and those that close are counted: there are as many of both.
+- **Generated runs of the path.** The test draws the answer, its pieces and their times, what goes wrong in HTTP and what the hub does. Nothing is discarded. 20,000 seeds pass in about 20 seconds: in 47 % an allowed hub is chosen, in 39 % HTTP or the body fails, and in 14 % there is no allowed hub.
+
+Foreign addresses are in the tests above, and in two answers on TCP that lead to no connection with them.
+
+### Deliberate defects (M9c)
+
+These were chosen before the code. The numbers are failing tests, and for TCP failing scenarios of 32:
+
+| Defect | Root tests, in CI | Client without TCP, 10 tests | TCP |
+|---|---:|---:|---:|
+| The exchange ends before the whole answer | 4 | 2 | 11 |
+| The first port of the set is taken | 3 | 3 | 6 |
+| Only the port is compared | 2 | 2 | not run |
+| A repeated host keeps its first age | 8 | 5 | 17 |
+| A tie goes to the later host | 3 | 2 | 4 |
+| The leaf starts after a late error in the body | 6 | 2 | 5 |
+| The other hub is tried after a failure | 0 | 3 | 4 |
+| The signal is not asked for between the connections | 0 | 3 | 0 |
+| Any host at any port is allowed | 3 | 7 | not run |
+| A hub is taken when none of the set is named | 2 | 1 | 1 |
+| Ports that are the same are accepted | 1 | 1 | 1 |
+
+The two rows without TCP weaken the limits to the allowed hubs, so they ran with scripted sockets only. **CI does not find two of the defects,** the second hub and the lost signal, because it does not build this client. The lost signal shows in no scenario on TCP either: no test there can place it between the two connections. With 2000 seeds the generated runs of the path find all but the last. One case of the second hub was reduced and replayed: it fails with the defect and passes without it.
+
+**Failures on the way.** The first test of the choice failed before there was one, as it should. The simulated path had one wrong failure: the script reported the error of the second connection before anybody had opened it. That was a mistake in the test. The review found no defect in the choice or in the two parts that the client joins, and one wrong word in its report: a stopped attempt to connect was called `failed`. **Added after the first results:** the hub that names another one, the hub that stays silent, the look at open descriptors, and the check that the counters of the kernel move.
+
+### Time and memory (M9c)
+
+Medians of 12 whole sessions, measured by the test network. Its own work is in them:
+
+| Step | Time |
+|---|---:|
+| Start of the process to the whole request at C | 0.7 ms |
+| Last line to the end of the HTTP connection | 0.1 ms |
+| From there to the first block at the hub | 1.4 ms |
+| First block to the `/LNI` | 2.5 ms |
+| `/LNI` to the pong | 0.1 ms |
+
+**Allocated on the way,** as a sum and in one run: 13,056 bytes for the HTTP part, none for the choice, 8224 for the look at the signal, which is the queue of Blood, and 27,248 for the leaf. The choice itself takes 8 bytes. The process had at most 2.4 MB of resident memory. After the report it has no socket and no file open but its three streams and the queue with which it waits for the end of its input.
+
+`scripts/verify.sh` takes about as long as before, and the new script about 15 seconds with its build. The code of this experiment is commit `cf24630bf7c14a49c2149545cfeee92da1fd841a`.
+
+### Run it (M9c)
+
+```sh
+scripts/gwc-discovery.sh
+```
+
+It needs Linux, Python 3.9 or later and `unshare` from util-linux, and a system that lets a user make a network namespace. Without one it stops after the tests without TCP. Do not point the client at another program.
+
+### What Blood was like to use for M9c
+
+These hold for version 0.0.26:
+
+- **The two parts joined without a change.** Each gives back a value that says how it ended, so the path is a few lines. `match` makes it name each end.
+- **`defer` did the cleaning.** Each part closes its sockets when its function returns, whatever the reason, so the HTTP connection is over before the leaf begins. The test with a failing wait confirmed it at each place.
+- **A private field was enough** for a destination that only the choice can make. It holds inside one namespace only, so the files of this client could still get round it.
+- One directory for each package was a nuisance: two files named `link.blood` need other names for the build.
+- No confirmed compiler or library defect was found.
+
+### Limits (M9c)
+
+- The cache and the hubs belong to this experiment. Nothing here shows interoperability, or that a cache in use answers like this.
+- **A test with a cache in use needs more first:** the client has to read chunked bodies, which many servers send, and the rules for the choice have to be thought through again.
+- A signal that comes after the look between the two connections can find the leaf with its connection started, to the chosen hub only. It then ends there.
+- If the system picks the port of the leaf, it could be that of an allowed hub that is not running. The leaf would then reach itself. Here the test network holds both ports.
+- The leaf would take a connection or a datagram that somebody sends to its own port, as in the tenth experiment, and this report does not say so. The test network sends none.
+- One computer, Linux x86-64 under WSL2, and one connection at a time. The experiments with datagrams were not repeated, because no file that they use has changed.
 
 ## Three kinds of evidence
 

@@ -1,0 +1,10 @@
+// The manifest of the experiment that goes from the answer of a web cache to a Gnutella2 session,
+// apart from the command line in the parent directory. scripts/gwc-discovery.sh builds it in a
+// temporary directory, together with the two engines and their adapters. `.Net` is wider than the
+// experiment: it allows any address, and only the two adapters and ../bind-first/bound.blood keep
+// it to 127.0.0.1.
+Package {
+    name: "g2ctl-discovery"
+    entry: "g2ctl.discovery.main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+}

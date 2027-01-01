@@ -1,0 +1,71 @@
+/// The executable of the experiment that goes from the answer of a web cache to a session. It is
+/// not part of the command line of g2ctl.
+namespace g2ctl.discovery
+
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-discovery CACHE_PORT LISTEN_PORT HUB_PORT HUB_PORT\n\nAsks the test cache at 127.0.0.1:CACHE_PORT for Gnutella2 hosts, once. If its whole answer\nnames one of the two hubs at 127.0.0.1:HUB_PORT, runs one leaf session with the one that\nhas the lowest age. The order of the two ports has no meaning. The leaf listens on\n127.0.0.1:LISTEN_PORT, or on a port that the system picks for 0. All ports are different.\nUse it only for the experiment in docs/research.md. Input on stdin, or its end, stops it.\n"
+
+const STDIN: i32 = 0
+
+/// One line on how far the run came, with the exit code: 0 only if the hub ended the session
+/// after at least one ping, and every byte of the leaf was written. That the hub received the
+/// pong is for the hub to say.
+priv fn report(move ending: Ending) -> (str, u8) {
+    let (heard, after) = match move ending {
+        .NoAnswer { outcome } => return ("cache=$outcome\n", 1),
+        .Answered { heard, after } => (heard, after),
+    }
+    let text = "cache=answer network=${if heard.names_network { "gnutella2" } else { "unstated" }} hosts=${heard.hosts} candidates=${heard.candidates}"
+    let code: u8 = 1
+    match after {
+        .NoHost => text.push(" hub=none reason=no-host"),
+        .NoneAllowed => text.push(" hub=none reason=none-allowed"),
+        .Stopped { hub } => text.push("${chosen(hub)} tcp=none reason=stopped"),
+        .NotBound { hub, problem } => text.push("${chosen(hub)} tcp=none reason=unbound on=${problem.on} tries=${problem.tries} error=${problem.reason}"),
+        .Session { hub, bound } => {
+            let now = bound.report
+            // Without an answer of the system, the hub can have a connection that the leaf never saw open.
+            let tcp = match now.outcome {
+                .Over { .. } => "open",
+                .NotConnected { .. } => "failed",
+                .ConnectTimedOut | .ConnectCancelled => "unfinished",
+            }
+            if now.outcome is .Over { end } && end.reason == .Closed && end.unsent == 0 && now.pings > 0 { code = 0 }
+            text.push("${chosen(hub)} leaf=127.0.0.1:${bound.endpoint.port} tries=${bound.tries} tcp=$tcp negotiated=${now.connected} pings=${now.pings} pongs=${now.pongs} others=${now.others} held=${now.held} outcome=${now.outcome}")
+        }
+    }
+    ("$text\n", code)
+}
+
+priv fn chosen(hub: Hub) -> str { " hub=127.0.0.1:${hub.port} age=${hub.age}" }
+
+/// Reads the four ports. Only the second can be zero.
+priv fn parse_plan(args: Vec<str>) -> Option<Plan> {
+    if args.len() != 4 { return .None }
+    let ports: Vec<u16> = []
+    for i in 0..4 {
+        if i == 1 && args[i] == "0" { ports.push(0); continue }
+        let .Some(port) = g2ctl.loopback.parse_port(args[i]) else { return .None }
+        ports.push(port)
+    }
+    let made: Option<Plan> = try plan(ports[0], ports[1], ports[2], ports[3])
+    made
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, g2ctl.session.BadIdentity, g2ctl.tree.Unwritable } {
+    let .Some(plan) = parse_plan(std.os.args()) else {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let ending = try { run(plan, STDIN, g2ctl.loopback.who())? } catch {
+        // For one, Linux cannot wait for a plain file or /dev/null on standard input.
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_err_bytes("g2ctl-discovery: the system cannot wait for the sockets and standard input\n")?
+            return 1
+        }
+        _ => ?,
+    }
+    let (text, code) = report(ending)
+    std.sys.Stdio.write_out(text)?
+    g2ctl.loopback.stay()?
+    code
+}
