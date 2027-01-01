@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Eighteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c) and the [answers in chunks](#eighteenth-experiment) (M9d.1). The results of the first six and of the last nine are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Nineteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1) and the [request over TLS](#nineteenth-experiment) (M9d.2). The results of the first six and of the last ten are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -2366,7 +2366,169 @@ These hold for version 0.0.26:
 - **Still no HTTP client.** It refuses chunk extensions, which a reader must ignore, and trailer fields. It also refuses other transfer codings, interim answers, and a body that ends with the connection. A cache in use may send any of them.
 - The test servers belong to this experiment, and nothing here shows interoperability.
 - The limits for lines, chunks and framing are guesses. No server was measured.
-- No name lookup, TLS, IPv6 or second request.
+- No name lookup, TLS, IPv6 or second request. The [nineteenth experiment](#nineteenth-experiment) took up TLS.
+- One computer, Linux x86-64 under WSL2.
+
+## Nineteenth experiment
+
+**Question.** Can a client send one request to a web cache over an authenticated channel, give the original bytes of HTTP to the reader in Blood, and return a useful summary when the addresses in the answer have to stay private?
+
+Yes, with a test server on this computer. The client is two processes: Python and OpenSSL have the connection, and Blood has HTTP and the answer. So this says nothing about TLS in Blood. No cache in use was asked, and no command here can ask one.
+
+### Source (M9d.2)
+
+- The request, the rules for HTTP and those for the body are those of the [sixteenth](#sixteenth-experiment) and [eighteenth](#eighteenth-experiment) experiments, and the same code.
+- [Python's `ssl`](https://docs.python.org/3/library/ssl.html) and [`ipaddress`](https://docs.python.org/3/library/ipaddress.html).
+- IANA's [registry of special-purpose IPv4 addresses](https://www.iana.org/assignments/iana-ipv4-special-registry/), for the addresses that are not ordinary public ones.
+
+### Shape
+
+[`channel.py`](../gwc-https/channel.py) does these steps once and in this order. Any problem is the end:
+
+1. It clears its environment, and reads the file with the trusted authorities.
+2. It asks the resolver once for the IPv4 addresses of the name.
+3. It takes the first address. If there is none, or one of them is not public, it connects to nobody.
+4. It connects to that number once. The name is not looked up again.
+5. It does the TLS handshake, and checks the chain, the name and the dates.
+6. Only now it starts the engine, [`gwc-https/engine.blood`](../gwc-https/engine.blood). So there is no byte of HTTP before the certificate is verified.
+7. It carries bytes both ways through pipes and changes none. The engine ends when it has its result, and the connection is closed then.
+
+The engine writes its request to standard output, reads the answer from standard input, and writes one line to standard error. Its manifest has no network, and the compiler refuses a use of it.
+
+- **The name.** It goes to the resolver with a dot at the end, so that no suffix of the local network is added.
+- **TLS.** Version 1.2 or later. The name has to be in the list of names of the certificate. The client offers only `http/1.1` in ALPN. A server that does not answer that is accepted, and the line says `alpn=none`. There is no option to ask for less.
+- **Time.** 15 seconds for everything, from the start of the first process. The engine keeps its five seconds for HTTP, which start with it. A resolver that hangs cannot be stopped from inside, so it is asked in a thread that ends with the process.
+- **Memory.** Each direction holds one piece of 4096 bytes at most. When a pipe is full, nothing more is read from the connection.
+- **Order of two problems.** As before for HTTP. A connection that ends without the closing message of TLS counts as failed, and not as the end of the answer.
+
+### What comes out
+
+One line of fixed fields. With the two fragments of the sixteenth experiment in chunks:
+
+```text
+phase=answer outcome=answer reason=- tls=1.3 alpn=http/1.1 http=200 framing=chunked hosts=2 duplicates=1 candidates=1 caches=0 other=0 network=gnutella2 resolve_ms=2 connect_ms=0 tls_ms=2 http_ms=0 total_ms=39
+```
+
+- A `-` is for what is not known, and `0` is a zero. Counts are there only for a whole, accepted answer.
+- The words come from lists in the program. `limit` and `unsupported` are about this experiment, `malformed` and `refused` about the answer.
+- No address, name, header, text of the server, certificate or exception is in it. The first process checks the line of the engine against the lists before it prints it.
+
+### The decisive cases (M9d.2)
+
+Expected before the code, and observed. Only the certificate that is not valid yet came later, from the review. "TLS" ran over TLS on loopback. "Before TLS" ended earlier. In all of them the resolver was a list in the test, and an address only named a port of `127.0.0.1`.
+
+| Case | Requests | Result | How |
+|---|---:|---|---|
+| Trusted authority and right name, with a length or in chunks | 1 | The counts of `g2ctl gwc inspect`, while the server keeps the connection open | TLS |
+| The same server with another name, a certificate that is over or not valid yet, or an unknown authority | 0 | `certificate`, and no byte of HTTP | TLS |
+| No address, a private one, or a private one beside a public one | 0 | No connection | Before TLS |
+| Two addresses, and the first refuses | 0 | One attempt | Before TLS, with a real refusal |
+| 302 to a second listener, 503, HTTP/1.0 | 1 | Nobody else is contacted | TLS |
+| The last chunk and CR, and then silence or the end | 1 | `timed-out` or `cut-short`, no counts | TLS |
+| A valid answer without a host | 1 | Accepted, with zero candidates | TLS |
+| Hosts, and then a line that is wrong | 1 | `refused`, no counts | TLS |
+
+### Tests (M9d.2)
+
+- **The engine:** 6 tests, five of them with a scripted pipe and clock.
+- **The channel without TLS:** 20 tests. In some of them the connection takes one byte at a time or the engine does not read, in an order that is the same in each run. Others try each block of IANA's registry and the addresses beside it. That a slow server stops the request is shown only here.
+- **TLS on loopback:** 54 scenarios, each run once, in a network namespace that has only the loopback interface. They made 49 connections, and the kernel counted the same number, no attempt without a route and no datagram. One scenario visits the second listener on purpose, to show that a visit is seen.
+- **Hostile surroundings.** Every client starts with variables that name another authority, another configuration of OpenSSL, a file for the keys of the session, and proxies. Python's option `-I` ignores the one for the keys, so one scenario runs without it. The proxies and the options of the resolver have nobody here who reads them.
+- **Nothing told.** The server and the resolver of the test put a marker in the certificate, the headers, the answer and an exception. No output had it, or the name or an address, every reason was compared with the expected one, and no file was left.
+- **Stopping.** A signal ended the client within a second while the resolver or the connection was waiting, in the handshake, and in the answer, there with the engine. After a signal that cannot be caught, the engine ended by itself.
+- All of this passed with Python 3.14.11 and OpenSSL 3.5.10, and with Python 3.12.3 and OpenSSL 3.0.13.
+
+CI runs none of these. It runs the tests of the HTTP reader, which did not change apart from the name in the request.
+
+### Deliberate defects (M9d.2)
+
+The numbers are failing tests, and for TLS failing scenarios of 54. These were chosen before the code:
+
+| Defect | Engine | Without TLS | TLS |
+|---|---:|---:|---:|
+| A second address is tried after a failure | 0 | 0 | 3 |
+| The name is looked up again before the connection | 0 | 0 | 45 |
+| A redirect starts a second request | 0 | 0 | 1 |
+| The name in the certificate is not checked | 0 | 1 | 2 |
+| The request goes out before the handshake | 0 | 0 | 40 |
+| A CRLF at the end of a piece is lost | 0 | 1 | 2 |
+| The engine tells an address of the answer | 2 | 0 | 13 |
+| The client waits for the end of the connection | 0 | 5 | 24 |
+| Any certificate is taken | 0 | 1 | 6 |
+| Private addresses are left out of a mixed result | 0 | 1 | 1 |
+| Only `is_global` of Python decides what is public | 0 | 1 | 1 |
+| The resolver is asked in the main thread | 0 | 0 | 2 |
+| The environment is kept | 0 | 0 | 12 |
+| The relay reads ahead without a limit | 0 | 1 | 0 |
+| The engine is left running at the end | 0 | 0 | 1 |
+| The text of an exception is printed | 0 | 0 | 2 |
+
+These came from the review. The tests missed them at first:
+
+| Defect | Engine | Without TLS | TLS |
+|---|---:|---:|---:|
+| The text of an exception is the reason | 0 | 0 | 2 |
+| The connection is made without a time limit | 0 | 0 | 2 |
+| The time counts from the first look at the clock | 0 | 1 | 0 |
+| One of the signals is not caught | 0 | 0 | 1 |
+| Older versions of TLS are allowed | 0 | 1 | 0 |
+| Another port is used | 0 | 2 | 0 |
+| A suffix of the local network may be added to the name | 0 | 1 | 0 |
+| Ctrl-C also reaches the engine | 0 | 0 | 1 |
+| The variable for the keys of the session is kept | 0 | 0 | 1 |
+
+- **CI finds none of them,** because it builds neither process.
+- Over TLS a few are not seen. The client then does the same on loopback, or the server and OpenSSL refuse first.
+- **Two predictions were wrong.** The tests without TLS did not find the lost CRLF at first, and have a case for it since then. And TLS finds the defect with `is_global` too, because one scenario has a multicast address, and `is_global` takes that one.
+- Where many scenarios fail, the defect breaks every run, and the number says little.
+
+**Mistakes on the way.** In the tests, a scripted connection gave its answer before the request, one limit was compared with the wrong sum, and a word for the reason could be anything. Once the clock of this virtual machine was set back just after the certificates were made, and the client refused them as not valid yet. They now start a day earlier. And once the test server was still writing bytes after the answer when the client closed, and took that for a failure. In the client, the review found that Ctrl-C in a terminal reached the engine too, and that the resolver could add a suffix to the name. Both are corrected.
+
+### Time and memory (M9d.2)
+
+Three measurements on this computer, which ran nothing else:
+
+| | Both processes, over TLS | Engine alone |
+|---|---:|---:|
+| 63 bytes | 40 ms | 0.16 ms |
+| 65,536 bytes with a length | 41 ms | 0.37 ms |
+| 65,536 bytes in 4096 chunks | 41 ms | 0.50 ms |
+
+- **Both processes:** the median of 20 runs, from the start of Python to the line. Of that, TLS takes 2 ms and the resolver of the test 2 ms. The rest was not divided. It has the start of Python, the list of authorities and the start of the engine in it.
+- **The engine alone:** the median of 40 runs without TLS, from the request to the line, so without the start of its process.
+- **Resident memory:** at most 21.2 MB for Python and 2.0 MB for the engine, in 20 runs for each body. It was read just before the last byte, and does not grow with the body.
+- The eighteenth experiment has longer times for the reader, because it measured the build for tests. This is the normal build.
+- The code of this experiment is commit `74071d6acd202588dcca06d1bb527d3ac79d52b2`.
+
+### Run it (M9d.2)
+
+```sh
+scripts/gwc-https.sh
+```
+
+It takes about 20 seconds, 15 of them for the time limit. It needs the `openssl` command, the file `/etc/ssl/certs/ca-certificates.crt`, `unshare`, a Linux that lets users make namespaces, and Python 3.12 or later. The certificates are made for each run and deleted after it.
+
+### What Blood was like to use for M9d.2
+
+These hold for version 0.0.26:
+
+- Standard input and output were enough for a binary protocol between two processes.
+- **Waiting for a pipe needs a capability for something else.** `std.sys.Poll` asks for one of the capabilities `.Net`, `.Fs`, `.Process` and `.Tty`, also for standard input. The engine has `.Tty`, which it does not use otherwise. With it, the compiler still refuses the network.
+- The reader and its limits were used again without a change. A scripted standard input took one small layer.
+- No confirmed compiler or library defect was found.
+
+### Limits (M9d.2)
+
+- **No cache in use was asked.** The resolver was a list, and every connection went to `127.0.0.1`. The function that asks the resolver of the system was tested with a stand-in for that call, and it asked nobody.
+- The server belongs to this experiment, and nothing here shows interoperability.
+- **The limits of the HTTP reader stay,** so a valid answer can be refused.
+- The list of authorities of the system was read, and a server that it does not know was refused. No chain to one of them was verified.
+- No revocation of certificates, no IPv6, and no second attempt.
+- Why an answer has no host is not visible to this client.
+- The environment is cleared after Python has started, so variables of the dynamic linker still count. A signal in the first milliseconds, before the client is ready for it, ends it without its line.
+- A crash leaves no memory dump, unless the hard limit for dumps was already 0 and a program of the system collects them. Nothing keeps an administrator from reading the memory.
+- OpenSSL works through one message at a time without asking for the time. A server that is trusted and sends empty ones without a pause was not tried.
+- If nobody reads the output of the client, its last write can wait longer than the 15 seconds. The engine and the connection are over by then.
 - One computer, Linux x86-64 under WSL2.
 
 ## Three kinds of evidence
