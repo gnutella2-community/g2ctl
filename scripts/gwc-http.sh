@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Builds the experiment with a web cache over HTTP and runs it: one client and one test server,
-# two processes on this computer, over TCP on 127.0.0.1. scripts/verify.sh and CI do not run it.
+# two processes over TCP on 127.0.0.1, in a network namespace that has only the loopback interface.
+# With --offline it ends before that, after the tests without a connection. A number instead says
+# how often the mixed answers run. scripts/verify.sh does not run it, and scripts/verify-gwc.sh does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -20,11 +22,13 @@ step() {
 step "$blood" build -o "$work/g2ctl"
 mkdir "$work/src"
 cp gwc.blood gwc_http.blood main.blood hex.blood packet.blood frame.blood tree.blood loopback/wire_tests.blood gwc-http/*.blood "$work/src"
+here=$PWD
 cd "$work/src"
 step "$blood" check
 step "$blood" lint
-step "$blood" test
+step "$here/scripts/all-tests.sh" "$blood"
 step "$blood" build -o "$work/client"
-cd "$OLDPWD"
+cd "$here"
+[[ ${1-} == --offline ]] && exit
 echo "== gwc-http/cache.py"
-python3 -I gwc-http/cache.py "$work/client" "$work/g2ctl" "$@"
+scripts/alone.sh python3 -I gwc-http/cache.py "$work/client" "$work/g2ctl" "$@"
