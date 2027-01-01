@@ -40,11 +40,17 @@ priv fn run(ports: Ports, stop: i32) -> Ending needs { std.sys.Net, std.sys.Poll
     loop {
         match move turn {
             .Over { end } => return .Planned { names_network: answer.names_network, hosts: answer.hosts, candidates: answer.candidates.len(), tried, end },
-            .Try { attempt } => {
-                let (one, next) = g2ctl.hub_plan.carry_out(move attempt, stop, g2ctl.loopback.who())
-                tried.push(move one)
-                turn = move next
-            }
+            .Try { attempt } => match g2ctl.hub_plan.carry_out(move attempt, stop, g2ctl.loopback.who()) {
+                .Active { live, next } => {
+                    // The plan is over here, and the session is not.
+                    turn = move next
+                    tried.push(g2ctl.hub_plan.see_out(move live))
+                }
+                .Done { tried: one, next } => {
+                    turn = move next
+                    tried.push(move one)
+                }
+            },
         }
     }
 }

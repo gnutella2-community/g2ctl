@@ -27,6 +27,8 @@ struct Trip {
     opens_at: Option<u64> = .Some(0),
     /// The wait with this number fails, counted from one over the whole run.
     broken_wait: u64 = 0,
+    /// The first wait fails once the second hub has this many bytes.
+    broken_at: Option<u64> = .None,
     waits: u64 = 0,
     /// The connection to the first hub, closed by then, gives an event at this time, and another
     /// connection has its descriptor. Only the queue that knew the first one could give it, so the
@@ -63,6 +65,7 @@ fn wait_on(mut t: Trip, wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke,
     t.waits += 1
     if t.waits == t.broken_wait { return .Err(std.os.EIO) }
     let at = t.at
+    if t.broken_at is .Some(size) && at == 2 && t.worlds[at].got.len() >= size { return .Err(std.os.EIO) }
     if t.late_at is .Some(late) && at == 2 {
         let now = world_ms(t.worlds[at])
         let old_queue = t.worlds[at].queues_closed < t.queues_before + 2

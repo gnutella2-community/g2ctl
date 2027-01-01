@@ -1,0 +1,156 @@
+/// Tests of when a plan is over, with the scripted sockets of ../discovery/trip_tests.blood. Most of
+/// them carry out the plan themselves, as the client does, so they can look at it while the session
+/// with the second hub is still open.
+namespace g2ctl.session
+
+/// A hub that takes the leaf and then does this.
+fn taking(move then: Vec<Cue>) -> World {
+    let cues: Vec<Cue> = [Cue { after: HELLO.len(), delay: 0, act: text_of(TAKEN) }]
+    for cue in move then { cues.push(move cue) }
+    World { cues }
+}
+
+/// Asks the cache, tries A, and carries out the attempt at B.
+fn step_at_b() -> g2ctl.hub_plan.Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Answer { answer } = g2ctl.gwc_http.run(41000, STOP_FD)? else { fail unused() }
+    let .Some(three) = g2ctl.hub_plan.three([B, C, A]) else { fail unused() }
+    match g2ctl.hub_plan.begin(answer, three, false) {
+        .Try { attempt } => match g2ctl.hub_plan.carry_out(move attempt, STOP_FD, g2ctl.loopback.who()) {
+            .Active { live, next } => .Active { live, next },
+            .Done { tried, next } => match next {
+                .Try { attempt: second } => g2ctl.hub_plan.carry_out(move second, STOP_FD, g2ctl.loopback.who()),
+                .Over { end } => .Done { tried, next: .Over { end } },
+            },
+        },
+        .Over { .. } => fail unused(),
+    }
+}
+
+/// A proposal cannot be dropped, so a test that finds one where there should be none carries it out.
+fn carry_out_rest(move turn: g2ctl.hub_plan.Turn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if move turn is .Try { attempt } {
+        match g2ctl.hub_plan.carry_out(move attempt, STOP_FD, g2ctl.loopback.who()) {
+            .Active { live, next } => { let _ = g2ctl.hub_plan.see_out(move live); carry_out_rest(move next) }
+            .Done { next, .. } => carry_out_rest(move next),
+        }
+    }
+}
+
+/// What a run showed at the moment when the plan was over, and what the session did afterwards.
+struct Both { at: Seen, tried: g2ctl.hub_plan.Tried, after: Seen }
+
+/// Goes to the activation of B, looks at the plan, and only then lets the session go on.
+fn watched(move first: World, move second: World) -> Both needs { std.test.Asserts } fails { std.sys.IoError } {
+    provide { WireOfTrip(to([move first, move second, good_hub()])), WireClock, WirePoll, WireNet } {
+        match step_at_b()? {
+            .Active { live, next } => {
+                let at = Wire.seen()
+                assert next is .Over { end: .Active }
+                carry_out_rest(move next)
+                Both { at, tried: g2ctl.hub_plan.see_out(move live), after: Wire.seen() }
+            }
+            .Done { tried, next } => {
+                std.test.fail_msg("B is not active")
+                carry_out_rest(move next)
+                Both { at: Wire.seen(), tried, after: Wire.seen() }
+            }
+        }
+    }
+}
+
+/// The calls until B is active: nothing of B is closed.
+fn calls_to_active() -> Vec<str> {
+    let calls = calls_of([A, B])
+    calls.truncate(calls.len() - 3)
+    calls
+}
+
+test "the plan is over when B has the last byte of the confirmation, and B is still open" {
+    // A gets no connection in its 4 seconds, so a time limit of A that was left would show later.
+    let both = watched(silent(), taking([
+        Cue { after: introduced(), delay: 60000, act: .Send { bytes: std.slice.to_vec(EMPTY_PING) } },
+        Cue { after: introduced() + EMPTY_PONG.len(), delay: 0, act: .Close },
+    ]))?
+    // Not even the /LNI is out, which is the first thing that an active session writes.
+    std.test.assert_eq("bytes at B", both.at.got, std.bytes.of_str("$HELLO_AGAIN$AGREED"))
+    std.test.assert_eq("calls", both.at.calls, calls_to_active())
+    std.test.assert_eq("time", both.at.now, 4010)
+    // B answers a minute later, so it was open all the time, and nobody else was asked.
+    std.test.assert_eq("calls at the end", both.after.calls, calls_of([A, B]))
+    std.test.assert_eq("time at the end", both.after.now, 64010)
+    // One wait each to write the /LNI, for the ping, to write the pong, and for the end. A time limit
+    // in between would be one more.
+    std.test.assert_eq("waits", both.after.waits - both.at.waits, 4)
+    assert both.tried.outcome == .Active && both.tried.port == B
+    assert both.tried.ending is .Ran { bound } && bound.report.pings == 1 && bound.report.outcome == .Over { end: End { reason: .Closed, unread: 0, unsent: 0 } }
+}
+
+test "an open session without a packet waits without a limit" {
+    // The script fails a wait that has no limit and that nothing can end.
+    let both = watched(silent(), taking([]))?
+    assert both.tried.outcome == .Active && both.tried.ending is .Broken { .. }
+    std.test.assert_eq("time", both.after.now, both.at.now)
+    std.test.assert_eq("calls", both.after.calls, calls_of([A, B]))
+}
+
+test "without the last byte of the confirmation there is no success" {
+    let ways: Vec<(str, Option<u64>, str)> = [("stop", .Some(3000), "Stopped"), ("time", .None, "ProtocolError")]
+    for (name, stop_at, want) in ways {
+        let short = taking([])
+        short.room = confirmed() - 1
+        short.stop_at = stop_at
+        // Without a third hub the script still has the bytes of B at the end. The calls show the rest.
+        let went = go(to([refusing(), move short]))
+        std.test.assert_eq("$name, bytes at B", went.seen.got.len(), confirmed() - 1)
+        std.test.assert_eq("$name, calls", went.seen.calls, calls_of([A, B]))
+        assert went.line.contains(" attempt=Outcome.$want ") && went.line.ends_with(" plan=End.$want\n")
+    }
+    let late = taking([Cue { after: introduced(), delay: 0, act: .Close }])
+    late.room = confirmed() - 1
+    late.drains_at = .Some(3000)
+    let both = watched(refusing(), move late)?
+    std.test.assert_eq("time of the last byte", both.at.now, 3000)
+    std.test.assert_eq("bytes at B", both.at.got.len(), confirmed())
+}
+
+test "however the session ends, the success stays, and no other hub is tried" {
+    let pong = introduced() + EMPTY_PONG.len()
+    let ping = Cue { after: introduced(), delay: 0, act: .Send { bytes: std.slice.to_vec(EMPTY_PING) } }
+    let ways: Vec<(str, Vec<Cue>, Option<u64>, str, u64, str)> = [
+        ("end before the ping", [Cue { after: introduced(), delay: 0, act: .Close }], .None, "unfinished", 0, "Closed"),
+        ("end after the pong", [ping.clone(), Cue { after: pong, delay: 0, act: .Close }], .None, "answered", 1, "Closed"),
+        ("reset", [Cue { after: introduced(), delay: 500, act: .Reset }], .None, "unfinished", 0, "Failed"),
+        ("stop", [], .Some(500), "unfinished", 0, "Cancelled"),
+    ]
+    for (name, cues, stop_at, exchange, pings, reason) in ways {
+        let hub = taking(cues.clone())
+        hub.stop_at = stop_at
+        let want = "$HEARD${no_to(A, 40001)} hub=127.0.0.1:41002 age=20 attempt=Outcome.Active exchange=$exchange leaf=127.0.0.1:40002 tries=1 pings=$pings pongs=0 others=0 held=0 outcome=Outcome.${over_as(reason)} plan=End.Active"
+        check_went(name, go(to([refusing(), hub.clone(), good_hub()])), calls_of([A, B]), want, if exchange == "answered" { 0 } else { 1 })
+        let both = watched(refusing(), move hub)?
+        std.test.assert_eq("$name, bytes at the activation", both.at.got.len(), confirmed())
+    }
+}
+
+test "an error of the system takes the success back only before the last byte" {
+    for (size, want) in [(confirmed() - 1, "LocalError"), (confirmed(), "Active")] {
+        let hub = good_hub()
+        hub.room = size
+        hub.drains_at = .Some(9000)
+        let trip = to([refusing(), move hub, good_hub()])
+        trip.broken_at = .Some(size)
+        let went = go(move trip)
+        std.test.assert_eq("calls", went.seen.calls, calls_of([A, B]))
+        std.test.assert_eq("line", went.line, "$HEARD${no_to(A, 40001)} hub=127.0.0.1:41002 age=20 attempt=Outcome.$want broken=Input/output error plan=End.$want\n")
+    }
+}
+
+test "an end in the same moment as the last byte leaves the success too" {
+    // B takes the last byte at 3000, when its own end is there to be read, and then resets.
+    let brief = taking([Cue { after: confirmed() - 1, delay: 2990, act: .Close }, Cue { after: confirmed(), delay: 0, act: .Reset }])
+    brief.room = confirmed() - 1
+    brief.drains_at = .Some(3000)
+    let went = go(to([refusing(), move brief, good_hub()]))
+    std.test.assert_eq("calls", went.seen.calls, calls_of([A, B]))
+    std.test.assert_eq("line", went.line, "$HEARD${no_to(A, 40001)} hub=127.0.0.1:41002 age=20 attempt=Outcome.Active exchange=unfinished leaf=127.0.0.1:40002 tries=1 pings=0 pongs=0 others=0 held=0 outcome=Outcome.Over { end: End { reason: Reason.Failed, unread: 0, unsent: ${ABOUT.len()} } } plan=End.Active\n")
+}

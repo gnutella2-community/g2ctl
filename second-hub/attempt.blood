@@ -3,6 +3,7 @@
 /// This file shares the namespace of ../hub_plan.blood, whose functions stay private. From outside,
 /// a plan goes on only with `carry_out`, which takes the hub from the attempt and finds the outcome
 /// itself. So nobody can give it the outcome of another hub.
+/// A plan is over when a session becomes active, and not when that session ends.
 namespace g2ctl.hub_plan
 
 /// The only address that this experiment connects to.
@@ -17,7 +18,7 @@ const HERE: [u8; 4] = [127, 0, 0, 1]
     Ran { bound: g2ctl.session.Bound },
     /// The leaf had no pair of sockets, so it did not connect.
     NotBound { problem: g2ctl.session.NotBound },
-    /// The system did not let the leaf wait. Whether it had connected is not known.
+    /// The system did not let the leaf wait. What the leaf had done by then is not known.
     Broken { reason: std.sys.IoKind },
     /// The leaf cannot say who it is, so it did not connect.
     NoIdentity,
@@ -36,14 +37,28 @@ pub fn three(ports: [u16; 3]) -> Option<Three> {
 /// Begins the plan for a whole answer.
 pub fn begin(answer: g2ctl.gwc.Answer, three: Three, stopped: bool) -> Turn { start(answer, three.permits, stopped) }
 
-/// Runs one leaf session with the proposed hub to its end, and gives what the plan says next. The
-/// session opens its own listener, UDP socket, connection, queue and clock, and closes them before
-/// it returns. So nothing of one attempt is left for the next: no event, no time limit, no port.
-pub fn carry_out(move attempt: Attempt, stop: i32, move about: g2ctl.session.Identity) -> (Tried, Turn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// A session that is active. Its attempt is reported already, and its plan is over. It has to be
+/// given to `see_out`.
+pub linear struct Live { priv port: u16, priv age: u32, priv leaf: g2ctl.session.Running }
+
+/// What became of an attempt, and what the plan says next.
+pub enum Step {
+    /// The session is active, and goes on. `next` is always the end of the plan.
+    Active { live: Live, next: Turn },
+    Done { tried: Tried, next: Turn },
+}
+
+/// Connects to the proposed hub, and returns when the session is active or cannot become active.
+/// The attempt is reported before the leaf waits for anything else. An attempt opens its own
+/// listener, UDP socket, connection, queue and clock, and one that is done has closed them. So
+/// nothing of it is left for the next: no event, no time limit, no port.
+pub fn carry_out(move attempt: Attempt, stop: i32, move about: g2ctl.session.Identity) -> Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let to = hub(attempt)
-    // No port of a sender and no message: this leaf sends no datagram.
     let ending: Ending = try {
-        .Ran { bound: g2ctl.session.run_bound(to.port, 0, .None, .None, stop, move about)? }
+        match g2ctl.session.start_leaf(to.port, stop, move about)? {
+            .Active { running } => return .Active { live: Live { port: to.port, age: to.age, leaf: running }, next: report(move attempt, .Active, false) },
+            .Over { bound } => .Ran { bound },
+        }
     } catch {
         g2ctl.session.NotBound { on, reason, tries } => .NotBound { problem: g2ctl.session.NotBound { on, reason, tries } },
         std.sys.IoError { kind, .. } => .Broken { reason: kind },
@@ -51,13 +66,21 @@ pub fn carry_out(move attempt: Attempt, stop: i32, move about: g2ctl.session.Ide
     }
     let outcome = outcome_of(ending)
     let tried = Tried { port: to.port, age: to.age, outcome, ending }
-    if outcome != .TcpRefused && outcome != .TcpTimedOut { return (tried, report(move attempt, outcome, false)) }
+    if outcome != .TcpRefused && outcome != .TcpTimedOut { return .Done { tried, next: report(move attempt, outcome, false) } }
     // Just before the next proposal, and not before the next connection: a signal that comes in
     // between reaches the session, which then ends at its first wait.
     match try g2ctl.loopback.is_stopped(stop) {
-        .Ok(stopped) => (tried, report(move attempt, outcome, stopped)),
-        .Err(_) => (tried, report(move attempt, .LocalError, false)),
+        .Ok(stopped) => .Done { tried, next: report(move attempt, outcome, stopped) },
+        .Err(_) => .Done { tried, next: report(move attempt, .LocalError, false) },
     }
+}
+
+/// Runs an active session to its end, and closes all of its sockets. However it ends, the plan stays
+/// as it is.
+pub fn see_out(move live: Live) -> Tried needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Live { port, age, leaf } = move live
+    let ending: Ending = try { .Ran { bound: g2ctl.session.finish_leaf(move leaf)? } } catch { std.sys.IoError { kind, .. } => .Broken { reason: kind } }
+    Tried { port, age, outcome: .Active, ending }
 }
 
 /// Only an error that the system gives for a connection that the other end refused, and the time

@@ -53,6 +53,24 @@ struct Link {
     report: Report,
 }
 
+/// A session that is active and not over, with its connection and its queue. It has to be run to
+/// its end.
+pub linear struct Live {
+    priv link: Link,
+    priv w: Waiter,
+    priv fd: std.os.Fd,
+    /// What the leaf waits for on the connection.
+    priv interest: std.sys.Interest,
+}
+
+/// How far a session came without a wait after the activation.
+pub enum Reached {
+    Active { live: Live },
+    /// It is over, and its sockets are closed. It can have been active, if its end came in the same
+    /// moment.
+    Over { report: Report },
+}
+
 /// What a wait found. With all of them false, only time has passed.
 @derive(Copy) struct Ready {
     stop: bool = false,
@@ -78,11 +96,20 @@ struct Waiter {
 /// read, or its other end closes. While it runs, what comes to `door` is taken too.
 /// The door stays open, and is the caller's to close.
 pub fn run(port: u16, stop: i32, identity: Identity, mut door: Door) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    match run_to_active(port, stop, identity, mut door)? {
+        .Active { live } => run_to_end(move live, mut door)?,
+        .Over { report } => report,
+    }
+}
+
+/// The first part of `run`. It returns as soon as the session is active, before it waits for
+/// anything else.
+pub fn run_to_active(port: u16, stop: i32, identity: Identity, mut door: Door) -> Reached needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let first = request(identity)?
     let greeting = node_information(identity)?
     let report = Report { outcome: .ConnectTimedOut, connected: 0, pings: 0, pongs: 0, others: 0, held: 0, waits: 0 }
     let w = Waiter { poller: std.sys.Poll.open()?, events: Vec.with_capacity(5), start: std.sys.Clock.now(), waits: 0 }
-    defer { let _ = try std.sys.Poll.close(mut w.poller) }
+    errdefer { let _ = try std.sys.Poll.close(mut w.poller) }
     std.sys.Poll.register(mut w.poller, stop, STOP, std.sys.Interest.of(.Readable))?
 
     let address = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
@@ -91,17 +118,19 @@ pub fn run(port: u16, stop: i32, identity: Identity, mut door: Door) -> Report n
         .Ok(.InProgress { fd }) => move fd,
         .Err(e) => {
             report.outcome = .NotConnected { reason: e.kind }
-            return report
+            close_queue(move w)
+            return .Over { report }
         }
     }
-    defer std.sys.Net.close_quiet(move fd)
+    errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Poll.register_fd(mut w.poller, fd.borrow(), SOCKET, std.sys.Interest.of(.Writable))?
 
     let refused = finish_connect(mut w, fd)?
     report.waits = w.waits
     if refused is .Some(outcome) {
         report.outcome = outcome
-        return report
+        hang_up(move fd, move w)
+        return .Over { report }
     }
     let link = Link {
         session: open(first, greeting, now_ms(w)),
@@ -112,23 +141,50 @@ pub fn run(port: u16, stop: i32, identity: Identity, mut door: Door) -> Report n
     watch(door, mut w)?
     let interest = std.sys.Interest.of(.Writable)
     loop {
-        let wanted = wants(link)
-        if wanted != interest {
-            std.sys.Poll.modify_fd(mut w.poller, fd.borrow(), SOCKET, wanted)?
-            interest = wanted
+        if go_on(mut link, mut w, fd, mut interest, mut door)? is .Some(report) {
+            hang_up(move fd, move w)
+            return .Over { report }
         }
-        let ready = wait_until(mut w, sooner_of(deadline(link.session), door_deadline(door)))?
-        if !ready.stop { serve(mut door, mut w, ready)? }
-        if turn(mut link, w, fd, ready) is .Some(end) {
-            link.report.outcome = .Over { end }
-            stop_sending(mut door.mail.outbox, .Cancelled)
-            link.report.held = link.chunk.len()
-            link.report.waits = w.waits
-            return link.report.clone()
-        }
-        // The greeting is the first thing that an active session writes.
-        if link.report.connected > 0 && pending(link.session).len() == 0 { begin_message(mut door.mail, now_ms(w)) }
+        if link.report.connected > 0 { return .Active { live: Live { link, w, fd, interest } } }
     }
+}
+
+/// The other part of `run`: the rest of an active session.
+pub fn run_to_end(move live: Live, mut door: Door) -> Report needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let Live { link, w, fd, interest } = move live
+    defer hang_up(move fd, move w)
+    loop { if go_on(mut link, mut w, fd, mut interest, mut door)? is .Some(report) { return report } }
+}
+
+/// Waits once and takes what the wait found. Returns the report if the session is over.
+priv fn go_on(mut link: Link, mut w: Waiter, fd: std.os.Fd, mut interest: std.sys.Interest, mut door: Door) -> Option<Report> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let wanted = wants(link)
+    if wanted != interest {
+        std.sys.Poll.modify_fd(mut w.poller, fd.borrow(), SOCKET, wanted)?
+        interest = wanted
+    }
+    let ready = wait_until(mut w, sooner_of(deadline(link.session), door_deadline(door)))?
+    if !ready.stop { serve(mut door, mut w, ready)? }
+    if turn(mut link, w, fd, ready) is .Some(end) {
+        link.report.outcome = .Over { end }
+        stop_sending(mut door.mail.outbox, .Cancelled)
+        link.report.held = link.chunk.len()
+        link.report.waits = w.waits
+        return .Some(link.report.clone())
+    }
+    // The greeting is the first thing that an active session writes.
+    if link.report.connected > 0 && pending(link.session).len() == 0 { begin_message(mut door.mail, now_ms(w)) }
+    .None
+}
+
+/// Closes the connection and then the queue.
+priv fn hang_up(move fd: std.os.Fd, move w: Waiter) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Net.close_quiet(move fd)
+    close_queue(move w)
+}
+
+priv fn close_queue(move w: Waiter) needs { std.sys.Poll } {
+    defer { let _ = try std.sys.Poll.close(mut w.poller) }
 }
 
 /// Waits until the connection is open. Returns why it is not.
