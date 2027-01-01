@@ -1,0 +1,15 @@
+/// Tests of the arguments, and two doors into this namespace for path_tests.blood.
+namespace g2ctl.discovery
+
+pub fn planned(cache: u16, listen: u16, first: u16, second: u16) -> Plan fails { BadPlan } { plan(cache, listen, first, second)? }
+
+pub fn told(move ending: Ending) -> (str, u8) { report(move ending) }
+
+test "four different ports, and only the second can be zero" {
+    for good in ["41000 0 41001 41002", "41000 0 41002 41001", "41000 41004 41001 41002", "1 0 2 65535"] {
+        assert parse_plan(std.text.split(good, " ")) is .Some(_)
+    }
+    for bad in ["", "41000", "41000 0 41001", "41000 0 41001 41002 41003", "0 0 41001 41002", "41000 0 0 41002", "41000 0 41001 41001", "41000 0 41000 41002", "41000 41001 41001 41002", "41000 41000 41001 41002", "41000 0 41001 65536", "41000 00 41001 41002", "41000 0 localhost 41002", "41000 0 41001 127.0.0.1:41002", "41000 0 41001 -1"] {
+        assert parse_plan(std.text.split(bad, " ")).is_none()
+    }
+}

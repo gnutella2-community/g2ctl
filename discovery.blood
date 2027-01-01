@@ -1,0 +1,53 @@
+/// Chooses one Gnutella2 hub from the whole answer of a web cache, and only from two that are
+/// allowed beforehand.
+///
+/// Nothing here opens a connection. The lowest age, the two allowed hubs and the one attempt are
+/// rules of a laboratory, not of Gnutella2. docs/research.md has them and the reasons.
+namespace g2ctl.discovery
+
+/// The only address that this experiment connects to.
+const HERE: [u8; 4] = [127, 0, 0, 1]
+
+/// The ports of one run, all on 127.0.0.1 and all different. No other
+/// namespace can make one, and in this one only `plan` does.
+@derive(Copy) pub struct Plan { priv cache: u16, priv listen: u16, priv first: u16, priv second: u16 }
+
+/// A port is zero, or two of them are the same.
+@derive(Copy, Eq, Show) pub struct BadPlan {}
+
+/// An allowed hub that the answer names, with its age there. No other namespace can
+/// make one, and in this one only `choose` does.
+@derive(Copy, Eq, Show) pub struct Hub { priv port: u16, priv age: u32 }
+
+@derive(Copy, Eq, Show) pub enum Choice {
+    One { hub: Hub },
+    /// The answer has no host.
+    NoHost,
+    /// It has hosts, and none of them is allowed.
+    NoneAllowed,
+}
+
+/// Sets the port of the cache, the port for the leaf to listen on or zero for any, and the two
+/// hubs that are allowed. Their order has no meaning.
+priv fn plan(cache: u16, listen: u16, first: u16, second: u16) -> Plan fails { BadPlan } {
+    let ports: [u16] = [cache, first, second, listen]
+    for i in 0..4 {
+        // Only the leaf can leave its port to the system.
+        if ports[i] == 0 && i < 3 { fail BadPlan {} }
+        for other in ports[0..i] { if other == ports[i] { fail BadPlan {} } }
+    }
+    Plan { cache, listen, first, second }
+}
+
+/// Takes the allowed hub with the lowest age, and of two with the same age the one that the
+/// answer names first. Another address is never read as this computer, whatever its port.
+priv fn choose(plan: Plan, answer: g2ctl.gwc.Answer) -> Choice {
+    if answer.candidates.len() == 0 { return .NoHost }
+    let best: Option<Hub> = .None
+    for one in answer.candidates {
+        if one.ip != HERE || (one.port != plan.first && one.port != plan.second) { continue }
+        if best is .Some(hub) && hub.age <= one.age { continue }
+        best = .Some(Hub { port: one.port, age: one.age })
+    }
+    if best is .Some(hub) { .One { hub } } else { .NoneAllowed }
+}

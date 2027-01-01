@@ -1,0 +1,8 @@
+/// What the executable of this experiment takes from the bind-first one, which keeps it private.
+namespace g2ctl.loopback
+
+pub fn who() -> g2ctl.session.Identity { identity() }
+
+/// Waits for the end of the input for a short time, so that the test network can look at a
+/// process that has closed all of its sockets.
+pub fn stay() needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } { linger()? }

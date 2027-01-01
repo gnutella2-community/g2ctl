@@ -1,0 +1,410 @@
+/// Tests of the whole path with the scripted sockets, queue and clock of
+/// ../loopback/wire_tests.blood. They share its namespace, because its names are not public.
+///
+/// That script has one connection. `Trip` puts one world after another: the first has the web
+/// cache, and the second the hub. Every call to open, bind, connect or close is written down in
+/// one list, also those that fail, so a test sees each attempt, to any address.
+namespace g2ctl.session
+
+const C: u16 = 41000
+const A: u16 = 41001
+const B: u16 = 41002
+/// A listener that is not allowed.
+const S: u16 = 41003
+
+const ASK: str = "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:41000\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+const HELLO: str = "GNUTELLA CONNECT/0.6\r\nListen-IP: 127.0.0.1:40001\r\nRemote-IP: 127.0.0.1\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+const TAKEN: str = "GNUTELLA/0.6 200 OK\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\nX-Hub: True\r\n\r\n"
+const AGREED: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+/// Port 40001 is 0x9C41.
+const ABOUT: [u8; 35] = [
+    0x54, 0x1E, 'L', 'N', 'I',
+    0x48, 0x06, 'N', 'A', 127, 0, 0, 1, 0x41, 0x9C,
+    0x48, 0x10, 'G', 'U', 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+]
+const EMPTY_PING: [u8; 4] = [0x48, 0x00, 0x50, 0x49]
+const EMPTY_PONG: [u8; 3] = [0x08, 0x50, 0x4F]
+
+/// The worlds of one run, in order. The time and the list of calls go from one to the next.
+struct Trip {
+    worlds: Vec<World>,
+    at: u64 = 0,
+    /// When the connection of the current world opens. The world learns it when somebody connects,
+    /// so a connection that will fail says nothing before.
+    opens_at: Option<u64> = .Some(0),
+    /// The wait with this number fails, counted from one over the whole run.
+    broken_wait: u64 = 0,
+    waits: u64 = 0,
+}
+
+/// After the connection of one world is closed, the next one begins.
+fn close_in(mut t: Trip, fd: Option<i32>) {
+    let at = t.at
+    if fd is .Some(raw) {
+        t.worlds[at].sockets_closed += 1
+        t.worlds[at].calls.push("close ${name_of(raw)}")
+    } else {
+        t.worlds[at].queues_closed += 1
+    }
+    if fd != .Some(SOCKET_FD) || at + 1 == t.worlds.len() { return }
+    t.at = at + 1
+    t.opens_at = t.worlds[at + 1].opens_at
+    t.worlds[at + 1].opens_at = .None
+    t.worlds[at + 1].now_ns = t.worlds[at].now_ns
+    t.worlds[at + 1].calls = t.worlds[at].calls.clone()
+    t.worlds[at + 1].sockets_closed = t.worlds[at].sockets_closed
+    t.worlds[at + 1].queues_closed = t.worlds[at].queues_closed
+}
+
+fn wait_on(mut t: Trip, wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> {
+    t.waits += 1
+    if t.waits == t.broken_wait { return .Err(std.os.EIO) }
+    wait_in(mut t.worlds[t.at], wanted, timeout_ns)
+}
+
+fn trip_state(move trip: Trip) -> std.sync.Shared<std.sync.Mutex<Trip>> { std.sync.Shared.new_mutex<Trip>(move trip) }
+
+layer WireOfTrip(move trip: Trip): Wire {
+    let state: std.sync.Shared<std.sync.Mutex<Trip>> = trip_state(move trip)
+
+    fn now_ns() -> u64 { std.sync.Shared.with_mutex<Trip, u64>(state, |mut t: Trip| -> u64 { t.worlds[t.at].now_ns }) }
+    fn dial(address: str) -> Dial { std.sync.Shared.with_mutex<Trip, Dial>(state, |mut t: Trip| -> Dial {
+            t.worlds[t.at].calls.push("connect ${address}")
+            if t.at > 0 { t.worlds[t.at].opens_at = t.opens_at }
+            t.worlds[t.at].dial
+        }) }
+    fn finish() -> bool { std.sync.Shared.with_mutex<Trip, bool>(state, |mut t: Trip| -> bool { !t.worlds[t.at].refuses }) }
+    fn listen(port: u16) -> Result<(), i32> { std.sync.Shared.with_mutex<Trip, Result<(), i32>>(state, |mut t: Trip| -> Result<(), i32> { listen_in(mut t.worlds[t.at], port) }) }
+    fn picked() -> u16 { std.sync.Shared.with_mutex<Trip, u16>(state, |mut t: Trip| -> u16 { PICKED_PORT + t.worlds[t.at].listens.to_u16() - 1 }) }
+    fn bind(address: str) -> Result<(), i32> { std.sync.Shared.with_mutex<Trip, Result<(), i32>>(state, |mut t: Trip| -> Result<(), i32> { bind_in(mut t.worlds[t.at], address) }) }
+    fn accept() -> Result<(), i32> { std.sync.Shared.with_mutex<Trip, Result<(), i32>>(state, |mut t: Trip| -> Result<(), i32> { accept_in(mut t.worlds[t.at]) }) }
+    fn read_visitor(most: u64) -> Result<Vec<u8>, i32> { std.sync.Shared.with_mutex<Trip, Result<Vec<u8>, i32>>(state, |mut t: Trip| -> Result<Vec<u8>, i32> { read_visitor_in(mut t.worlds[t.at], most) }) }
+    fn datagram(most: u64) -> Result<Letter, i32> { std.sync.Shared.with_mutex<Trip, Result<Letter, i32>>(state, |mut t: Trip| -> Result<Letter, i32> { datagram_in(mut t.worlds[t.at], most) }) }
+    fn send(port: u16, bytes: Vec<u8>) -> Result<u64, i32> { std.sync.Shared.with_mutex<Trip, Result<u64, i32>>(state, |mut t: Trip| -> Result<u64, i32> { send_in(mut t.worlds[t.at], port, bytes) }) }
+    fn wait(wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> { std.sync.Shared.with_mutex<Trip, Result<Woke, i32>>(state, |mut t: Trip| -> Result<Woke, i32> { wait_on(mut t, wanted, timeout_ns) }) }
+    fn write(bytes: Vec<u8>) -> Result<u64, i32> { std.sync.Shared.with_mutex<Trip, Result<u64, i32>>(state, |mut t: Trip| -> Result<u64, i32> { write_in(mut t.worlds[t.at], bytes) }) }
+    fn read(most: u64) -> Result<Vec<u8>, i32> { std.sync.Shared.with_mutex<Trip, Result<Vec<u8>, i32>>(state, |mut t: Trip| -> Result<Vec<u8>, i32> { read_in(mut t.worlds[t.at], most) }) }
+    fn count_closed(fd: Option<i32>) -> () { std.sync.Shared.with_mutex<Trip, ()>(state, |mut t: Trip| { close_in(mut t, fd) }) }
+    fn seen() -> Seen {
+        std.sync.Shared.with_mutex<Trip, Seen>(state, |mut t: Trip| -> Seen {
+            let w = t.worlds[t.at].clone()
+            Seen { got: w.got, now: world_ms(t.worlds[t.at]), waits: t.waits, left_when_full: 0, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: "", calls: w.calls, letters: w.letters }
+        })
+    }
+}
+
+/// What one run of the path did.
+struct Ran { ending: Result<g2ctl.discovery.Ending, std.sys.IoKind>, seen: Seen }
+
+/// Runs the path. The leaf listens on the port `listen`, or on the one that the script picks.
+fn travel(listen: u16, swapped: bool, move trip: Trip) -> Ran fails { g2ctl.discovery.BadPlan, BadIdentity, g2ctl.tree.Unwritable } {
+    let plan = if swapped { g2ctl.discovery.planned(C, listen, B, A)? } else { g2ctl.discovery.planned(C, listen, A, B)? }
+    provide { WireOfTrip(move trip), WireClock, WirePoll, WireNet } {
+        let ending: Result<g2ctl.discovery.Ending, std.sys.IoKind> = try { .Ok(g2ctl.discovery.run(plan, STOP_FD, g2ctl.loopback.who())?) } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+            _ => ?,
+        }
+        Ran { ending, seen: Wire.seen() }
+    }
+}
+
+fn text_of(text: str) -> Act { .Send { bytes: std.bytes.of_str(text) } }
+
+fn status(line: str, length: u64) -> str { "HTTP/1.1 $line\r\nContent-Length: $length\r\n\r\n" }
+
+/// A cache that says all of this, at once, when it has the whole request.
+fn cache_of(text: str) -> World { World { cues: [Cue { after: ASK.len(), delay: 10, act: text_of(text) }] } }
+
+fn whole_of(body: str) -> World { cache_of("${status("200 OK", body.len())}$body") }
+
+/// What the hub has when the leaf has said all that it says by itself.
+fn introduced() -> u64 { HELLO.len() + AGREED.len() + ABOUT.len() }
+
+/// A hub that accepts the leaf, sends one ping, and ends the session when it has the pong.
+fn good_hub() -> World {
+    World { cues: [
+        Cue { after: HELLO.len(), delay: 0, act: text_of(TAKEN) },
+        Cue { after: introduced(), delay: 0, act: .Send { bytes: std.slice.to_vec(EMPTY_PING) } },
+        Cue { after: introduced() + EMPTY_PONG.len(), delay: 0, act: .Close },
+    ] }
+}
+
+fn asked_only() -> Vec<str> { ["connect 127.0.0.1:41000", "close session"] }
+
+/// All calls of a run with one session, with the hub at this port.
+fn calls_to(port: u16, listen: u16) -> Vec<str> {
+    let calls = asked_only()
+    calls.push("listen 127.0.0.1:$listen")
+    calls.push("bind 127.0.0.1:40001")
+    calls.push("connect 127.0.0.1:$port")
+    for name in ["session", "datagrams", "listener"] { calls.push("close $name") }
+    calls
+}
+
+const GOOD_END: str = "leaf=127.0.0.1:40001 tries=1 tcp=open negotiated=1 pings=1 pongs=0 others=0 held=0 outcome=Outcome.Over { end: End { reason: Reason.Closed, unread: 0, unsent: 0 } }"
+
+fn check_ran(name: str, ran: Ran, calls: Vec<str>, text: str, code: u8) needs { std.test.Asserts } {
+    std.test.assert_eq("$name, calls", ran.seen.calls, calls)
+    let .Ok(ending) = ran.ending else { assert false }
+    let (got, exit) = g2ctl.discovery.told(ending.clone())
+    std.test.assert_eq(name, got, "$text\n")
+    std.test.assert_eq("$name, exit code", exit, code)
+}
+
+fn first_lines(swapped: bool) -> str {
+    let a = "h|127.0.0.1:$A|90\n"
+    let b = "h|127.0.0.1:$B|30\n"
+    "i|pong|lab|gnutella2\nh|127.0.0.1:$S|1\n${if swapped { "$b$a" } else { "$a$b" }}"
+}
+
+test "one last line decides which hub gets the only session" {
+    for set_swapped in [false, true] {
+        for swapped in [false, true] {
+            let tie = if swapped { B } else { A }
+            let cases: [(u32, u16, u32)] = [(12, A, 12), (99, B, 30), (30, tie, 30)]
+            for (last, port, age) in cases {
+                let body = "${first_lines(swapped)}h|127.0.0.1:$A|$last\n"
+                let ran = travel(0, set_swapped, Trip { worlds: [whole_of(body), good_hub()] })?
+                check_ran("$last", ran, calls_to(port, 0), "cache=answer network=gnutella2 hosts=4 candidates=3 hub=127.0.0.1:$port age=$age $GOOD_END", 0)
+                let sent = std.bytes.of_str("$HELLO$AGREED")
+                sent.push_bytes(ABOUT)
+                sent.push_bytes(EMPTY_PONG)
+                std.test.assert_eq("bytes at the hub", ran.seen.got, sent)
+                std.test.assert_eq("datagrams", ran.seen.letters.len(), 0)
+                std.test.assert_eq("queues closed", ran.seen.queues_closed, 3)
+            }
+            let bad = travel(0, set_swapped, Trip { worlds: [whole_of("${first_lines(swapped)}h|127.0.0.1:$A|xx\n"), good_hub()] })?
+            check_ran("xx", bad, asked_only(), "cache=Outcome.Refused { problem: Problem { reason: Reason.BadAge, line: 5 } }", 1)
+        }
+    }
+}
+
+test "without a whole and valid answer that names an allowed hub, no other socket is opened" {
+    let body = "${first_lines(false)}h|127.0.0.1:$A|12\n"
+    let size = body.len()
+    let pong = "i|pong|lab|gnutella2\n"
+    let hosts = "${pong}h|192.0.2.10:$A|1\nh|127.0.0.1:$S|1\nh|127.0.0.1:$C|1\n"
+    let worlds: Vec<(str, World, str)> = [
+        ("silence", cache_of("${status("200 OK", size)}${first_lines(false)}"), "cache=Outcome.TimedOut"),
+        ("no last line end", whole_of(body[0..size - 1]), "cache=Outcome.Refused { problem: Problem { reason: Reason.NoLineEnd, line: 5 } }"),
+        ("a late other network", whole_of("${body}i|networks|gnutella\n"), "cache=Outcome.Refused { problem: Problem { reason: Reason.WrongNetwork, line: 6 } }"),
+        ("302", cache_of("${status("302 Found\r\nLocation: http://127.0.0.1:$S/", size)}$body"), "cache=Outcome.Status { code: 302 }"),
+        ("503", cache_of("${status("503 Service Unavailable", size)}$body"), "cache=Outcome.Status { code: 503 }"),
+        ("a cache only", whole_of("${pong}u|http://cache.example.net/|1\n"), "cache=answer network=gnutella2 hosts=0 candidates=0 hub=none reason=no-host"),
+        ("no network named", whole_of("i|pong|lab\n"), "cache=answer network=unstated hosts=0 candidates=0 hub=none reason=no-host"),
+        ("other hosts only", whole_of(hosts), "cache=answer network=gnutella2 hosts=3 candidates=3 hub=none reason=none-allowed"),
+    ]
+    while worlds.len() > 0 {
+        let (name, world, text) = worlds.remove(0) catch { std.NotFound { .. } => break }
+        check_ran(name, travel(0, false, Trip { worlds: [move world, good_hub()] })?, asked_only(), text, 1)
+    }
+    let ended = cache_of("${status("200 OK", size)}${first_lines(false)}")
+    ended.cues.push(Cue { after: 0, delay: 0, act: .Close })
+    check_ran("end", travel(0, false, Trip { worlds: [move ended, good_hub()] })?, asked_only(), "cache=Outcome.CutShort { missing: ${size - first_lines(false).len()} }", 1)
+    let stopped = cache_of("${status("200 OK", size)}${first_lines(false)}")
+    stopped.stop_at = .Some(300)
+    check_ran("stop in the pause", travel(0, false, Trip { worlds: [move stopped, good_hub()] })?, asked_only(), "cache=Outcome.Cancelled", 1)
+    for refusing in [true, false] {
+        let world = if refusing { World { refuses: true } } else { World { dial: .Fails } }
+        let calls: Vec<str> = if refusing { asked_only() } else { ["connect 127.0.0.1:41000"] }
+        check_ran("no cache", travel(0, false, Trip { worlds: [move world, good_hub()] })?, calls, "cache=Outcome.NotConnected", 1)
+    }
+}
+
+test "an allowed hub is found behind another address with the port of the other one" {
+    let body = "i|pong|lab|gnutella2\nh|192.0.2.10:$A|1\nh|127.0.0.1:$B|30\n"
+    let ran = travel(0, false, Trip { worlds: [whole_of(body), good_hub()] })?
+    check_ran("B", ran, calls_to(B, 0), "cache=answer network=gnutella2 hosts=2 candidates=2 hub=127.0.0.1:$B age=30 $GOOD_END", 0)
+}
+
+const CHOSEN: str = "cache=answer network=gnutella2 hosts=4 candidates=3 hub=127.0.0.1:41001 age=12"
+
+fn to_a(move hub: World) -> Trip { Trip { worlds: [whole_of("${first_lines(false)}h|127.0.0.1:$A|12\n"), hub] } }
+
+fn session_text(tcp: str, negotiated: u64, pings: u64, outcome: str) -> str {
+    "$CHOSEN leaf=127.0.0.1:40001 tries=1 tcp=$tcp negotiated=$negotiated pings=$pings pongs=0 others=0 held=0 outcome=Outcome.$outcome"
+}
+
+fn over_text(reason: str, unread: u64) -> str { "Over { end: End { reason: Reason.$reason, unread: $unread, unsent: 0 } }" }
+
+test "when the chosen hub fails, nobody else is asked" {
+    let busy = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of("GNUTELLA/0.6 503 Busy\r\n\r\n") }] }
+    check_ran("503 of the hub", travel(0, false, to_a(move busy))?, calls_to(A, 0), session_text("open", 0, 0, over_text("Refused { code: 503 }", 0)), 1)
+    let cut = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(TAKEN[0..50]) }, Cue { after: 0, delay: 0, act: .Close }] }
+    check_ran("half an answer", travel(0, false, to_a(move cut))?, calls_to(A, 0), session_text("open", 0, 0, over_text("CutShort", 50)), 1)
+    let refused = travel(0, false, to_a(World { refuses: true }))?
+    check_ran("refused", refused, calls_to(A, 0), session_text("failed", 0, 0, "NotConnected { reason: Connection refused }"), 1)
+    let calls: Vec<str> = ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:0", "bind 127.0.0.1:40001", "connect 127.0.0.1:41001", "close datagrams", "close listener"]
+    let failed = travel(0, false, to_a(World { dial: .Fails }))?
+    check_ran("no route", failed, calls, session_text("failed", 0, 0, "NotConnected { reason: Network is unreachable }"), 1)
+    let silent = travel(0, false, to_a(World {}))?
+    check_ran("silence", silent, calls_to(A, 0), session_text("open", 0, 0, over_text("TimedOut { on: Timeout.Answer }", 0)), 1)
+    std.test.assert_eq("time of the leaf", silent.seen.now, 10010)
+    let quiet = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(TAKEN) }, Cue { after: introduced(), delay: 0, act: .Close }] }
+    check_ran("no ping", travel(0, false, to_a(move quiet))?, calls_to(A, 0), session_text("open", 1, 0, over_text("Closed", 0)), 1)
+}
+
+test "a port in use closes the other socket, and nothing connects" {
+    let tcp = travel(41004, false, to_a(World { listen_errors: [std.os.EADDRINUSE] }))?
+    check_ran("TCP", tcp, ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:41004"], "$CHOSEN tcp=none reason=unbound on=Transport.Tcp tries=1 error=Address already in use", 1)
+    let udp = travel(41004, false, to_a(World { bind_errors: [std.os.EADDRINUSE] }))?
+    let calls: Vec<str> = ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:41004", "bind 127.0.0.1:40001", "close datagrams", "close listener"]
+    check_ran("UDP", udp, calls, "$CHOSEN tcp=none reason=unbound on=Transport.Udp tries=1 error=Address already in use", 1)
+}
+
+test "a stop counts at every place, and also between the two connections" {
+    // It comes in the same millisecond as the last byte, after the last look of the exchange.
+    let between = good_hub()
+    between.stop_at = .Some(10)
+    check_ran("between", travel(0, false, to_a(move between))?, asked_only(), "$CHOSEN tcp=none reason=stopped", 1)
+    let both = to_a(good_hub())
+    both.worlds[0].stop_at = .Some(10)
+    check_ran("with the last byte", travel(0, false, move both)?, asked_only(), "cache=Outcome.Cancelled", 1)
+    let connecting = World { opens_at: .None, stop_at: .Some(500) }
+    check_ran("while it connects", travel(0, false, to_a(move connecting))?, calls_to(A, 0), session_text("unfinished", 0, 0, "ConnectCancelled"), 1)
+    let waiting = World { stop_at: .Some(500) }
+    check_ran("in the handshake", travel(0, false, to_a(move waiting))?, calls_to(A, 0), session_text("open", 0, 0, over_text("Cancelled", 0)), 1)
+    let active = good_hub()
+    active.cues.truncate(2)
+    active.stop_at = .Some(500)
+    check_ran("after the pong", travel(0, false, to_a(move active))?, calls_to(A, 0), session_text("open", 1, 1, over_text("Cancelled", 0)), 1)
+}
+
+test "every cut of the decisive answer gives the same run" {
+    let body = "${first_lines(false)}h|127.0.0.1:$A|12\n"
+    let text = "${status("200 OK", body.len())}$body"
+    let want = "$CHOSEN $GOOD_END"
+    for cut in 1..text.len() {
+        let cache = World { cues: [Cue { after: ASK.len(), delay: 1, act: text_of(text[0..cut]) }, Cue { after: 0, delay: 1, act: text_of(text[cut..text.len()]) }] }
+        check_ran("$cut", travel(0, false, Trip { worlds: [move cache, good_hub()] })?, calls_to(A, 0), want, 0)
+    }
+    let bytes = World {}
+    for i in 0..text.len() { bytes.cues.push(Cue { after: ASK.len(), delay: 1, act: text_of(text[i..i + 1]) }) }
+    check_ran("bytes", travel(0, false, Trip { worlds: [move bytes, good_hub()] })?, calls_to(A, 0), want, 0)
+}
+
+test "whichever wait fails, all that was opened is closed" {
+    let good = travel(0, false, to_a(good_hub()))?
+    assert good.seen.waits > 5
+    let in_http: u64 = 0
+    for broken in 1..good.seen.waits + 1 {
+        let trip = to_a(good_hub())
+        trip.broken_wait = broken
+        let ran = travel(0, false, move trip)?
+        assert ran.ending is .Err(_)
+        let opened: u64 = 0
+        let connections: u64 = 0
+        for call in ran.seen.calls {
+            if !call.starts_with("close") { opened += 1 }
+            if call.starts_with("connect") { connections += 1 }
+        }
+        std.test.assert_eq("$broken, sockets", ran.seen.sockets_closed, opened)
+        // The look at the signal between the two connections has a queue of its own.
+        if connections == 1 && ran.seen.queues_closed == 1 { in_http += 1 }
+        std.test.assert_eq("$broken, queues", ran.seen.queues_closed, if broken <= in_http { 1 } else { connections + 1 })
+    }
+    assert in_http > 1 && in_http + 1 < good.seen.waits
+}
+
+// Generated runs.
+
+/// What a drawn run has to do. It comes from the draws alone.
+struct Expected { calls: Vec<str>, text: str, code: u8 }
+
+/// The text of a drawn answer, and the allowed hub that it leads to, with its age.
+struct DrawnAnswer { body: str, hosts: u64, known: u64, best: Option<(u16, u32)> }
+
+fn draw_answer(mut t: std.Tape) -> DrawnAnswer {
+    let d = DrawnAnswer { body: "i|pong|lab|gnutella2\n", hosts: t.pick(8), known: 0, best: .None }
+    let seen: Vec<(bool, u16)> = []
+    // The lowest age of A and of B, and how many lines came before the first one.
+    let ages: [Option<u32>; 2] = [.None, .None]
+    let firsts: [u64; 2] = [0, 0]
+    for i in 0..d.hosts {
+        let here = t.pick(5) > 0
+        let port = A + t.pick(3).to_u16()
+        let age = t.pick(4).to_u32() * 10
+        d.body.push("h|${if here { "127.0.0.1" } else { "192.0.2.10" }}:$port|$age\n")
+        let is_new = true
+        for one in seen { if one.0 == here && one.1 == port { is_new = false } }
+        if is_new { seen.push((here, port)) }
+        if !here || port == S { continue }
+        let k: u64 = if port == A { 0 } else { 1 }
+        if ages[k].is_none() { firsts[k] = i }
+        ages[k] = .Some(std.num.min(ages[k] ?? age, age))
+    }
+    d.known = seen.len()
+    let a_wins = ages[0] is .Some(a) && (ages[1].is_none() || a * 100 + firsts[0].to_u32() < (ages[1] ?? 0) * 100 + firsts[1].to_u32())
+    if a_wins { d.best = .Some((A, ages[0] ?? 0)) } else if ages[1] is .Some(b) { d.best = .Some((B, b)) }
+    d
+}
+
+test "a generated run makes only the calls that its answer allows" (seed: u64, mut t: std.Tape) {
+    let d = draw_answer(mut t)
+    let swapped = t.bool()
+    // From 0 to 7 the answer is whole. 8 ends early, 9 stops coming, 10 has a bad last line, 11 is
+    // a 503, and in 12 the signal comes first.
+    let kind = t.pick(13)
+    let hub_kind = t.pick(8)
+    let body = if kind == 10 { "${d.body}h|127.0.0.1:$A|xx\n" } else { d.body.clone() }
+    let text = "${status(if kind == 11 { "503 Service Unavailable" } else { "200 OK" }, body.len())}$body"
+    let sent = if kind == 8 || kind == 9 || kind == 12 { text.len() - 1 - t.pick(body.len()) } else { text.len() }
+    let cache = World {}
+    let at: u64 = 0
+    while at < sent {
+        let end = std.num.min(at + 1 + t.pick(60), sent)
+        cache.cues.push(Cue { after: ASK.len(), delay: t.pick(20), act: text_of(text[at..end]) })
+        at = end
+    }
+    if kind == 8 { cache.cues.push(Cue { after: 0, delay: 0, act: .Close }) }
+    if kind == 12 { cache.stop_at = .Some(4000) }
+
+    let hub = good_hub()
+    let listen: u16 = if hub_kind == 4 || hub_kind == 5 { 41004 } else { 0 }
+    match hub_kind {
+        1 => { hub.cues = [Cue { after: HELLO.len(), delay: 3, act: text_of("GNUTELLA/0.6 503 Busy\r\n\r\n") }] }
+        2 => { hub.cues = [Cue { after: HELLO.len(), delay: 3, act: text_of(TAKEN[0..50]) }, Cue { after: 0, delay: 0, act: .Close }] }
+        3 => { hub.refuses = true }
+        4 => { hub.listen_errors = [std.os.EADDRINUSE] }
+        5 => { hub.bind_errors = [std.os.EADDRINUSE] }
+        6 => { hub.stop_at = .Some(0) }
+        7 => { hub.cues = []; hub.stop_at = .Some(9000) }
+        _ => {}
+    }
+    let want = Expected { calls: asked_only(), text: "", code: 1 }
+    let heard = "cache=answer network=gnutella2 hosts=${d.hosts} candidates=${d.known}"
+    if kind >= 8 {
+        want.text = match kind {
+            8 => "cache=Outcome.CutShort { missing: ${text.len() - sent} }",
+            9 => "cache=Outcome.TimedOut",
+            10 => "cache=Outcome.Refused { problem: Problem { reason: Reason.BadAge, line: ${d.hosts + 2} } }",
+            11 => "cache=Outcome.Status { code: 503 }",
+            _ => "cache=Outcome.Cancelled",
+        }
+    } else if d.best is .Some((port, age)) {
+        let hub_text = "$heard hub=127.0.0.1:$port age=$age"
+        let leaf = "$hub_text leaf=127.0.0.1:40001 tries=1"
+        let none = "negotiated=0 pings=0 pongs=0 others=0 held=0"
+        want.calls = match hub_kind {
+            4 => ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:41004"],
+            5 => ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:41004", "bind 127.0.0.1:40001", "close datagrams", "close listener"],
+            6 => asked_only(),
+            _ => calls_to(port, 0),
+        }
+        want.text = match hub_kind {
+            0 => "$hub_text $GOOD_END",
+            1 => "$leaf tcp=open $none outcome=Outcome.${over_text("Refused { code: 503 }", 0)}",
+            2 => "$leaf tcp=open $none outcome=Outcome.${over_text("CutShort", 50)}",
+            3 => "$leaf tcp=failed $none outcome=Outcome.NotConnected { reason: Connection refused }",
+            4 => "$hub_text tcp=none reason=unbound on=Transport.Tcp tries=1 error=Address already in use",
+            5 => "$hub_text tcp=none reason=unbound on=Transport.Udp tries=1 error=Address already in use",
+            6 => "$hub_text tcp=none reason=stopped",
+            _ => "$leaf tcp=open $none outcome=Outcome.${over_text("Cancelled", 0)}",
+        }
+        if hub_kind == 0 { want.code = 0 }
+    } else {
+        want.text = "$heard hub=none reason=${if d.hosts == 0 { "no-host" } else { "none-allowed" }}"
+    }
+    let ran = travel(listen, swapped, Trip { worlds: [move cache, move hub] })?
+    check_ran("run", ran, want.calls, want.text, want.code)
+}
