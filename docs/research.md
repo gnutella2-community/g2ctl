@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Fifteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d) and the [answers of a web cache](#fifteenth-experiment) (M9a). The results of the first six and of the last six are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Sixteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a) and the [request for one over HTTP](#sixteenth-experiment) (M9b). The results of the first six and of the last seven are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -1898,6 +1898,175 @@ These hold for version 0.0.26:
 - A candidate says nothing about a host: not that it exists, can be reached or is a hub.
 - One computer, Linux x86-64 under WSL2. The experiment changes no code that the experiments on sockets use, so they were not repeated.
 
+## Sixteenth experiment
+
+**Question.** Can a client ask a controlled HTTP server for Gnutella2 hosts, and give the result of `g2ctl gwc inspect` only when the whole body is there, however TCP divides the bytes?
+
+Yes, for the small part of HTTP below and with a server that this experiment wrote. The client is an executable of its own. `g2ctl` is unchanged and still cannot connect to anything.
+
+### Source (M9b)
+
+- **HTTP.** [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html) and [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html). The table below names the sections.
+- **The request.** [gwc-edge](https://github.com/gnutella2-community/gwc-edge) 0.8.3, commit `2538b8a0b571a3fbdf0996f2e29ff4505c91a45a`: `parse` in [`query.rs`](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/crates/gwc-core/src/query.rs), and `is_denied` and `RateKind::of` in [`policy.rs`](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/crates/gwc-core/src/policy.rs).
+- **The body.** The [rules of the fifteenth experiment](#rules-of-this-reader), with the same reader.
+
+### The request
+
+```text
+GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1
+Host: 127.0.0.1:PORT
+User-Agent: g2ctl (alpha, unreleased)
+Accept-Encoding: identity
+Connection: close
+```
+
+`GCTL` is a name for this laboratory, which nobody has assigned. Before any connection, the query string went through the real code of gwc-edge, outside this repository:
+
+| Query | What gwc-edge makes of it |
+|---|---|
+| The one above | Accepted: Gnutella2, hosts and no caches, a ping, no update. The client is `GCTL` without a version, and is not on the default list of denied ones |
+| The same without `client` | Refused: `MissingClient`, which it answers with `i\|error\|client required` |
+
+That shows how one parser reads the query. The test server does not use it and only compares the bytes.
+
+### Rules of this client
+
+The first column says what HTTP asks for. The second holds the choices of [`gwc_http.blood`](../gwc_http.blood), which are narrower. **They make it no HTTP client:** HTTP asks a client to read chunked bodies, interim answers and folded lines, and this one refuses them. A test with a cache in use would have to begin there.
+
+| Subject | HTTP | This client |
+|---|---|---|
+| Version and status | | `HTTP/1.1` and 200 only. Any other final status ends the exchange with its number. No redirect is followed |
+| Interim answer, 1xx | A client must read past it (RFC 9110, 15.2) | Refused |
+| Line ends of the head | CRLF. A recipient may take a single LF (RFC 9112, 2.2) | CRLF only |
+| One `Content-Length` | Decimal digits | The same, up to 65,536. A longer one is refused at its line, also when it fits no integer |
+| `Content-Length` twice, or a list | An error, but equal values may count as one (RFC 9112, 6.3) | Refused, equal or not |
+| `Transfer-Encoding` | Chunked must be read (RFC 9112, 7.1). With a length it ought to be an error (6.3) | Refused, with and without a length |
+| Neither of them | The body ends with the connection (RFC 9112, 6.3) | Refused |
+| `Content-Encoding` | | Refused, except `identity` |
+| The connection ends early | The answer is incomplete (RFC 9112, 8) | No result |
+| Folded line in the head | No sender may make one, and a client must read it as spaces (RFC 9112, 5.2) | Refused |
+| Bytes before the whole request is out | Without any request they are no answer (RFC 9112, 9.2). A server may answer before it has read a whole request, and a client that sends a body should watch for that (9.5) | Refused |
+
+- **Limits.** 8192 bytes of head, with the status line and the last CRLF, 64 header fields, and 65,536 bytes of body. All the limits of the reader hold too. A declared length reserves no memory.
+- **The body.** Only the bytes of the declared length go to the reader, which is finished once, when the last one is there. The client does not wait for the connection to end. Bytes after the length are not read as anything, and the connection is closed and never used again.
+- **One result.** Until the body is whole there is no result, and that holds for a refusal by the reader too. A host in the first part can still get a lower age, as in the second row below, or be taken back by a bad last line.
+- **The last line.** It needs its own line end also when the length is exact. The length says how many bytes the server meant to send. The line end belongs to the format of the lines. This is a local choice, to be looked at again if an independent example shows up.
+- **Time.** Five seconds from the start of the connection, for everything, by a clock that does not go back. No byte extends it. From 5000 ms on, every event is a timeout, whatever it is.
+- **Output.** An answer and a refusal of the reader look exactly as in `g2ctl gwc inspect`, with exit codes 0 and 2. All before that, such as a timeout, a status or a bad head, is one line on stderr with exit code 1, and repeats no text of the server.
+
+### The seven answers
+
+Two fragments, `a` of 42 bytes and `b` of 21, were fixed before the code:
+
+```python
+a = b"i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n"
+b = b"h|192.0.2.10:6346|12\n"
+```
+
+| Declared | Sent | Expected | Observed on TCP |
+|---:|---|---|---|
+| 42 | `a`, connection open | One candidate with age 90, without waiting for the end | The same. The client closed first |
+| 63 | `a`, then a pause | Nothing yet | Nothing on stdout or stderr for one second, with all 42 bytes read |
+| 63 | `a`, then `b` | 2 hosts, 1 duplicate, one candidate with age 12 | The same |
+| 63 | `a`, then the end | Incomplete, no candidate | `bytes missing from its body: 21` |
+| 63 | `a`, then silence | Timeout, no candidate | The same, 5.01 to 5.09 seconds after the start of the process |
+| 41 | `a` without its last LF | HTTP is whole, the reader refuses line 2 | The same, as in `gwc inspect` |
+| 42 | `a` without its last LF, then the end | Incomplete, and the reader is not finished | `bytes missing from its body: 1` |
+
+Quiet output could also come from a buffer. The first test in [`gwc_http_tests.blood`](../gwc_http_tests.blood) therefore asks the exchange itself after the 42 bytes, and it has no outcome yet.
+
+### Tests (M9b)
+
+**Without a connection, in CI.** `gwc_http.blood` has no socket and no clock: each event carries its time. The tests give it every answer whole, one byte at a time and cut in two at every place, the line ends of the head and of the body included. They cover each limit with one less, exact and one more, and each event at 4999, 5000 and 5001 ms.
+
+The generated test draws an answer, its pieces and their times before it plays anything. The expected outcome comes from the draws, and for a body from the reader alone. Half of the plans try to settle within a millisecond of the deadline. CI runs 8 seeds, and 20,000 pass in just over one second: 4700 answers, 1846 refusals by the reader, 1699 bad heads, 1643 other statuses, 3271 cut short and 6841 timeouts.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gwc_http_tests.blood -k 'a generated answer' --engine native --seeds 0:20000
+```
+
+**With a scripted socket.** `scripts/gwc-http.sh` first tests the adapter, [`gwc-http/link.blood`](../gwc-http/link.blood), with the simulated socket, queue and clock of the sixth experiment: writes of one byte, a socket that is full for a while, interrupted reads, a reset, a cancel, a slow connection, and a wait that returns too late. Each run closes its one socket.
+
+**On real TCP.** Then the client runs against [`gwc-http/cache.py`](../gwc-http/cache.py), which shares no code with it. All 40 scenarios pass:
+
+- **The whole request is checked,** with its line ends, its fields and each parameter once. The server first shows that its check refuses ten wrong requests. No run had a second connection. No run had a second request either, which is checked until the client closes. Only the run that the server resets cannot show that.
+- **Cuts that are sure.** The server sends the next piece only when the kernel says, twice in a row, that the client has read the one before. So the answer with both fragments was cut in two at each of its places, and read one byte at a time. In 20 more runs the server wrote without waiting, and TCP may have joined those writes.
+- **Nobody else is contacted.** A second listener is the target of a redirect with status 302, and the proxy in the environment of every run. It had no visit. In the pause, the client has one socket.
+- **Each body is also given to `g2ctl gwc inspect`,** which prints the same. Two were written by the serializer of gwc-edge for invented hosts. The one with a pong and a `u` line only is a valid answer without candidates, and its cause is not known. An `i|error` line with status 200 is refused.
+- **Time.** After the last byte of 158 whole answers the client closed by itself, with medians from 3 to 60 ms and 165 ms at most in the first seven runs of the script, the slowest beside all other checks. The server checked each read once in the first five and twice after that. That includes the work of the server, with eight runs at once on four processors, so it depends on the load and no test has a limit for it. An answer that came one byte every 0.1 seconds ended at the deadline too, as late as the silent one.
+
+### Deliberate defects (M9b)
+
+These were chosen before the code. Each was put alone in a copy. The numbers are failing tests, and for TCP failing scenarios of 40:
+
+| Defect | Fixed tests, in CI | Generated, 8 seeds | Generated, 2000 seeds | Scripted socket | TCP |
+|---|---:|---:|---:|---:|---:|
+| `client` is left out | 1 | 0 | 0 | 5 | 38 |
+| The exchange ends at the first host | 4 | 0 | 1 | 2 | 6 |
+| Body bytes that were read with the head are lost | 7 | 1 | 1 | 4 | 21 |
+| The client waits for the end of the connection | 2 | 0 | 1 | 4 | 21 |
+| An early end counts as the end of the body | 4 | 1 | 1 | 1 | 2 |
+| A line end is added to the body | 3 | 0 | 1 | 1 | 2 |
+| Each byte moves the deadline | 3 | 1 | 1 | 2 | 1 |
+| Two equal lengths are taken | 1 | 0 | 0 | 0 | 1 |
+| `Transfer-Encoding` is ignored | 1 | 0 | 1 | 0 | 2 |
+| Bytes after the length go to the reader | 1 | 0 | 1 | 1 | 1 |
+| The time is over only after 5000 ms | 3 | 1 | 1 | 4 | 0 |
+| The networks are searched from the start each time | 1 | 0 | 0 | 0 | 0 |
+
+- CI finds all twelve. The other columns say where else each one shows.
+- Real TCP does not show a deadline that is one millisecond late, as expected. Only the tests with their own clock do.
+- The generated case that finds the lost start of a body was reduced and replayed. It fails again with the defect and passes without it.
+- **Added later:** the scenario with bytes that come after the whole body, after a first run on TCP with 38 scenarios; two heads with a second length that is bad in another way too, after the mistake below; and, after the review, the scenario with `/dev/null` and the check for a second request after a timeout. A client that sends its request again when its time is up had failed only with the scripted socket. On TCP it passed before that check, and fails two scenarios now.
+
+**One mistake was found, in the tests.** In the first run with 2000 seeds the good code failed: for a second `Content-Length` that was also too long, the generator expected the wrong one of two reasons. No defect was found in the client.
+
+### The search that was slow
+
+The fifteenth experiment had a [real defect](#deliberate-defects-m9a) that no test would have noticed if it came back: a long `i|networks` line was searched again from its start for every network. Blood can count the steps of a call, with `@budget(max_steps: ...)`, and stop it at a limit. The count depends on the input alone, and it was the same in the interpreter and in the native code. Only a helper of the tests has it, so `gwc.blood` did not change.
+
+| Networks before `gnutella2` or before the end of the line | Steps now | Steps with the first version |
+|---:|---:|---:|
+| 125 | 60,000 | 960,000 |
+| 250 | 109,000 | 3,700,000 |
+| 500 | 205,000 | 14,300,000 |
+
+These are the smallest limits that pass, to about 2 %. The test in CI has the last row and a limit of 400,000. With the first version put back, it fails.
+
+### Memory and time (M9b)
+
+- **Held.** At most 10,176 bytes: a line of the head of 8192, the 1792 of the reader and the request in 192. That excludes the fixed size of the exchange, 312 bytes, and the 4096 that the adapter reads at a time.
+- **Allocated on the way,** as a sum: 632 bytes for the answer with both fragments, 2104 for 64 hosts and 2656 for a body of 65,536 bytes. A head that never ends costs 16,480 and stops at byte 8192.
+- **The process** had at most 2.1 MB of resident memory, with 42 bytes of body and with 65,535.
+- **One exchange without a socket** takes 5 µs for both fragments and 1.2 ms for 65,536 bytes.
+- **Checks.** `scripts/verify.sh` takes six to nine seconds, and the new script about ten. The code of this experiment is commit `94f9ff16d1416f7665e2cc3d365b95a3bd447c6a`.
+
+### Run it (M9b)
+
+```sh
+scripts/gwc-http.sh
+```
+
+It needs Linux and Python 3.9 or later, and a number after it changes the 20 runs without waiting. The client takes only a port, and its address is fixed in the code. Do not point it at another program.
+
+### What Blood was like to use for M9b
+
+These hold for version 0.0.26:
+
+- **Its HTTP package was not used.** It is a separate download, and its clients need name lookup, random numbers and the roots for TLS. The package asks for files and processes too. A small program showed that its parser takes two equal lengths, a chunked body and a body without a length. Those are allowed in HTTP, and this experiment has to tell them apart. The rest was read in its documentation and not tried: one client follows no redirect and has a deadline for everything, but keeps the whole body before it gives any of it. The other one gives the body in pieces. No setting for a proxy was found.
+- The sockets, the queue and the clock of the sixth experiment were enough, and so was its simulated socket, without a change.
+- The step budget turned a defect of speed into a test without a clock.
+- No confirmed compiler or library defect was found.
+
+### Limits (M9b)
+
+- The server belongs to this experiment. That says nothing about a cache in use, a proxy on the way or another client.
+- No chunked body, TLS, name lookup, IPv6, retry or reuse of a connection. Many web servers send chunked bodies, so this client would fail with them.
+- The pieces on TCP were made on loopback. Losses, delays and small segments of a real network were not tried.
+- An interrupted write is not simulated. Interrupted reads are, and both go through the same check.
+- The scripted socket shows what the adapter does with rare events, not that a real socket gives them.
+- One computer, Linux x86-64 under WSL2. The code of the earlier experiments on sockets did not change, so they were not repeated.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -1912,4 +2081,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, more than one packet on its way at a time, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, a request to a GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.
+What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, more than one packet on its way at a time, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, a request to a GWebCache in use, searches, transfers and tests on a public network. Each needs a plan of its own.

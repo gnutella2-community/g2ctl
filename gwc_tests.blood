@@ -281,6 +281,20 @@ test "a million bytes without a line end stop at the line limit" {
     std.test.assert_msg(taken <= 2120, "$taken")
 }
 
+/// A body whose second line has this many networks, and gnutella2 after them or not at all.
+fn wide_line(count: u64, found: bool) -> str { "i|pong|lab\ni|networks${"|a".repeat(count)}|gnutella${if found { "2" } else { "" }}\n" }
+
+/// Blood counts the steps of this call and stops it at the limit. The number of steps depends
+/// on the input alone, unlike a time, and nothing is counted outside the tests.
+@budget(max_steps: 400000)
+fn read_within_steps(body: [u8]) -> Result<Answer, Problem> { read_all([body]) }
+
+// The first version of the reader went back to the start of the line for every network.
+test "a line of many networks is searched once" {
+    std.test.assert_eq("last", read_within_steps(wide_line(500, true)), .Ok(Answer { names_network: true }))
+    std.test.assert_eq("nowhere", read_within_steps(wide_line(500, false)), refused(.WrongNetwork, 2))
+}
+
 // Generated answers, cuts and damage.
 
 /// One line of a generated answer. The numbers choose from short lists, so that the same

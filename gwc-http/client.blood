@@ -1,0 +1,65 @@
+/// The executable of the experiment with a web cache over HTTP. It is not part of the command
+/// line of g2ctl, and prints an answer exactly as `g2ctl gwc inspect` does.
+namespace g2ctl.gwc_http.client
+
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-gwc-http PORT\n\nAsks the test server that listens on 127.0.0.1:PORT for Gnutella2 hosts, once, and lists them.\nUse it only for the sixteenth experiment in docs/research.md. Input on stdin, or its end, stops it.\n"
+
+const STDIN: i32 = 0
+
+/// The text for an outcome, its stream and the exit code. 2 is for a body that the reader of web
+/// cache answers refuses, and 1 for everything before that.
+pub fn report(outcome: g2ctl.gwc_http.Outcome) -> g2ctl.Reply {
+    let text = match outcome {
+        .Answer { answer } => return g2ctl.report_answer(answer),
+        .Refused { problem } => return g2ctl.refuse_answer(problem),
+        .Status { code } => "the cache answered with HTTP status $code, not 200",
+        .Framing { fault } => explain(fault),
+        .HeadCutShort => "incomplete HTTP answer: the connection ended before the end of the head",
+        .CutShort { missing } => "incomplete HTTP answer: bytes missing from its body: $missing",
+        .TimedOut => "no whole answer within ${g2ctl.gwc_http.DEADLINE_MS} ms",
+        .Cancelled => "stopped before the end of the answer",
+        .NotConnected => "cannot connect",
+        .Broken => "the connection failed",
+    }
+    g2ctl.Reply { text: "g2ctl-gwc-http: $text\n", is_error: true, exit_code: 1 }
+}
+
+fn explain(fault: g2ctl.gwc_http.Fault) -> str {
+    match fault {
+        .EarlyAnswer => "outside this experiment: the answer came before the whole request went out",
+        .NotHttp => "invalid HTTP answer: its first line is not a status line",
+        .BadLine => "invalid HTTP answer: a header line is not in the right form",
+        .BadLength => "invalid HTTP answer: its Content-Length is not one decimal number",
+        .TwoLengths => "invalid HTTP answer: it has more than one Content-Length",
+        .Version => "outside this experiment: the answer is not HTTP/1.1",
+        .Interim => "outside this experiment: the cache sent an interim answer first",
+        .NoLength => "outside this experiment: the answer has no Content-Length",
+        .TransferCoding => "outside this experiment: the answer has a Transfer-Encoding, such as chunked",
+        .ContentCoding => "outside this experiment: the body of the answer has a content coding",
+        .HeadTooLong => "outside this experiment: the head of the answer is longer than ${g2ctl.gwc_http.MAX_HEAD_BYTES} bytes",
+        .TooManyFields => "outside this experiment: the answer has more than ${g2ctl.gwc_http.MAX_FIELDS} header fields",
+        .BodyTooLong => "outside this experiment: the answer declares more than ${g2ctl.gwc.MAX_BODY_BYTES} bytes",
+    }
+}
+
+/// Reads a port number: digits only, and not zero.
+pub fn parse_port(text: str) -> Option<u16> {
+    let port: Option<u64> = try std.text.parse_u64(text)
+    if port is .Some(number) && "$number" == text && number > 0 && number < 65536 { .Some(number.to_u16()) } else { .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let port: Option<u16> = if args.len() == 1 { parse_port(args[0]) } else { .None }
+    let .Some(port) = port else {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let reply = match try g2ctl.gwc_http.run(port, STDIN) {
+        .Ok(outcome) => report(outcome),
+        // Linux cannot wait for a plain file or /dev/null on standard input.
+        .Err(_) => g2ctl.Reply { text: "g2ctl-gwc-http: cannot wait for the connection and standard input\n", is_error: true, exit_code: 1 },
+    }
+    if reply.is_error { std.sys.Stdio.write_err_bytes(reply.text)? } else { std.sys.Stdio.write_out(reply.text)? }
+    reply.exit_code
+}

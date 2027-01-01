@@ -1,0 +1,390 @@
+/// Tests of one exchange with a web cache. Nothing here opens a connection, and the addresses
+/// are those for documentation.
+namespace g2ctl.gwc_http
+
+/// The two fragments that this experiment starts from, of 42 and 21 bytes.
+const A: str = "i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n"
+const B: str = "h|192.0.2.10:6346|12\n"
+
+/// An exchange whose request went out at once.
+fn asked() -> Exchange {
+    let x = open(4242)
+    let size = pending(x).len()
+    wrote(mut x, 0, size)
+    x
+}
+
+fn head(length: u64) -> str { "HTTP/1.1 200 OK\r\nContent-Length: $length\r\n\r\n" }
+
+/// An answer with one candidate of this age.
+fn one(age: u32, hosts: u64) -> Option<Outcome> {
+    let found = g2ctl.gwc.Candidate { ip: [192, 0, 2, 10], port: 6346, age }
+    .Some(.Answer { answer: g2ctl.gwc.Answer { candidates: [found], hosts, names_network: true } })
+}
+
+fn refused(reason: g2ctl.gwc.Reason, line: u64) -> Option<Outcome> { .Some(.Refused { problem: g2ctl.gwc.Problem { reason, line } }) }
+
+test "the result is there when the declared length is, and not before" {
+    std.test.assert_eq("sizes", (A.len(), B.len()), (42u64, 21u64))
+
+    let x = asked()
+    receive(mut x, 1, head(42))
+    std.test.assert_eq("42, head", outcome(x), .None)
+    receive(mut x, 2, A)
+    std.test.assert_eq("42, and the connection is still open", outcome(x), one(90, 1))
+
+    // The first result that looks whole can still change.
+    let x = asked()
+    receive(mut x, 1, head(63))
+    receive(mut x, 2, A)
+    tick(mut x, 4999)
+    std.test.assert_eq("63, pause", outcome(x), .None)
+    receive(mut x, 4999, B)
+    std.test.assert_eq("63, both", outcome(x), one(12, 2))
+
+    let x = asked()
+    receive(mut x, 1, "${head(63)}$A")
+    peer_closed(mut x, 2)
+    std.test.assert_eq("63, end", outcome(x), .Some(.CutShort { missing: 21 }))
+
+    let x = asked()
+    receive(mut x, 1, "${head(63)}$A")
+    tick(mut x, 5000)
+    std.test.assert_eq("63, silence", outcome(x), .Some(.TimedOut))
+
+    let x = asked()
+    receive(mut x, 1, "${head(41)}${A[0..41]}")
+    std.test.assert_eq("41, no last LF", outcome(x), refused(.NoLineEnd, 2))
+
+    let x = asked()
+    receive(mut x, 1, "${head(42)}${A[0..41]}")
+    std.test.assert_eq("42, one byte missing", outcome(x), .None)
+    peer_closed(mut x, 2)
+    std.test.assert_eq("42, end", outcome(x), .Some(.CutShort { missing: 1 }))
+}
+
+const REQUEST: str = "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:4242\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+
+/// What comes of these pieces, one in each millisecond, and then of the end of the connection.
+fn play(pieces: [[u8]]) -> Outcome {
+    let x = asked()
+    let now: u64 = 1
+    for piece in pieces {
+        receive(mut x, now, piece)
+        now += 1
+    }
+    peer_closed(mut x, now)
+    outcome(x) ?? .Broken
+}
+
+/// Gives the answer whole, one byte at a time, and cut in two at every place, which must all
+/// end the same.
+fn check_answer(name: str, text: str, want: Outcome) needs { std.test.Asserts } {
+    let bytes: [u8] = text
+    std.test.assert_eq(name, play([bytes]), want)
+    let x = asked()
+    for byte in bytes { receive(mut x, 1, [byte]) }
+    peer_closed(mut x, 2)
+    std.test.assert_eq("$name, one byte at a time", outcome(x), .Some(want.clone()))
+    for cut in 0..=bytes.len() {
+        std.test.assert_eq("$name, cut at $cut", play([bytes[0..cut], bytes[cut..bytes.len()]]), want)
+    }
+}
+
+fn fault(fault: Fault) -> Outcome { .Framing { fault } }
+
+/// What the reader of `g2ctl gwc inspect` makes of this body, all at once.
+fn inspected(body: str) -> Outcome {
+    let r = g2ctl.gwc.Reader {}
+    let _ = g2ctl.gwc.feed(mut r, body)
+    match try g2ctl.gwc.finish(move r) {
+        .Ok(answer) => .Answer { answer },
+        .Err(problem) => .Refused { problem },
+    }
+}
+
+fn whole(body: str) -> str { "${head(body.len())}$body" }
+
+test "the request asks for Gnutella2 hosts once, and names g2ctl" {
+    let x = open(4242)
+    std.test.assert_eq("request", std.slice.to_vec(pending(x)), std.bytes.of_str(REQUEST))
+    // What did not go out stays pending, from the first byte that is missing.
+    wrote(mut x, 0, 10)
+    std.test.assert_eq("rest", std.slice.to_vec(pending(x)), std.bytes.of_str(REQUEST[10..REQUEST.len()]))
+    receive(mut x, 1, whole(A))
+    std.test.assert_eq("an answer to half a request", outcome(x), .Some(fault(.EarlyAnswer)))
+}
+
+test "a body gives what gwc inspect makes of it, however it is cut" {
+    // The second and third body are written by gwc-edge 0.8.3, commit 2538b8a, for an invented host.
+    let pong = "i|pong|gwc-edge 0.8.3|gnutella2\n"
+    let own = "u|http://cache.example.net/|0\n"
+    for body in ["$A$B", "${pong}h|192.0.2.10:6346|42\n$own", "$pong$own", "$A$B".replace("\n", "\r\n"), "$A$B".replace("\n", "\r"), A[0..41], "${A}h|192.0.2.10:65536|1\n", "h|x\n$A", "ERROR\n", "\n"] {
+        check_answer(body, whole(body), inspected(body))
+    }
+    // The cache has no host for some reason that it does not give, which is a valid answer.
+    std.test.assert_eq("no host", play([whole("$pong$own")]), .Answer { answer: g2ctl.gwc.Answer { caches: 1, names_network: true } })
+    check_answer("no body", head(0), .Refused { problem: g2ctl.gwc.Problem { reason: .Empty, line: 0 } })
+}
+
+test "a body that is cut short gives no result, also after a problem in it" {
+    for body in ["$A$B", "h|x\n$A"] {
+        for size in 0..body.len() {
+            std.test.assert_eq("$size", play([head(body.len()), body[0..size]]), .CutShort { missing: body.len() - size })
+        }
+    }
+    let text = head(42)
+    for size in 0..text.len() { std.test.assert_eq("head, $size", play([text[0..size]]), .HeadCutShort) }
+}
+
+test "bytes after the declared length change nothing" {
+    for more in ["x", B, whole("ERROR\n")] {
+        check_answer(more, "${whole(A)}$more", one(90, 1) ?? .Broken)
+    }
+}
+
+test "the fields that do not matter here can be anything in the right form" {
+    let size = "Content-Length: 42\r\n"
+    for fields in [
+        "content-length: 42\r\n", "CONTENT-LENGTH:42\r\n", "Content-Length: \t42 \t\r\n", "Content-Length: 0042\r\n",
+        "Content-Type: text/plain\r\n$size", "${size}Connection: close\r\nX-Any:\r\nX:a:b\r\n", "${size}X: \u{e9}\r\n",
+        "${size}X-Content-Length: 1\r\nContent-Encoding: Identity\r\n",
+    ] { check_answer(fields, "HTTP/1.1 200 OK\r\n$fields\r\n$A", one(90, 1) ?? .Broken) }
+    for status in ["HTTP/1.1 200 ", "HTTP/1.1 200 Not what it says"] { check_answer(status, "$status\r\n$size\r\n$A", one(90, 1) ?? .Broken) }
+}
+
+test "another status is no result, whatever comes with it" {
+    for code in [204u16, 206, 302, 404, 429, 503, 999] {
+        check_answer("$code", "HTTP/1.1 $code Any\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 42\r\n\r\n$A", .Status { code })
+    }
+    for code in [100u16, 103, 199] { check_answer("$code", "HTTP/1.1 $code Any\r\n\r\n${whole(A)}", fault(.Interim)) }
+}
+
+test "a head outside the profile is refused" {
+    let ok = "HTTP/1.1 200 OK\r\n"
+    let size = "Content-Length: 42\r\n"
+    let bad: Vec<(str, Fault)> = [
+        ("HTTP/1.0 200 OK\r\n$size", .Version), ("HTTP/2.0 200 OK\r\n$size", .Version), ("HTTP/1.2 200 OK\r\n$size", .Version),
+        ("http/1.1 200 OK\r\n$size", .NotHttp), ("HTTP/1.1 200\r\n$size", .NotHttp), ("HTTP/1.1  200 OK\r\n$size", .NotHttp),
+        ("HTTP/1.1 2x0 OK\r\n$size", .NotHttp), ("HTTP/1.1 2000 OK\r\n$size", .NotHttp), ("HTTP/11 200 OK\r\n$size", .NotHttp), ("\r\n$ok$size", .NotHttp), ("i|pong|lab|gnutella2\n", .NotHttp),
+        ("HTTP/1.1 200 OK\n$size", .NotHttp), ("$ok", .NoLength), ("${ok}Connection: close\r\n", .NoLength),
+        ("$ok$size$size", .TwoLengths), ("$ok${size}content-length: 41\r\n", .TwoLengths), ("$ok${size}Content-Length: 65537\r\n", .TwoLengths), ("$ok${size}Content-Length: x\r\n", .BadLength),
+        ("${ok}Content-Length: 42, 42\r\n", .BadLength), ("${ok}Content-Length: +42\r\n", .BadLength), ("${ok}Content-Length: -42\r\n", .BadLength),
+        ("${ok}Content-Length:\r\n", .BadLength), ("${ok}Content-Length: 4 2\r\n", .BadLength), ("${ok}Content-Length: 0x2A\r\n", .BadLength), ("${ok}Content-Length: 42.0\r\n", .BadLength),
+        ("${ok}Content-Length: 65537\r\n", .BodyTooLong), ("${ok}Content-Length: 18446744073709551658\r\n", .BodyTooLong), ("${ok}Content-Length: ${"9".repeat(300)}\r\n", .BodyTooLong),
+        ("${ok}Transfer-Encoding: chunked\r\n", .TransferCoding), ("$ok${size}Transfer-Encoding: chunked\r\n", .TransferCoding), ("${ok}transfer-encoding: identity\r\n$size", .TransferCoding),
+        ("$ok${size}Content-Encoding: gzip\r\n", .ContentCoding), ("$ok${size}Content-Encoding: identity, gzip\r\n", .ContentCoding),
+        ("$ok${size}X: a\n", .BadLine), ("$ok${size}X: a\rb\r\n", .BadLine), ("$ok${size}X: a\r\r\n", .BadLine), ("$ok${size}X: \0\r\n", .BadLine), ("$ok${size}X: \u{7f}\r\n", .BadLine),
+        ("$ok${size}X : a\r\n", .BadLine), ("$ok${size} folded\r\n", .BadLine), ("$ok${size}no colon\r\n", .BadLine), ("$ok${size}: a\r\n", .BadLine), ("$ok${size}X(: a\r\n", .BadLine),
+    ]
+    for row in bad { check_answer(row.0, "${row.0}\r\n$A", fault(row.1)) }
+}
+
+test "the limits of the head and of the body, one less, exact and one more" {
+    // The head up to the value, and the two line ends after it.
+    let around = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nX: ".len() + 4
+    for size in [8191u64, 8192, 8193] {
+        let text = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nX: ${"a".repeat(size - around)}\r\n\r\n"
+        std.test.assert_eq("size", text.len(), size)
+        let want = if size <= 8192 { one(90, 1) ?? .Broken } else { fault(.HeadTooLong) }
+        for cut in [0u64, 100, 8190, 8191] { std.test.assert_eq("$size, $cut", play([text[0..cut], text[cut..size], A]), want) }
+    }
+    for fields in [63u64, 64, 65] {
+        let text = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n${"X: a\r\n".repeat(fields - 1)}\r\n$A"
+        std.test.assert_eq("$fields fields", play([text]), if fields <= 64 { one(90, 1) ?? .Broken } else { fault(.TooManyFields) })
+    }
+    // 63 lines of 1023 bytes and their ends, and one that fills the rest.
+    let line = "x|${"a".repeat(1021)}\n"
+    let pong = "i|pong|${"a".repeat(1015)}|\n"
+    for size in [65535u64, 65536, 65537] {
+        let body = "$pong${line.repeat(62)}x|${"a".repeat(size - 63 * 1024 - 3)}\n"
+        std.test.assert_eq("size", body.len(), size)
+        std.test.assert_eq("$size", play([head(size), body]), if size <= 65536 { .Answer { answer: g2ctl.gwc.Answer { others: 63 } } } else { fault(.BodyTooLong) })
+    }
+}
+
+test "at five seconds the time is over, whatever comes then" {
+    let text = whole(A)
+    for now in [4999u64, 5000, 5001] {
+        let want: Option<Outcome> = if now < 5000 { one(90, 1) } else { .Some(.TimedOut) }
+        let x = asked()
+        receive(mut x, 1, text[0..text.len() - 1])
+        receive(mut x, now, text[text.len() - 1..text.len()])
+        std.test.assert_eq("last byte at $now", outcome(x), want)
+        // Each other event is a timeout too from then on, and keeps its own meaning before.
+        let others: Vec<(str, Outcome)> = [("end", .CutShort { missing: 1 }), ("failure", .Broken), ("cancel", .Cancelled), ("no connection", .NotConnected)]
+        for row in others {
+            let x = asked()
+            receive(mut x, 1, text[0..text.len() - 1])
+            match row.0 {
+                "end" => peer_closed(mut x, now),
+                "failure" => broken(mut x, now),
+                "cancel" => cancel(mut x, now),
+                _ => not_connected(mut x, now),
+            }
+            std.test.assert_eq("${row.0} at $now", outcome(x), .Some(if now < 5000 { row.1 } else { .TimedOut }))
+        }
+    }
+    // A byte every 100 milliseconds gains no time.
+    let x = asked()
+    let now: u64 = 0
+    for byte in std.bytes.of_str(text) {
+        receive(mut x, now, [byte])
+        now += 100
+    }
+    std.test.assert_eq("slow", outcome(x), .Some(.TimedOut))
+    // Writing the request gains none either.
+    let x = open(4242)
+    wrote(mut x, 4999, 1)
+    wrote(mut x, 5000, 1)
+    std.test.assert_eq("slow request", outcome(x), .Some(.TimedOut))
+}
+
+test "after the end nothing changes, and nothing is kept" {
+    let x = asked()
+    receive(mut x, 1, "${head(63)}$A")
+    cancel(mut x, 2)
+    receive(mut x, 3, B)
+    peer_closed(mut x, 4)
+    tick(mut x, 9000)
+    std.test.assert_eq("outcome", outcome(x), .Some(.Cancelled))
+    let reader = std.mem.replace(mut x.reader, g2ctl.gwc.Reader {})
+    // A reader that took nothing says that the body is empty.
+    let kept: Option<g2ctl.gwc.Reason> = match try g2ctl.gwc.finish(move reader) { .Ok(_) => .None, .Err(problem) => .Some(problem.reason) }
+    std.test.assert_eq("kept", (x.line.cap(), kept), (0u64, .Some(g2ctl.gwc.Reason.Empty)))
+}
+
+// What an exchange holds, and all that it allocates on the way. The second is a sum, not a peak.
+test "a declared length allocates nothing, and the head is not kept" {
+    let x = asked()
+    let before = std.perf.heap_bytes()
+    receive(mut x, 1, "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+    let taken = std.perf.heap_bytes() - before
+    std.test.assert_eq("missing", x.left, .Some(65536))
+    std.test.assert_msg(taken <= 56, "$taken")
+    let endless = "HTTP/1.1 200 OK\r\nX: ${"a".repeat(1000000)}"
+    let x = asked()
+    let before = std.perf.heap_bytes()
+    receive(mut x, 1, endless)
+    let taken = std.perf.heap_bytes() - before
+    std.test.assert_eq("outcome", outcome(x), .Some(fault(.HeadTooLong)))
+    std.test.assert_eq("looked at, kept", (x.head_bytes, x.line.cap()), (8192u64, 0u64))
+    std.test.assert_msg(taken <= 16480, "$taken")
+}
+
+// Generated exchanges. All is drawn before anything is played.
+
+/// One answer, and how it arrives.
+struct Plan {
+    text: Vec<u8>,
+    /// The outcome, and how many bytes settle it. One more than there are: the end settles it.
+    want: Outcome,
+    settles: u64,
+    /// The sizes of the pieces and the time before each. They repeat when the text is longer.
+    pieces: Vec<(u64, u64)>,
+    start: u64,
+}
+
+const ROWS: [str; 8] = ["h|192.0.2.10:6346|90", "h|192.0.2.10:6346|12", "h|198.51.100.8:6347|5|x", "u|http://cache.invalid/|0", "i|support|gnutella2", "", "x|y", "h|192.0.2.10:65536|1"]
+const NAMES: [str; 4] = ["Content-Length:", "content-length: ", "CONTENT-LENGTH:\t ", "Content-length:  "]
+const PLAIN: [str; 4] = ["Server: lab", "x-any:", "Date: a:b", "Content-Encoding: identity"]
+
+/// A line that refuses the head when it comes before the end of it, and why.
+fn bad_field(which: u64) -> (str, Outcome) {
+    match which {
+        0 => ("Transfer-Encoding: chunked", fault(.TransferCoding)),
+        1 => ("Content-Encoding: gzip", fault(.ContentCoding)),
+        2 => ("no colon", fault(.BadLine)),
+        3 => (" folded: x", fault(.BadLine)),
+        4 => ("Content-Length: 1, 1", fault(.BadLength)),
+        _ => ("Content-Length: 99999999999999999999", fault(.BodyTooLong)),
+    }
+}
+
+fn draw_plan(mut t: std.Tape) -> Plan {
+    let body = if t.pick(8) == 0 { "" } else { "i|pong|lab|gnutella2\n" }
+    for _ in 0..t.pick(6) { body.push("${ROWS[t.pick(if t.pick(4) == 0 { 8 } else { 7 })]}${["\n", "\r", "\r\n"][t.pick(3)]}") }
+    if t.pick(8) == 0 { body.push("h|192.0.2.11:1|1") }
+    let text = "HTTP/1.1 200 OK\r\n"
+    let want = inspected(body)
+    let settles: u64 = 0
+    // 0 to 3 a whole answer, 4 a bad field, 5 another status, 6 and 7 cut short.
+    let kind = t.pick(8)
+    if kind == 5 {
+        let code = [302u16, 404, 429, 503][t.pick(4)]
+        text = "HTTP/1.1 $code Any\r\n"
+        want = .Status { code }
+        settles = text.len()
+    }
+    let fields: Vec<str> = []
+    for _ in 0..t.pick(4) { fields.push(PLAIN[t.pick(4)].clone()) }
+    let length = "${NAMES[t.pick(4)]}${body.len()}"
+    let length_at = t.pick(fields.len() + 1)
+    let _ = try fields.insert(length_at, length)
+    let bad = bad_field(t.pick(6))
+    let bad_at = t.pick(fields.len() + 1)
+    for i in 0..=fields.len() {
+        if kind == 4 && i == bad_at {
+            text.push("${bad.0}\r\n")
+            // A second length is one too many, however long it is.
+            want = if bad.1 == fault(.BodyTooLong) && i > length_at { fault(.TwoLengths) } else { bad.1.clone() }
+            settles = text.len()
+        }
+        if i < fields.len() { text.push("${fields[i]}\r\n") }
+    }
+    text.push("\r\n")
+    let head_size = text.len()
+    text.push(body)
+    if settles == 0 { settles = text.len() }
+    if kind >= 6 {
+        let size = t.pick(text.len())
+        want = if size < head_size { .HeadCutShort } else { .CutShort { missing: text.len() - size } }
+        text = "${text[0..size]}"
+        settles = size + 1
+    } else if t.bool() {
+        text.push(B)
+    }
+    let pieces: Vec<(u64, u64)> = []
+    for _ in 0..1 + t.pick(12) { pieces.push((1 + t.pick(if t.bool() { 3 } else { 80 }), if t.pick(4) == 0 { t.pick(400) } else { 0 })) }
+    let plan = Plan { text: std.bytes.of_str(text), want, settles, pieces, start: 0 }
+    // Every other plan is settled just before, at or just after the deadline, if it can be.
+    if t.bool() { plan.start = (4999 + t.pick(3)).saturating_sub(settled_at(plan)) }
+    plan
+}
+
+/// When the piece with the byte that settles the outcome arrives.
+fn settled_at(plan: Plan) -> u64 {
+    let now = plan.start
+    let size: u64 = 0
+    let i: u64 = 0
+    while size < plan.settles {
+        let piece = plan.pieces[i % plan.pieces.len()]
+        now += piece.1
+        size = if size < plan.text.len() { std.num.min(size + piece.0, plan.text.len()) } else { size + 1 }
+        i += 1
+    }
+    now
+}
+
+test "a generated answer ends as it was made to, whatever the pieces and the times" (seed: u64, mut t: std.Tape) {
+    let plan = draw_plan(mut t)
+    let x = asked()
+    let now = plan.start
+    let at: u64 = 0
+    let i: u64 = 0
+    while at <= plan.text.len() {
+        let piece = plan.pieces[i % plan.pieces.len()]
+        now += piece.1
+        if at == plan.text.len() {
+            peer_closed(mut x, now)
+            break
+        }
+        let stop = std.num.min(at + piece.0, plan.text.len())
+        receive(mut x, now, plan.text[at..stop])
+        // Nothing is told before the byte that settles it, or the deadline.
+        if stop < plan.settles && now < DEADLINE_MS { std.test.assert_eq("before", outcome(x), .None) }
+        at = stop
+        i += 1
+    }
+    std.test.assert_eq("outcome", outcome(x), .Some(if settled_at(plan) < DEADLINE_MS { plan.want.clone() } else { .TimedOut }))
+}
