@@ -1,0 +1,7 @@
+namespace g2ctl.gwc_http.engine
+
+test "only a host name goes into the request" {
+    for good in ["cache.g2ctl.test", "a", "A-1.b"] { assert is_name(good) }
+    for bad in ["", "a b", "a\r\nX: 1", "a/b", "a:1", "ä"] { assert !is_name(bad) }
+    assert is_name("a".repeat(253)) && !is_name("a".repeat(254))
+}

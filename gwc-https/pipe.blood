@@ -1,0 +1,63 @@
+/// Runs one exchange with a web cache over two pipes: the request goes to standard output, and the
+/// answer comes from standard input. Whoever started this program has the connection.
+///
+/// ../gwc_http.blood decides everything about HTTP and the time, which starts with this program.
+namespace g2ctl.gwc_http
+
+/// The most bytes read at once.
+const READ_BYTES: u64 = 4096
+
+/// How the head says where the body ends.
+@derive(Copy, Eq, Show) pub enum Framing { Length, Chunks }
+
+/// How an exchange ended, with what is known about the answer. None is for what is not known.
+@derive(Eq, Show) pub struct Ending {
+    pub outcome: Outcome,
+    pub status: Option<u16>,
+    pub framing: Option<Framing>,
+    /// The whole milliseconds that it took.
+    pub took: u64,
+}
+
+/// Sends one request with this name in its Host field, and returns how the exchange ended. `input`
+/// is the descriptor of standard input.
+pub fn run(host: str, input: i32) -> Ending needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let x = open_at(host)
+    let start = std.sys.Clock.now()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, input, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    // An empty pipe takes the whole request at once.
+    std.sys.Stdio.write_out_no_sigpipe(pending(x))?
+    wrote(mut x, since(start), x.request.len())
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let chunk = std.bytes.Bytes.with_capacity(READ_BYTES)
+    loop {
+        if outcome(x) is .Some(outcome) { return ending(x, outcome, since(start)) }
+        let left = (start + DEADLINE_MS * 1000000).saturating_sub(std.sys.Clock.now())
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(left))?
+        tick(mut x, since(start))
+        if count == 0 || outcome(x).is_some() { continue }
+        chunk.clear()
+        match try std.sys.Stdio.read_in_max(mut chunk, READ_BYTES) {
+            .Ok(0) => peer_closed(mut x, since(start)),
+            .Ok(_) => receive(mut x, since(start), chunk),
+            .Err(_) => broken(mut x, since(start)),
+        }
+    }
+}
+
+/// The status is known once its line was read, and the framing once the whole head was.
+priv fn ending(x: Exchange, outcome: Outcome, took: u64) -> Ending {
+    let status: Option<u16> = match outcome {
+        .Status { code } => .Some(code),
+        .Framing { fault } if fault == .NotHttp || fault == .Version || fault == .Interim => .None,
+        _ => if x.has_status { .Some(200) } else { .None },
+    }
+    let framing: Option<Framing> = if x.chunks.is_some() { .Some(.Chunks) } else if x.left.is_some() { .Some(.Length) } else { .None }
+    Ending { outcome: outcome.clone(), status, framing, took }
+}
+
+/// The whole milliseconds since the start, by a clock that never goes back.
+priv fn since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }

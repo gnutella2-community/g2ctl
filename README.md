@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and eighteen experiments with their results.
+[Research](docs/research.md) has the two questions, and nineteen experiments with their results.
 
 ## What works today
 
@@ -24,6 +24,7 @@ g2ctl is a command-line experiment with two aims:
 | Separate experiment | The same leaf [sends one packet in parts](docs/research.md#thirteenth-experiment) to its test hub, when it is started with one. It sends again only the parts without an acknowledgement, every 10 seconds, and gives up after 26. It can compress the packet first |
 | Separate experiment | A client that [asks a test server for Gnutella2 hosts](docs/research.md#sixteenth-experiment) over HTTP, once and on `127.0.0.1` only, and prints what `gwc inspect` prints for the same body. It reads a body with a length or [in chunks](docs/research.md#eighteenth-experiment). It is another executable, and no command uses it |
 | Separate experiment | A client that asks a test server for hosts, [chooses one of two allowed test hubs](docs/research.md#seventeenth-experiment) from the whole answer, and runs one session with it, in a network that has only the loopback interface. It is another executable, and no command uses it |
+| Separate experiment | A client of two processes that [asks a test server over TLS](docs/research.md#nineteenth-experiment), and prints counts and no address. Python has the connection and checks the certificate, and a Blood program without a network reads the answer. In a network that has only the loopback interface, and no command uses it |
 | Observed by hand | The same leaf [with one real hub](docs/research.md#seventh-experiment), Shareaza 2.8.0.0, isolated on one computer. The leaf now answers [every empty ping that this hub sent](docs/research.md#eighth-experiment). The hub closed each session after three minutes, and kept it until the leaf stopped, after five to six, when the leaf sent one `/LNI`, a packet about itself, [with children in it](docs/research.md#ninth-experiment) |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
 | Out of scope for now | Connections to any other program or to another computer, requests to a GWebCache in use, compression on TCP, searches, transfers and any test on a public network |
@@ -115,7 +116,7 @@ To run a step alone, put `mise exec --` before the `blood` command. A longer run
 
 ## Run the experiments on this computer
 
-These are the only parts that open a connection, so neither `scripts/verify.sh` nor CI runs them. They need Python 3.9 or later besides the tools above:
+These are the only parts that open a connection, so neither `scripts/verify.sh` nor CI runs them. They need Python 3.9 or later besides the tools above, and the last one Python 3.12 or later and the `openssl` command:
 
 ```sh
 scripts/loopback.sh
@@ -125,6 +126,7 @@ scripts/udp-send.sh
 scripts/udp-zlib.sh
 scripts/gwc-http.sh
 scripts/gwc-discovery.sh
+scripts/gwc-https.sh
 ```
 
 **The loopback experiment.** The first script builds the experimental leaf in a temporary directory, runs the offline tests of its adapter, and then runs the leaf against [`loopback/hub.py`](loopback/hub.py), a test hub in Python. Both are processes on this computer, connected over TCP on `127.0.0.1` with a port that the system chooses. It takes about 15 seconds, 10 of them for a hub that stays silent. A number after the command changes how often the two main scenarios run, 20 by default.
@@ -141,15 +143,17 @@ scripts/gwc-discovery.sh
 
 **The experiment from the answer to a session.** The seventh script builds a client from the web cache client and the leaf that listens, and runs it against [`discovery/network.py`](discovery/network.py), which plays a web cache, two hubs and a listener that nobody may contact. Both run in a network namespace of their own with the loopback interface only, which needs `unshare` and a Linux that lets users make namespaces. The kernel counts there the connections that the client starts, and the attempts that have no route. The script takes about 30 seconds.
 
-Each leaf and each client has a manifest of its own, for [the first](loopback/package.blood), [the second](bind-first/package.blood), [the third](gwc-http/package.blood) and [the fourth](discovery/package.blood) program, with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that these programs work with these test hubs and this test server, on one computer. It shows no interoperability with another client, and not that another computer could reach the leaf. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
+**The experiment over TLS.** The eighth script builds the engine that reads the answer, and runs the channel, [`gwc-https/channel.py`](gwc-https/channel.py), against [`gwc-https/lab.py`](gwc-https/lab.py), a TLS server in Python with certificates that are made for the run. The name of the cache is invented, and its addresses come from a list in the test. All of it runs in a network namespace as in the seventh script, and takes about 20 seconds.
+
+Each leaf and each client has a manifest of its own, for [the first](loopback/package.blood), [the second](bind-first/package.blood), [the third](gwc-http/package.blood) and [the fourth](discovery/package.blood) program, with the network and the clock, and for [the engine](gwc-https/package.blood), without the network. The capabilities of `g2ctl` do not change. A pass shows that these programs work with these test hubs and this test server, on one computer. It shows no interoperability with another client, and not that another computer could reach the leaf. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
 
 ## The maturity of Blood
 
-The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26, the pinned version, calls itself early pre-alpha, with no backward compatibility before 1.0. Its [security policy](https://github.com/anomalyco/blood/blob/v0.0.26/.github/SECURITY.md) says that the ownership checker still accepts some unsafe programs and that its cryptography and TLS are unaudited. g2ctl uses neither, and makes no promise of memory safety, interoperability or stability.
+The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26, the pinned version, calls itself early pre-alpha, with no backward compatibility before 1.0. Its [security policy](https://github.com/anomalyco/blood/blob/v0.0.26/.github/SECURITY.md) says that the ownership checker still accepts some unsafe programs and that its cryptography and TLS are unaudited. g2ctl uses neither, the experiment over TLS has Python and OpenSSL for that, and g2ctl makes no promise of memory safety, interoperability or stability.
 
 ## Next milestone
 
-None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. A separate client can ask a test server for the answer of a web cache and run a session with a test hub that it names, and no cache in use was ever asked. The client reads chunked bodies now, but not every form that HTTP allows. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
+None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. A separate client can ask a test server for the answer of a web cache and run a session with a test hub that it names, and no cache in use was ever asked. The client reads chunked bodies now, but not every form that HTTP allows. Another one does the same over TLS, with a test server too. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
 
 ## Related work
 

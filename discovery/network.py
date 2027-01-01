@@ -162,7 +162,7 @@ class Run(leaf.Run):
             if not piece:
                 raise Failure(f"the client closed after {data!r}")
             data += piece
-        web.check_request(data, self.net.ports["C"])
+        web.check_request(data, b"%s:%d" % (HERE.encode(), self.net.ports["C"]))
         self.mark("asked")
 
     def say(self, data):

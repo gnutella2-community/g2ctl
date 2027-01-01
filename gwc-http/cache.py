@@ -84,7 +84,7 @@ def divided(body, size):
     return [body[at:at + size] for at in range(0, len(body), size)]
 
 
-def check_request(data, port):
+def check_request(data, host):
     """Refuses everything but the one request that the client may send."""
     expect("end of the request", data[-4:], b"\r\n\r\n")
     expect("line ends", (data.count(b"\r"), data.count(b"\n")), (data.count(b"\r\n"),) * 2)
@@ -97,7 +97,7 @@ def check_request(data, port):
     expect("parameters", sorted(pairs), sorted(QUERY.items()))
     fields = [tuple(line.split(b": ", 1)) for line in lines[1:]]
     want = {
-        b"Host": b"%s:%d" % (HERE.encode(), port),
+        b"Host": host,
         b"User-Agent": b"g2ctl (alpha, unreleased)",
         b"Accept-Encoding": b"identity",
         b"Connection": b"close",
@@ -108,7 +108,7 @@ def check_request(data, port):
 def self_test():
     """The checks above have to refuse requests that differ in one thing."""
     good = LINE + b"\r\nHost: 127.0.0.1:1\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-    check_request(good, 1)
+    check_request(good, b"127.0.0.1:1")
     bad = [
         good.replace(b"&client=GCTL", b""), good.replace(b"client=GCTL", b"client=GCTL&client=GCTL"), good.replace(b"get=1&", b"get=1&get=1&"),
         good.replace(b"127.0.0.1:1", b"127.0.0.1"), good.replace(b"\r\nHost", b"\nHost"), good.replace(b"close\r\n", b"close\r\nCookie: a=b\r\n"),
@@ -116,7 +116,7 @@ def self_test():
     ]
     for data in bad:
         try:
-            check_request(data, 1)
+            check_request(data, b"127.0.0.1:1")
         except Failure:
             continue
         raise SystemExit(f"self-test: this request was taken: {data!r}")
@@ -187,7 +187,7 @@ class Run:
             if not piece:
                 raise Failure(f"the client closed after {data!r}")
             data += piece
-        check_request(data, self.port)
+        check_request(data, b"%s:%d" % (HERE.encode(), self.port))
 
     def send(self, data):
         self.conn.settimeout(self.left())

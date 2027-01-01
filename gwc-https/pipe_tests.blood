@@ -1,0 +1,102 @@
+/// Tests of the exchange over pipes, with the scripted queue and clock of
+/// ../loopback/wire_tests.blood. They share its namespace, because its names are not public.
+namespace g2ctl.session
+
+const ASK: str = "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: cache.g2ctl.test\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+/// Two fragments of 42 and 21 bytes: two lines with one host.
+const BODY: str = "i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n"
+const MORE: str = "h|192.0.2.10:6346|12\n"
+/// Both in one chunk each, up to the line of the last chunk.
+const CHUNKS: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2a\r\ni|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n\r\n15\r\nh|192.0.2.10:6346|12\n\r\n0\r\n"
+const NOTHING: str = "hosts=- duplicates=- candidates=- caches=- other=- network=-"
+const FOUND: str = "hosts=2 duplicates=1 candidates=1 caches=0 other=0 network=gnutella2"
+
+/// Standard output goes to the cache of the script, and standard input comes from it.
+layer WireStdio: std.sys.Stdio needs { Wire } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        match Wire.read(max_bytes) {
+            .Ok(bytes) => {
+                into.push_bytes(bytes)
+                bytes.len()
+            }
+            .Err(code) => fail std.sys.io_of(code, "read"),
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { if Wire.write(std.slice.to_vec(bytes)) is .Err(code) { fail std.sys.io_of(code, "write") } }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { if Wire.write(std.slice.to_vec(bytes)) is .Err(code) { fail std.sys.io_of(code, "write") } }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { fail unused() }
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } { fail unused() }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+fn head(length: u64) -> str { "HTTP/1.1 200 OK\r\nContent-Length: $length\r\n\r\n" }
+
+/// The cache does this so long after it has the whole request and after the cue before it.
+fn cue(delay: u64, move act: Act) -> Cue { Cue { after: ASK.len(), delay, act } }
+fn send(delay: u64, text: str) -> Cue { cue(delay, .Send { bytes: std.bytes.of_str(text) }) }
+
+/// Runs the exchange against this script and compares the line that it gives.
+fn check(name: str, move cues: Vec<Cue>, want: str) needs { std.test.Asserts } fails { std.sys.IoError } {
+    provide { WireOf(World { cues: move cues }), WireClock, WirePoll, WireStdio } {
+        let ending = g2ctl.gwc_http.run("cache.g2ctl.test", SOCKET_FD)?
+        std.test.assert_eq(name, g2ctl.gwc_http.engine.line_of(ending), "$want\n")
+        let seen = Wire.seen()
+        std.test.assert_eq("$name, request", seen.got, std.bytes.of_str(ASK))
+        std.test.assert_eq("$name, queues", seen.queues_closed, 1)
+        assert seen.waits < 200
+    }
+}
+
+test "the same body gives the same counts with a length and in chunks, before the end of the input" {
+    let _ = check("length", [send(10, "${head(63)}$BODY"), send(40, MORE)], "outcome=answer reason=- http=200 framing=length $FOUND ms=50")?
+    let _ = check("chunks", [send(10, CHUNKS), send(40, "\r\n")], "outcome=answer reason=- http=200 framing=chunked $FOUND ms=50")?
+    let _ = check("no host", [send(10, "${head(21)}i|pong|lab|gnutella2\n")], "outcome=answer reason=- http=200 framing=length hosts=0 duplicates=0 candidates=0 caches=0 other=0 network=gnutella2 ms=10")?
+    let _ = check("no network", [send(10, "${head(11)}i|pong|lab\n")], "outcome=answer reason=- http=200 framing=length hosts=0 duplicates=0 candidates=0 caches=0 other=0 network=unstated ms=10")?
+}
+
+test "an answer that is cut short has no counts" {
+    let _ = check("nothing", [cue(5, .Close)], "outcome=cut-short reason=Head http=- framing=- $NOTHING ms=5")?
+    let _ = check("half a head", [send(5, "HTTP/1.1 200 OK\r\nContent-Le"), cue(5, .Close)], "outcome=cut-short reason=Head http=200 framing=- $NOTHING ms=10")?
+    let _ = check("half a body", [send(5, "${head(63)}$BODY"), cue(5, .Close)], "outcome=cut-short reason=Body http=200 framing=length $NOTHING ms=10")?
+    for more in ["", "\r"] {
+        let _ = check("end", [send(10, "$CHUNKS$more"), cue(5, .Close)], "outcome=cut-short reason=Chunks http=200 framing=chunked $NOTHING ms=15")?
+        let _ = check("silence", [send(10, "$CHUNKS$more")], "outcome=timed-out reason=- http=200 framing=chunked $NOTHING ms=5000")?
+    }
+}
+
+test "the five seconds start with the program, and no byte moves them" {
+    let _ = check("silence", [], "outcome=timed-out reason=- http=- framing=- $NOTHING ms=5000")?
+    let _ = check("just before", [send(4999, "${head(63)}$BODY$MORE")], "outcome=answer reason=- http=200 framing=length $FOUND ms=4999")?
+    let _ = check("at the limit", [send(5000, "${head(63)}$BODY$MORE")], "outcome=timed-out reason=- http=- framing=- $NOTHING ms=5000")?
+    let slow: Vec<Cue> = [send(0, head(63))]
+    let body = "$BODY$MORE"
+    for i in 0..body.len() { slow.push(send(100, body[i..i + 1])) }
+    let _ = check("a byte every 100 ms", move slow, "outcome=timed-out reason=- http=200 framing=length $NOTHING ms=5000")?
+}
+
+test "a problem has its kind and its name, and nothing that the cache wrote" {
+    let cases: Vec<(str, str)> = [
+        ("HTTP/1.1 302 Found\r\nLocation: http://192.0.2.77/\r\n\r\n", "outcome=status reason=- http=302 framing=-"),
+        ("HTTP/1.1 503 SECRET\r\n\r\n", "outcome=status reason=- http=503 framing=-"),
+        ("SECRET\r\n\r\n", "outcome=malformed reason=NotHttp http=- framing=-"),
+        ("HTTP/1.0 200 OK\r\n\r\n", "outcome=unsupported reason=Version http=- framing=-"),
+        ("HTTP/1.1 100 Continue\r\n\r\n", "outcome=unsupported reason=Interim http=- framing=-"),
+        ("HTTP/1.1 200 OK\r\n\r\n", "outcome=unsupported reason=NoLength http=200 framing=-"),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", "outcome=malformed reason=LengthAndChunks http=200 framing=-"),
+        ("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n", "outcome=unsupported reason=ContentCoding http=200 framing=-"),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;SECRET\r\n", "outcome=unsupported reason=ChunkExtension http=200 framing=chunked"),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nSECRET: 1\r\n\r\n", "outcome=unsupported reason=Trailer http=200 framing=chunked"),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nx", "outcome=malformed reason=BadChunk http=200 framing=chunked"),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10001", "outcome=limit reason=BodyTooLong http=200 framing=chunked"),
+        (head(65537), "outcome=limit reason=BodyTooLong http=200 framing=-"),
+        ("${head(63)}$BODY${MORE[0..20]}x", "outcome=refused reason=NoLineEnd http=200 framing=length"),
+        ("${head(63)}${BODY}h|192.0.2.77:99999|7\n", "outcome=refused reason=BadPort http=200 framing=length"),
+    ]
+    for (text, want) in cases { let _ = check(text, [send(10, text)], "$want $NOTHING ms=10")? }
+}
+
+test "a failed read is not an end" {
+    let _ = check("reset", [send(10, "${head(63)}$BODY"), cue(5, .Reset)], "outcome=broken reason=- http=200 framing=length $NOTHING ms=15")?
+}
