@@ -1,0 +1,282 @@
+/// Tests of the plan of proposals. The answers go through the reader of web cache answers. The
+/// addresses are those for documentation, and nothing contacts them.
+namespace g2ctl.hub_plan
+
+/// The hosts of these tests, by index. 5 has the address of 0, and 6 its port.
+const PLACES: [Permit; 7] = [
+    Permit { ip: [192, 0, 2, 10], port: 6346 }, Permit { ip: [192, 0, 2, 11], port: 6347 }, Permit { ip: [192, 0, 2, 12], port: 6348 },
+    Permit { ip: [192, 0, 2, 13], port: 6349 }, Permit { ip: [192, 0, 2, 14], port: 6350 }, Permit { ip: [192, 0, 2, 10], port: 6351 },
+    Permit { ip: [198, 51, 100, 8], port: 6346 },
+]
+const A: u64 = 0
+const B: u64 = 1
+const C: u64 = 2
+const D: u64 = 3
+const E: u64 = 4
+const A_OTHER_PORT: u64 = 5
+const A_OTHER_IP: u64 = 6
+
+/// The line of one host.
+fn line(place: u64, age: str) -> str {
+    let Permit { ip, port } = PLACES[place]
+    "h|${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}:$port|$age\n"
+}
+
+fn body(hosts: [(u64, u32)]) -> str {
+    let text = "i|pong|lab|gnutella2\n"
+    for (place, age) in hosts { text.push(line(place, "$age")) }
+    text
+}
+
+fn read(body: str) -> g2ctl.gwc.Answer fails { g2ctl.gwc.Problem } {
+    let r = g2ctl.gwc.Reader {}
+    let _ = g2ctl.gwc.feed(mut r, body)
+    g2ctl.gwc.finish(move r)?
+}
+
+fn index(hub: g2ctl.gwc.Candidate) -> u64 {
+    for i in 0..PLACES.len() { if PLACES[i].ip == hub.ip && PLACES[i].port == hub.port { return i } }
+    99
+}
+
+fn permits(places: [u64]) -> Vec<Permit> {
+    let all: Vec<Permit> = []
+    for place in places { all.push(PLACES[place]) }
+    all
+}
+
+/// Every proposal of one plan, in order, and its end.
+@derive(Eq, Show) struct Played { tried: Vec<u64>, end: End }
+
+/// Plays a plan to its end. Each step is the outcome of one attempt, and whether the stop signal
+/// is there after it. An attempt without a step ends with a local error.
+fn play(answer: g2ctl.gwc.Answer, permits: [Permit], stopped: bool, steps: [(Outcome, bool)]) -> Played {
+    let tried: Vec<u64> = []
+    let turn = start(answer, permits, stopped)
+    loop {
+        match turn {
+            .Over { end } => return Played { tried, end },
+            .Try { attempt } => {
+                let (outcome, stop) = if tried.len() < steps.len() { steps[tried.len()] } else { (Outcome.LocalError, false) }
+                tried.push(index(hub(attempt)))
+                turn = report(move attempt, outcome, stop)
+            },
+        }
+    }
+}
+
+/// The first proposal, or why there is none.
+fn first(answer: g2ctl.gwc.Answer, permits: [Permit]) -> Result<g2ctl.gwc.Candidate, End> {
+    match start(answer, permits, false) {
+        .Over { end } => .Err(end),
+        .Try { attempt } => {
+            let Attempt { hub, tries: _, left: _ } = attempt
+            .Ok(hub)
+        },
+    }
+}
+
+/// A 50, B 30, C 30, D 40 and E 1, and then A again with this age.
+fn decisive(last: str) -> str { "${body([(A, 50), (B, 30), (C, 30), (D, 40), (E, 1)])}${line(A, last)}" }
+
+test "the reader gives a repeated host its lowest age and its first place" {
+    for (last, age) in [("12", 12u32), ("99", 50), ("30", 30)] {
+        let answer = read(decisive(last))?
+        let seen: Vec<(u64, u32)> = []
+        for one in answer.candidates { seen.push((index(one), one.age)) }
+        std.test.assert_eq(last, seen, [(A, age), (B, 30), (C, 30), (D, 40), (E, 1)])
+    }
+    // Without a valid age in each line there is no answer, and so no plan.
+    for last in ["xx", ""] {
+        let bad = try read(decisive(last))
+        assert bad is .Err(problem) && problem == g2ctl.gwc.Problem { reason: .BadAge, line: 7 }
+    }
+}
+
+const REFUSED: (Outcome, bool) = (.TcpRefused, false)
+const TIMED_OUT: (Outcome, bool) = (.TcpTimedOut, false)
+const ACTIVE: (Outcome, bool) = (.Active, false)
+
+test "the last line decides the whole order, and the outcomes how far it goes" {
+    let rows: Vec<(str, Vec<(Outcome, bool)>, Vec<u64>, End)> = [
+        ("12", [ACTIVE], [A], .Active),
+        ("99", [REFUSED, TIMED_OUT, ACTIVE], [B, C, D], .Active),
+        ("30", [REFUSED, ACTIVE], [A, B], .Active),
+        ("12", [REFUSED, REFUSED, REFUSED], [A, B, C], .LimitReached),
+        ("12", [(.TcpRefused, true)], [A], .Stopped),
+        ("12", [(.HubRefused, false)], [A], .HubRefused),
+    ]
+    for (last, steps, tried, end) in rows {
+        for allowed in [[A, B, C, D], [D, C, B, A]] {
+            std.test.assert_eq("$last, $end", play(read(decisive(last))?, permits(allowed), false, steps), Played { tried: tried.clone(), end })
+        }
+    }
+}
+
+test "only a failed connection leads to another hub, and a stop comes before it" {
+    let answer = read(body([(A, 1), (B, 2), (C, 3), (D, 4)]))?
+    let all = permits([A, B, C, D])
+    for (outcome, end) in [(Outcome.Active, End.Active), (.Stopped, .Stopped), (.LocalError, .LocalError), (.HubRefused, .HubRefused), (.ProtocolError, .ProtocolError)] {
+        for stop in [false, true] { std.test.assert_eq("$outcome, $stop", play(answer, all, false, [(outcome, stop)]), Played { tried: [A], end }) }
+    }
+    for outcome in [Outcome.TcpRefused, .TcpTimedOut] {
+        std.test.assert_eq("$outcome, stop", play(answer, all, false, [REFUSED, (outcome, true)]), Played { tried: [A, B], end: .Stopped })
+    }
+    std.test.assert_eq("stop at the start", play(answer, all, true, []), Played { tried: [], end: .Stopped })
+}
+
+test "the end of the list, the limit and nothing to try are different" {
+    let refusals = [REFUSED, REFUSED, REFUSED, REFUSED]
+    let four = read(body([(A, 1), (B, 2), (C, 3), (D, 4)]))?
+    let rows: Vec<(Vec<u64>, Vec<u64>, End)> = [([A, B], [A, B], .Exhausted), ([A, B, C], [A, B, C], .Exhausted), ([A, B, C, D], [A, B, C], .LimitReached), ([E], [], .NoneAllowed), ([], [], .NoneAllowed)]
+    for (allowed, tried, end) in rows {
+        std.test.assert_eq("$allowed", play(four, permits(allowed), false, refusals), Played { tried: tried.clone(), end })
+    }
+    std.test.assert_eq("no host", play(read(body([]))?, permits([A]), false, refusals), Played { tried: [], end: .NoHost })
+    // A stop takes the place of a proposal only. These plans have none left.
+    std.test.assert_eq("no host, stop", play(read(body([]))?, permits([A]), true, []), Played { tried: [], end: .NoHost })
+    std.test.assert_eq("none allowed, stop", play(four, [], true, []), Played { tried: [], end: .NoneAllowed })
+    std.test.assert_eq("last one, stop", play(four, permits([A]), false, [(.TcpRefused, true)]), Played { tried: [A], end: .Exhausted })
+    std.test.assert_eq("limit, stop", play(four, permits([A, B, C, D]), false, [REFUSED, REFUSED, (.TcpTimedOut, true)]), Played { tried: [A, B, C], end: .LimitReached })
+}
+
+test "a permit is for one address and one port, and repeating it changes nothing" {
+    let refusals = [REFUSED, REFUSED, REFUSED]
+    let answer = read(body([(A_OTHER_PORT, 1), (A_OTHER_IP, 2), (A, 3)]))?
+    let rows: Vec<(Vec<u64>, Vec<u64>)> = [
+        ([A], [A]), ([A_OTHER_PORT], [A_OTHER_PORT]), ([A_OTHER_IP], [A_OTHER_IP]), ([A, A_OTHER_PORT], [A_OTHER_PORT, A]), ([A, A, A], [A]),
+        ([A, A_OTHER_IP, A, A_OTHER_PORT, A], [A_OTHER_PORT, A_OTHER_IP, A]),
+    ]
+    for (allowed, tried) in rows {
+        std.test.assert_eq("$allowed", play(answer, permits(allowed), false, refusals), Played { tried: tried.clone(), end: .Exhausted })
+    }
+}
+
+fn many(count: u64, age: u32) -> str {
+    let text = "i|pong|lab|gnutella2\n"
+    for i in 0..count { text.push("h|203.0.113.$i:6346|$age\n") }
+    text
+}
+
+/// Blood counts the steps of these calls and stops them at the limit. docs/research.md has the
+/// smallest limits that pass.
+@budget(max_steps: 750000)
+fn start_within_steps(answer: g2ctl.gwc.Answer, permits: [Permit]) -> Turn { start(answer, permits, false) }
+
+@budget(max_steps: 4000)
+fn report_within_steps(move attempt: Attempt) -> Turn { report(move attempt, .TcpRefused, false) }
+
+test "a full answer with a permit for each host, and what that costs" {
+    std.test.assert_eq("the reader has no room for more", g2ctl.gwc.MAX_CANDIDATES, 64u64)
+    let answer = read(many(64, 50))?
+    let all: Vec<Permit> = []
+    for i in 0..64u8 { all.push(Permit { ip: [203, 0, 113, 63 - i], port: 6346 }) }
+    let tried: Vec<u8> = Vec.with_capacity(MAX_TRIES)
+    let before = std.perf.heap_bytes()
+    let turn = start_within_steps(answer, all)
+    let built = std.perf.heap_bytes()
+    let end = loop {
+        match turn {
+            .Over { end } => break end,
+            .Try { attempt } => {
+                tried.push(hub(attempt).ip[3])
+                turn = report_within_steps(move attempt)
+            },
+        }
+    }
+    let after = std.perf.heap_bytes()
+    std.test.assert_eq("plan", (tried, end), ([0u8, 1, 2], End.LimitReached))
+    std.test.assert_msg(built - before <= 776, "start: ${built - before}")
+    std.test.assert_eq("bytes for the rest", after - built, 0)
+}
+
+// Generated plans.
+
+/// What must come of the drawn lines. It sorts, and the plan does not. It reads neither the text
+/// nor what the reader made of it.
+fn model(lines: [(u64, u32)], allowed: [bool], stopped: bool, steps: [(Outcome, bool)]) -> Played {
+    if lines.len() == 0 { return Played { tried: [], end: .NoHost } }
+    // Age, line of the first mention, place.
+    let order: Vec<(u32, u64, u64)> = []
+    for place in 0..PLACES.len() {
+        let known: Option<(u32, u64, u64)> = .None
+        for i in 0..lines.len() {
+            if lines[i].0 != place { continue }
+            let (age, at, _) = known ?? (lines[i].1, i, place)
+            known = .Some((std.num.min(age, lines[i].1), at, place))
+        }
+        if known is .Some(one) && allowed[place] { order.push(one) }
+    }
+    order.sort()
+    if order.len() == 0 { return Played { tried: [], end: .NoneAllowed } }
+    if stopped { return Played { tried: [], end: .Stopped } }
+    let tried: Vec<u64> = []
+    for (_, _, place) in order {
+        let (outcome, stop) = steps[tried.len()]
+        tried.push(place)
+        let over: Option<End> = match outcome {
+            .Active => .Some(.Active),
+            .Stopped => .Some(.Stopped),
+            .LocalError => .Some(.LocalError),
+            .HubRefused => .Some(.HubRefused),
+            .ProtocolError => .Some(.ProtocolError),
+            .TcpRefused | .TcpTimedOut => if tried.len() == order.len() { .Some(.Exhausted) } else if tried.len() == 3 { .Some(.LimitReached) } else if stop { .Some(.Stopped) } else { .None },
+        }
+        if over is .Some(end) { return Played { tried, end } }
+    }
+    Played { tried, end: .Exhausted }
+}
+
+const OUTCOMES: [Outcome; 7] = [.Active, .Stopped, .LocalError, .HubRefused, .ProtocolError, .TcpRefused, .TcpTimedOut]
+
+/// One generated plan, as it was drawn.
+struct Drawn { lines: Vec<(u64, u32)>, allowed: Vec<bool>, permits: Vec<u64>, stopped: bool, steps: Vec<(Outcome, bool)>, size: u64 }
+
+fn draw(mut t: std.Tape) -> Drawn {
+    // Few hosts and few ages, so that repeated hosts and ties are common.
+    let lines: Vec<(u64, u32)> = []
+    for _ in 0..t.pick(13) { lines.push((t.pick(PLACES.len()), t.pick(5).to_u32())) }
+    let allowed: Vec<bool> = []
+    let permits: Vec<u64> = []
+    for place in 0..PLACES.len() {
+        allowed.push(t.pick(4) > 0)
+        // Some of them twice.
+        if allowed[place] { for _ in 0..1 + t.pick(2) { permits.push(place) } }
+    }
+    for i in 0..permits.len() { permits.swap(i, t.pick(permits.len())) }
+    let steps: Vec<(Outcome, bool)> = []
+    // Failed connections are more frequent, or most plans would be over after one attempt.
+    for _ in 0..PLACES.len() { steps.push((OUTCOMES[if t.pick(4) > 0 { 5 + t.pick(2) } else { t.pick(7) }], t.pick(8) == 0)) }
+    Drawn { lines, allowed, permits, stopped: t.pick(16) == 0, steps, size: 1 + t.pick(40) }
+}
+
+test "a generated plan proposes what the model says, in the same order and to the same end" (seed: u64, mut t: std.Tape) {
+    let Drawn { lines, allowed, permits: places, stopped, steps, size } = draw(mut t)
+    let text = body(lines)
+    let r = g2ctl.gwc.Reader {}
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + size, text.len())
+        let _ = g2ctl.gwc.feed(mut r, text[at..end])
+        at = end
+    }
+    std.test.assert_eq("plan", play(g2ctl.gwc.finish(move r)?, permits(places), stopped, steps), model(lines, allowed, stopped, steps))
+}
+
+// The same exchange as in gwc_http_chunk_tests.blood, whose helpers these are. A plan needs an
+// answer, and no other outcome has one.
+namespace g2ctl.gwc_http
+
+test "a valid body whose last chunk is not finished gives no plan" {
+    let x = waiting()
+    std.test.assert_eq("both host lines are there", outcome(x), .None)
+    peer_closed(mut x, 2)
+    std.test.assert_eq("end", outcome(x), .Some(.ChunksCutShort))
+
+    let x = waiting()
+    receive(mut x, 2, "\r\n")
+    let .Some(.Answer { answer }) = outcome(x) else { assert false }
+    let hub = g2ctl.gwc.Candidate { ip: [192, 0, 2, 10], port: 6346, age: 12 }
+    let permit = g2ctl.hub_plan.Permit { ip: hub.ip, port: hub.port }
+    std.test.assert_eq("finished", g2ctl.hub_plan.first(answer, [permit]), .Ok(hub))
+}
