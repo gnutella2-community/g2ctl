@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Seventeen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b) and the [way from the answer to a session](#seventeenth-experiment) (M9c). The results of the first six and of the last eight are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Eighteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c) and the [answers in chunks](#eighteenth-experiment) (M9d.1). The results of the first six and of the last nine are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -1931,7 +1931,7 @@ That shows how one parser reads the query. The test server does not use it and o
 
 ### Rules of this client
 
-The first column says what HTTP asks for. The second holds the choices of [`gwc_http.blood`](../gwc_http.blood), which are narrower. **They make it no HTTP client:** HTTP asks a client to read chunked bodies, interim answers and folded lines, and this one refuses them. A test with a cache in use would have to begin there.
+The first column says what HTTP asks for. The second holds the choices of [`gwc_http.blood`](../gwc_http.blood), which are narrower. **They make it no HTTP client:** HTTP asks a client to read chunked bodies, interim answers and folded lines, and this one refused them all. The [eighteenth experiment](#eighteenth-experiment) added chunked bodies without extensions and trailer fields. A test with a cache in use would have to begin there.
 
 | Subject | HTTP | This client |
 |---|---|---|
@@ -1940,7 +1940,7 @@ The first column says what HTTP asks for. The second holds the choices of [`gwc_
 | Line ends of the head | CRLF. A recipient may take a single LF (RFC 9112, 2.2) | CRLF only |
 | One `Content-Length` | Decimal digits | The same, up to 65,536. A longer one is refused at its line, also when it fits no integer |
 | `Content-Length` twice, or a list | An error, but equal values may count as one (RFC 9112, 6.3) | Refused, equal or not |
-| `Transfer-Encoding` | Chunked must be read (RFC 9112, 7.1). With a length it ought to be an error (6.3) | Refused, with and without a length |
+| `Transfer-Encoding` | Chunked must be read (RFC 9112, 7.1). With a length it ought to be an error (6.3) | Refused, with and without a length. Since the eighteenth experiment chunked alone is read |
 | Neither of them | The body ends with the connection (RFC 9112, 6.3) | Refused |
 | `Content-Encoding` | | Refused, except `identity` |
 | The connection ends early | The answer is incomplete (RFC 9112, 8) | No result |
@@ -2061,7 +2061,7 @@ These hold for version 0.0.26:
 ### Limits (M9b)
 
 - The server belongs to this experiment. That says nothing about a cache in use, a proxy on the way or another client.
-- No chunked body, TLS, name lookup, IPv6, retry or reuse of a connection. Many web servers send chunked bodies, so this client would fail with them.
+- No chunked body, TLS, name lookup, IPv6, retry or reuse of a connection. Many web servers send chunked bodies, so this client would fail with them. The [eighteenth experiment](#eighteenth-experiment) took up chunked bodies.
 - The pieces on TCP were made on loopback. Losses, delays and small segments of a real network were not tried.
 - An interrupted write is not simulated. Interrupted reads are, and both go through the same check.
 - The scripted socket shows what the adapter does with rare events, not that a real socket gives them.
@@ -2206,11 +2206,168 @@ These hold for version 0.0.26:
 ### Limits (M9c)
 
 - The cache and the hubs belong to this experiment. Nothing here shows interoperability, or that a cache in use answers like this.
-- **A test with a cache in use needs more first:** the client has to read chunked bodies, which many servers send, and the rules for the choice have to be thought through again.
+- **A test with a cache in use needs more first:** the client has to read chunked bodies, which many servers send (see the [eighteenth experiment](#eighteenth-experiment)), and the rules for the choice have to be thought through again.
 - A signal that comes after the look between the two connections can find the leaf with its connection started, to the chosen hub only. It then ends there.
 - If the system picks the port of the leaf, it could be that of an allowed hub that is not running. The leaf would then reach itself. Here the test network holds both ports.
 - The leaf would take a connection or a datagram that somebody sends to its own port, as in the tenth experiment, and this report does not say so. The test network sends none.
 - One computer, Linux x86-64 under WSL2, and one connection at a time. The experiments with datagrams were not repeated, because no file that they use has changed.
+
+## Eighteenth experiment
+
+**Question.** Does the client of the [sixteenth experiment](#sixteenth-experiment) get the same result from the same body with a `Content-Length` and in chunks, and never start a Gnutella2 session on an answer that is not complete?
+
+Yes, for chunks without extensions and without trailer fields. HTTP allows both, so the client still cannot read every chunked answer. Both clients that use this reader, that one and the one of the [seventeenth experiment](#seventeenth-experiment), read such answers now. They still talk only to test servers on this computer.
+
+### Source (M9d.1)
+
+[RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html), sections [6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3), [7.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) and [8](https://www.rfc-editor.org/rfc/rfc9112.html#section-8). The request and the rules for the body are those of the sixteenth experiment.
+
+The public notes of [gwc-edge](https://github.com/gnutella2-community/gwc-edge), at the commit of the sixteenth experiment, do not say how it gives the length of its own answers. When it checks another cache, it is content with one whole pong line ([`protocol.md`](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/docs/protocol.md)). This client needs the whole answer, because a later line can change the result.
+
+**When is a chunked body whole?** Section 7.1 says that it ends with a chunk of size zero, possibly trailer fields, and "finally terminated by an empty line". Section 8 calls a body incomplete when the chunk of size zero did not come, and does not speak of the empty line. This reader follows 7.1, so a body without the empty line is incomplete here.
+
+### Rules for chunks
+
+What HTTP says, and what [`gwc_http.blood`](../gwc_http.blood) does. The choices in the last column were written down before the tests.
+
+| Subject | HTTP | This client |
+|---|---|---|
+| `Transfer-Encoding: chunked` | Must be read. The name has no fixed case (7, 7.1) | Read, in any case, when it is the whole value of the only such field |
+| Any other coding, a list, or the field twice | A list can be valid. Chunked must not be applied twice (6.1) | Refused |
+| With a `Content-Length` too | The coding wins, but it ought to be handled as an error (6.3) | Refused, in either order |
+| Size of a chunk | Hexadecimal digits of any number. A reader must be ready for very large ones (7.1) | The same, in either case and with zeros before it, up to the limits below |
+| Chunk extensions | A reader must ignore those that it does not know (7.1.1) | **Refused** |
+| A space after the size | Valid only before an extension (7.1.1) | Refused, with the same reason as an extension |
+| Trailer fields | A reader may keep or discard them (7.1.2) | **Refused** |
+| Line ends | CRLF (7.1) | CRLF only |
+| The connection ends before the empty line | See above | Incomplete, no result |
+
+- **Limits of this experiment.** 128 bytes for a line with a size, with its CRLF. 4096 chunks with data. 32,768 bytes for all that is not data: the lines with a size, the CRLF after each chunk and the empty line. 65,536 bytes of data in all chunks together. The limits of the head are separate and did not change.
+- **Which limit wins.** The one whose byte comes first. A size that is over what is left is refused at the digit that makes it so, and before its data. The number of chunks is checked at the end of the line with the size. When one byte has several problems, they are told in this order: the framing in all, the length of the line, the form, and the data in all.
+- **The data goes on at once.** The reader of the answer gets the bytes of each chunk as they come, and the body is not kept. A line of the answer can go through several chunks, and a chunk can have many lines. The CRLF after a chunk belongs to HTTP, and ends no line of the answer.
+- **The end.** After the empty line the exchange is over. It does not wait for the connection to end, and bytes after that are not looked at.
+- **Order of problems.** As before: a cut or a mistake in the chunks is told also when the reader already found a problem in the answer.
+- **Time.** The same five seconds for everything. No chunk extends them.
+
+### The decisive answer (M9d.1)
+
+The two fragments of the sixteenth experiment, 42 and 21 bytes, came in one chunk each:
+
+```python
+head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+prefix = head + b"2a\r\n" + a + b"\r\n15\r\n" + b + b"\r\n0\r\n"
+```
+
+Every byte of the answer is there, and the last chunk too. Only the empty line is missing.
+
+| After `prefix` | Expected, and observed on TCP | The client that goes on to a hub |
+|---|---|---|
+| A pause | Nothing yet | One connection, that to the cache |
+| CR, and a pause | Nothing yet | The same |
+| CRLF, connection open | 2 hosts, 1 duplicate, lowest age 12 | One session with the chosen hub |
+| The end, also after CR | Incomplete | No session |
+| Silence | Timeout | No session |
+| The signal to stop | Stopped | No session |
+
+With `Content-Length: 63` the result is the same. Without the last LF of the answer, in chunks that are right, the reader refuses line 3, with both ways to give the length. The pause after CR alone ran on TCP with the first client, and with a scripted socket with both.
+
+The quiet output could come from a buffer. So a test asks the exchange itself after `prefix`: it has no outcome, and it has counted two chunks and 63 bytes and waits for the empty line.
+
+### Tests (M9d.1)
+
+**Without a connection, in CI,** in [`gwc_http_chunk_tests.blood`](../gwc_http_chunk_tests.blood), 15 tests:
+
+- **All 1954 ways** to cut the 63 bytes into one, two or three chunks (1 + 62 + 1891) give what the same body gives with a length.
+- **Apart from that,** the decisive answer is cut in two at every place, given one byte at a time, and ended after every shorter part.
+- Each limit has one less, exact and one more. Each mistake has its own reason, and is also cut at every place.
+- A generated test draws the body, its chunks, the pieces of TCP and the times independently, before anything is played. 20,000 seeds pass: 4637 answers, 1870 refusals by the reader, 4856 mistakes in the head or the chunks, 1603 cut short and 7034 timeouts.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gwc_http_chunk_tests.blood -k 'a generated answer in chunks' --engine native --seeds 0:20000
+```
+
+**What changed in the old tests.** The sixteenth experiment refused every `Transfer-Encoding`. Chunked alone is now read. Chunked beside a length is still refused, with a reason of its own. `identity` is refused as before. The old generated test had chunked as one of its bad fields, and now has `gzip` there. The same two cases changed on TCP, and two messages of the client were reworded.
+
+**With scripted sockets.** The two scripts now run 9 and 12 tests before they open a connection, of which 2 each are new. The path is also cut at every place of a chunked answer, and its generated runs draw one of the two ways to give the length. 20,000 seeds pass. Two tests of the seventeenth experiment that CI cannot run were repeated with a chunked answer: a signal between the two connections, and a chosen hub that fails.
+
+**On real TCP.**
+
+- [`gwc-http/cache.py`](../gwc-http/cache.py) has 68 scenarios, 28 more than before. It makes the chunks itself, and the HTTP reader of Python's library has to read them back before it starts.
+- [`discovery/network.py`](../discovery/network.py) has 46 scenarios, 14 more than before, in 429 runs of the client. The four last lines of the seventeenth experiment came in chunks as well, with the pause after the last chunk. Before the empty line the kernel had counted one connection, and no listener had another. After it there was one more, to the right hub, with the handshake, one `/LNI`, the ping and the pong, or none when the last line was bad.
+
+### Deliberate defects (M9d.1)
+
+These were chosen before the code. The numbers are failing tests, and for TCP failing scenarios. "Generated" is the new generated test with 2000 seeds. CI runs 8, which find three of the defects.
+
+| Defect | Tests in CI, new and old | Generated | HTTP adapter | Path | TCP, HTTP of 68 | TCP, path of 46 |
+|---|---:|---:|---:|---:|---:|---:|
+| The body ends at the last chunk | 6 | 1 | 2 | 1 | 9 | 10 |
+| The byte after a CRLF that TCP cut is lost | 7 | 1 | 1 | 1 | 5 | 5 |
+| The LF or CR after a chunk goes to the reader | 6 | 1 | 0 | 4 | 3 | 8 |
+| The limit of the data starts again with each chunk | 4 | 0 | 0 | 0 | 1 | 0 |
+| A length beside chunks is taken | 3 | 1 | 0 | 0 | 2 | 1 |
+| Each chunk moves the deadline | 3 | 1 | 1 | 0 | 1 | 0 |
+| The client waits for the end of the connection | 3 | 1 | 2 | 4 | 17 | 8 |
+| The end after the last chunk counts as the empty line | 3 | 1 | 1 | 1 | 3 | 2 |
+| Trailer fields are skipped | 2 | 1 | 0 | 1 | 1 | 1 |
+| A problem of the reader hides a later one of HTTP | 1 | 1 | 0 | 0 | 1 | 0 |
+| The limit of the framing is one byte higher | 2 | 0 | 0 | 0 | 0 | 0 |
+| The body is kept | 1 | 0 | 0 | 0 | 0 | 0 |
+| Any number of chunks is taken | 1 | 0 | 0 | 0 | 0 | 0 |
+| The other hub is tried after a failure | 0 | 0 | 0 | 4 | 0 | 4 |
+| The signal is not asked for between the connections | 0 | 0 | 0 | 4 | 0 | 0 |
+
+- **CI finds the first thirteen.** It does not build the client that goes on to a hub, so the last two are not in its reach, as in the seventeenth experiment. The scripted path finds both, and now also after a chunked answer: each fails four of its tests, one of them new. With 2000 seeds its generated run finds both too.
+- The generated test does not find four of them with 2000 seeds. Its answers are too short to come near the limits, and it does not look at memory. The fixed tests do.
+- Real TCP does not show the last three defects of the reader, and was not expected to.
+- **Two predictions were wrong.** The scripted path finds the skipped trailer fields too, which was not expected. And TCP should have shown the moving deadline and did not. In that scenario a byte came every 0.1 seconds from the head on, so the time was over before the first chunk. Now the head comes at once, here and with the scripted socket, and TCP finds it. This change came after the first results, and the table has the new ones.
+- After the review two more defects were tried: the line and the data are checked in the other order, and the character before `a` counts as a digit. Two cases were added for them, and CI finds both.
+- The generated case that finds the first defect was reduced and replayed. It fails with the defect and passes without it.
+
+**Mistakes on the way.** One test took `10000` for a size over the limit, and it is the limit itself. The test server read the table of all TCP connections for every byte. After many runs that table was long, and once, with other checks at the same time, one byte at a time took longer than the five seconds of the client. The server now reads only its own lines. No defect was found in the client.
+
+### Work and memory (M9d.1)
+
+The same body with a length, in one chunk and in 4096 chunks. Allocations are a sum, not a peak:
+
+| Body | | Length | One chunk | 4096 chunks |
+|---:|---|---:|---:|---:|
+| 4096 bytes | Allocated | 2152 | 2216 | 2216 |
+| | Time in the reader | 0.08 ms | 0.08 ms | 0.49 ms |
+| 65,536 bytes | Allocated | 2152 | 2216 | 2216 |
+| | Time in the reader | 1.21 ms | 1.21 ms | 1.78 ms |
+
+- **Chunks allocate nothing.** The 64 bytes more are for the longer line in the head, not for the chunks. A test in CI compares the sums.
+- **Held.** The place in the chunks takes 48 bytes, and no part of the body.
+- **Times** are the best of 30 in one process without a socket. With 4096 chunks the 4096 bytes come with 20,485 bytes of framing.
+- **The process** had at most 2.1 MB of resident memory for 65,536 bytes, with a length, in one chunk and in 4096.
+- The code of this experiment is commit `09c7b785033ecde7c6aeaef5ddf2afb178a9dcb9`.
+
+### Run it (M9d.1)
+
+```sh
+scripts/gwc-http.sh
+scripts/gwc-discovery.sh
+```
+
+The first takes about 13 seconds and the second about 30. The seventeenth experiment says what the second needs.
+
+### What Blood was like to use for M9d.1
+
+These hold for version 0.0.26:
+
+- **The change stayed in one file.** No adapter and nothing in the path to a hub changed. The new outcome had to be named in the text of one client, because `match` asks for every case.
+- **The compiler refused to change a copy.** A value that `is .Some(...)` gives is a copy, and a call that would change it does not compile. Without that, the place in the chunks would have been lost without a word.
+- Reading the heap counter before and after a call was enough to compare allocations in a test.
+- No confirmed compiler or library defect was found.
+
+### Limits (M9d.1)
+
+- **Still no HTTP client.** It refuses chunk extensions, which a reader must ignore, and trailer fields. It also refuses other transfer codings, interim answers, and a body that ends with the connection. A cache in use may send any of them.
+- The test servers belong to this experiment, and nothing here shows interoperability.
+- The limits for lines, chunks and framing are guesses. No server was measured.
+- No name lookup, TLS, IPv6 or second request.
+- One computer, Linux x86-64 under WSL2.
 
 ## Three kinds of evidence
 
