@@ -155,7 +155,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. A separate client can ask a test server for the answer of a web cache and run a session with a test hub that it names, and no cache in use was ever asked. The client reads chunked bodies now, but not every form that HTTP allows. Another one does the same over TLS, with a test server too. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
+None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. A separate client can ask a test server for the answer of a web cache and run a session with a test hub that it names. That experiment asks no cache in use. The client reads chunked bodies now, but not every form that HTTP allows. Another one does the same over TLS, with a test server too. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
 
 ## Related work
 
