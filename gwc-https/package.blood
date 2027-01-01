@@ -1,0 +1,10 @@
+// The manifest of the engine that reads one answer of a web cache from a pipe, apart from the
+// command line in the parent directory. scripts/gwc-https.sh builds it in a temporary directory,
+// together with the sources of the exchange. It has no network: channel.py has the connection.
+// `.Tty` is here because waiting for a pipe needs one of `.Net`, `.Fs`, `.Process` and `.Tty`, and
+// this one opens the least. Nothing here uses a terminal.
+Package {
+    name: "g2ctl-gwc-https"
+    entry: "g2ctl.gwc_http.engine.main"
+    caps: [.Env, .Stdio, .Clock, .Tty]
+}

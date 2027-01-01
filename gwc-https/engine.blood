@@ -1,0 +1,84 @@
+/// The program that channel.py starts when it has an authenticated connection. It writes the
+/// request to standard output, reads the answer from standard input, and writes one line of fixed
+/// words and numbers to standard error. Nothing that the cache wrote is in that line.
+namespace g2ctl.gwc_http.engine
+
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-gwc-https NAME\n\nPart of the nineteenth experiment in docs/research.md. It has no network, and channel.py starts it.\n"
+
+const STDIN: i32 = 0
+
+/// The line for an ending. A `-` is for what is not known, and a zero is a zero.
+pub fn line_of(e: g2ctl.gwc_http.Ending) -> str {
+    let (outcome, reason) = words(e.outcome)
+    let counts = "hosts=- duplicates=- candidates=- caches=- other=- network=-"
+    if e.outcome is .Answer { answer } {
+        let count = answer.candidates.len()
+        let network = if answer.names_network { "gnutella2" } else { "unstated" }
+        counts = "hosts=${answer.hosts} duplicates=${answer.hosts - count} candidates=$count caches=${answer.caches} other=${answer.others} network=$network"
+    }
+    let status = if e.status is .Some(code) { "$code" } else { "-" }
+    let framing = match e.framing {
+        .Some(.Length) => "length",
+        .Some(.Chunks) => "chunked",
+        .None => "-",
+    }
+    "outcome=$outcome reason=$reason http=$status framing=$framing $counts ms=${e.took}\n"
+}
+
+/// The words for an outcome: what kind it is, and why. `limit` and `unsupported` are about this
+/// experiment, and `malformed` and `refused` about the answer.
+fn words(outcome: g2ctl.gwc_http.Outcome) -> (str, str) {
+    match outcome {
+        .Answer { .. } => ("answer", "-"),
+        .Refused { problem } => (if is_limit(problem.reason) { "limit" } else { "refused" }, last_word("${problem.reason}")),
+        .Status { .. } => ("status", "-"),
+        .Framing { fault } => (kind_of(fault), last_word("$fault")),
+        .HeadCutShort => ("cut-short", "Head"),
+        .CutShort { .. } => ("cut-short", "Body"),
+        .ChunksCutShort => ("cut-short", "Chunks"),
+        .TimedOut => ("timed-out", "-"),
+        .Cancelled => ("cancelled", "-"),
+        .NotConnected | .Broken => ("broken", "-"),
+    }
+}
+
+fn is_limit(reason: g2ctl.gwc.Reason) -> bool {
+    match reason {
+        .BodyTooLong | .LineTooLong | .TooManyLines | .TooManyCandidates => true,
+        .Empty | .NotALine | .ControlByte | .NoLineEnd | .BadAddress | .BadPort | .BadAge | .NoUrl | .NoPongName | .NoPong | .WrongNetwork | .CacheError | .AsksRemoval => false,
+    }
+}
+
+fn kind_of(fault: g2ctl.gwc_http.Fault) -> str {
+    match fault {
+        .EarlyAnswer | .NotHttp | .BadLine | .BadLength | .TwoLengths | .LengthAndChunks | .BadChunk => "malformed",
+        .Version | .Interim | .NoLength | .TransferCoding | .ContentCoding | .ChunkExtension | .Trailer => "unsupported",
+        .HeadTooLong | .TooManyFields | .BodyTooLong | .SizeLineTooLong | .TooManyChunks | .TooMuchFraming => "limit",
+    }
+}
+
+/// `BadPort` from `Reason.BadPort`.
+fn last_word(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let from: u64 = 0
+    for i in 0..bytes.len() { if bytes[i] == 46 { from = i + 1 } }
+    name[from..name.len()].clone()
+}
+
+/// Whether the text can be a host name: letters, digits, hyphens and dots.
+pub fn is_name(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for byte in bytes { if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 46 { return false } }
+    bytes.len() > 0 && bytes.len() < 254
+}
+
+pub fn main() -> u8 needs { std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 || !is_name(args[0]) {
+        std.sys.Stdio.write_err_bytes(USAGE)?
+        return 2
+    }
+    let .Ok(ending) = try g2ctl.gwc_http.run(args[0], STDIN) else { return 1 }
+    std.sys.Stdio.write_err_bytes(line_of(ending))?
+    0
+}

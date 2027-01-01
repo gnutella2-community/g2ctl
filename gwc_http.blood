@@ -121,9 +121,12 @@ pub struct Exchange {
 }
 
 /// Starts an exchange with the cache at this port of 127.0.0.1, at time zero.
-priv fn open(port: u16) -> Exchange {
+priv fn open(port: u16) -> Exchange { open_at("127.0.0.1:$port") }
+
+/// Starts an exchange with the cache that has this name or address, at time zero.
+priv fn open_at(host: str) -> Exchange {
     Exchange { request: std.bytes.of_str(
-        "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: $host\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
     ) }
 }
 
