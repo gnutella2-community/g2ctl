@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and fifteen experiments with their results.
+[Research](docs/research.md) has the two questions, and sixteen experiments with their results.
 
 ## What works today
 
@@ -22,9 +22,10 @@ g2ctl is a command-line experiment with two aims:
 | Separate experiment | A leaf that [opens a TCP and a UDP socket first](docs/research.md#tenth-experiment), on `127.0.0.1` only, and tells a test hub where they are. The hub checks the address with the kernel and reaches both |
 | Separate experiment | The same leaf [takes Gnutella2 datagrams](docs/research.md#eleventh-experiment) from its test hub while the TCP session runs, acknowledges them and hands each packet on once, also when it [comes in parts](docs/research.md#twelfth-experiment) and out of order, or [compressed with zlib](docs/research.md#fourteenth-experiment). Packets of 16 parts and 7616 bytes at most |
 | Separate experiment | The same leaf [sends one packet in parts](docs/research.md#thirteenth-experiment) to its test hub, when it is started with one. It sends again only the parts without an acknowledgement, every 10 seconds, and gives up after 26. It can compress the packet first |
+| Separate experiment | A client that [asks a test server for Gnutella2 hosts](docs/research.md#sixteenth-experiment) over HTTP, once and on `127.0.0.1` only, and prints what `gwc inspect` prints for the same body. It is another executable, and no command uses it |
 | Observed by hand | The same leaf [with one real hub](docs/research.md#seventh-experiment), Shareaza 2.8.0.0, isolated on one computer. The leaf now answers [every empty ping that this hub sent](docs/research.md#eighth-experiment). The hub closed each session after three minutes, and kept it until the leaf stopped, after five to six, when the leaf sent one `/LNI`, a packet about itself, [with children in it](docs/research.md#ninth-experiment) |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
-| Out of scope for now | Connections to any other program or to another computer, requests to a GWebCache, compression on TCP, searches, transfers and any test on a public network |
+| Out of scope for now | Connections to any other program or to another computer, requests to a GWebCache in use, compression on TCP, searches, transfers and any test on a public network |
 
 The `packet` commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
@@ -105,7 +106,7 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood), [`handshake_tests.blood`](handshake_tests.blood) and [`node_information_tests.blood`](node_information_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the header of a datagram and the parts of a packet, in [`gnd_tests.blood`](gnd_tests.blood); the parts that a leaf sends, in [`gnd_out_tests.blood`](gnd_out_tests.blood); compressed packets in both directions, in [`gnd_zlib_tests.blood`](gnd_zlib_tests.blood); the answers of a web cache, in [`gwc_tests.blood`](gwc_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood), [`handshake_tests.blood`](handshake_tests.blood) and [`node_information_tests.blood`](node_information_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the header of a datagram and the parts of a packet, in [`gnd_tests.blood`](gnd_tests.blood); the parts that a leaf sends, in [`gnd_out_tests.blood`](gnd_out_tests.blood); compressed packets in both directions, in [`gnd_zlib_tests.blood`](gnd_zlib_tests.blood); the answers of a web cache, in [`gwc_tests.blood`](gwc_tests.blood); one HTTP request for such an answer, without a connection, in [`gwc_http_tests.blood`](gwc_http_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
@@ -121,6 +122,7 @@ scripts/bind-first.sh
 scripts/udp-gnd.sh
 scripts/udp-send.sh
 scripts/udp-zlib.sh
+scripts/gwc-http.sh
 ```
 
 **The loopback experiment.** The first script builds the experimental leaf in a temporary directory, runs the offline tests of its adapter, and then runs the leaf against [`loopback/hub.py`](loopback/hub.py), a test hub in Python. Both are processes on this computer, connected over TCP on `127.0.0.1` with a port that the system chooses. It takes about 15 seconds, 10 of them for a hub that stays silent. A number after the command changes how often the two main scenarios run, 20 by default.
@@ -133,7 +135,9 @@ scripts/udp-zlib.sh
 
 **The experiment with compressed packets.** The fifth script lets the same leaf exchange packets that are compressed with zlib. The hub, [`bind-first/zlib_hub.py`](bind-first/zlib_hub.py), has Python's zlib and the leaf has Blood's, so each opens what the other one wrote. Some streams are damaged on purpose or hold too much. The leaf acknowledges those too, because the datagrams arrived, and hands nothing on. The script takes about 25 seconds.
 
-Each leaf has a manifest of its own, [one](loopback/package.blood) and [the other](bind-first/package.blood), with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that this leaf works with these test hubs, on one computer. It shows no interoperability with another client, and not that another computer could reach the leaf. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
+**The experiment with a web cache over HTTP.** The sixth script builds a client and `g2ctl`, and runs the client against [`gwc-http/cache.py`](gwc-http/cache.py), a test server in Python. Each run has a new port of `127.0.0.1`, one connection and one request. The server checks the whole request, sends an answer whole, in pieces, too late or cut short, and compares what the client prints with `g2ctl gwc inspect`. The script takes about ten seconds, five of them for an answer that never ends. The client reads a small part of HTTP, and it must not be used with a cache in use: it refuses answers that a cache may rightly send.
+
+Each leaf and the client have a manifest of their own, [the first](loopback/package.blood), [the second](bind-first/package.blood) and [the third](gwc-http/package.blood), with the network and the clock. The capabilities of `g2ctl` do not change. A pass shows that these programs work with these test hubs and this test server, on one computer. It shows no interoperability with another client, and not that another computer could reach the leaf. The [sessions with a real hub](docs/research.md#ninth-experiment) are separate, and no script here starts one.
 
 ## The maturity of Blood
 
@@ -141,7 +145,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. g2ctl can read the answer of a web cache, and cannot ask for one. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
+None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. A separate client can ask a test server for the answer of a web cache, and no cache in use was ever asked. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
 
 ## Related work
 
