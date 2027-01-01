@@ -198,6 +198,41 @@ test "packet needs a command, and the command needs one argument" {
     assert is_refused(["packet", "decode", "08", "50", "49"], "unexpected extra argument: 50")
 }
 
+test "gwc needs a command, and the command takes no argument" {
+    assert is_refused(["gwc"], "missing argument after 'gwc'")
+    assert is_refused(["gwc", "get"], "unknown argument: get")
+    assert is_refused(["gwc", "inspect", "http://cache.invalid/"], "unexpected extra argument: http://cache.invalid/")
+    assert parse(["gwc", "inspect"]) is .Answer
+}
+
+test "gwc inspect shows the counts, and one line for each candidate" {
+    let answer = g2ctl.gwc.Answer { hosts: 3, caches: 1, others: 2, names_network: true }
+    answer.candidates.push(.{ ip: [192, 0, 2, 10], port: 6346, age: 12 })
+    answer.candidates.push(.{ ip: [203, 0, 113, 255], port: 65535, age: 0 })
+    let reply = report_answer(answer)
+    assert reply.text == "network=gnutella2 hosts=3 duplicates=1 candidates=2 caches=1 other=2\ncandidate=192.0.2.10:6346 lowest_age=12\ncandidate=203.0.113.255:65535 lowest_age=0\n"
+    assert !reply.is_error
+    assert reply.exit_code == 0
+    assert report_answer(g2ctl.gwc.Answer {}).text == "network=unstated hosts=0 duplicates=0 candidates=0 caches=0 other=0\n"
+}
+
+test "gwc inspect says what is wrong and in which line, in one short line" {
+    let cases: Vec<(g2ctl.gwc.Reason, str)> = [
+        (.Empty, "no line with text"), (.NotALine, "invalid GWC answer: line 7 does not start with"), (.ControlByte, "line 7 has a control byte"), (.NoLineEnd, "line 7 has no line end"),
+        (.BadAddress, "the host in line 7 is not"), (.BadPort, "the port in line 7 is not"), (.BadAge, "the age in line 7 is not"), (.NoUrl, "the cache in line 7 has no address"),
+        (.NoPongName, "the pong in line 7 has no name"), (.NoPong, "no pong"),
+        (.WrongNetwork, "another network: line 7 "), (.CacheError, "reports an error in line 7"), (.AsksRemoval, "asks to be forgotten in line 7"),
+        (.BodyTooLong, "outside this experiment: the answer is longer than 65536 "), (.LineTooLong, "line 7 is longer than 1024 "),
+        (.TooManyLines, "more than 256 lines"), (.TooManyCandidates, "more than 64 different hosts"),
+    ]
+    for row in cases {
+        let reply = refuse_answer(.{ reason: row.0, line: 7 })
+        assert reply.is_error && reply.exit_code == 2
+        assert reply.text.starts_with("g2ctl: ") && reply.text.ends_with("\n") && reply.text.len() < 120
+        assert reply.text.contains(row.1)
+    }
+}
+
 test "an error stays short when the argument is huge" {
     let huge = "4".repeat(100000)
     let invocations: Vec<Vec<str>> = [

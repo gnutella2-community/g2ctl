@@ -1,0 +1,490 @@
+/// Tests of the reader of web cache answers. The addresses are those for documentation, and
+/// nothing looks them up or contacts them.
+namespace g2ctl.gwc
+
+/// The answer that this experiment starts from.
+const MAIN: str = "i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\nh|192.0.2.10:6346|12\nh|192.0.2.10:6347|30\nh|198.51.100.8:6346|7\nu|http://cache.invalid/|0\n"
+
+fn main_answer() -> Answer {
+    Answer {
+        candidates: [
+            Candidate { ip: [192, 0, 2, 10], port: 6346, age: 12 },
+            Candidate { ip: [192, 0, 2, 10], port: 6347, age: 30 },
+            Candidate { ip: [198, 51, 100, 8], port: 6346, age: 7 },
+        ],
+        hosts: 4, caches: 1, names_network: true,
+    }
+}
+
+/// What the reader makes of these pieces of one body.
+fn read_all(pieces: [[u8]]) -> Result<Answer, Problem> {
+    let r = Reader {}
+    for piece in pieces { let _ = feed(mut r, piece) }
+    try { .Ok(finish(move r)?) } catch { e => .Err(e) }
+}
+
+test "four host lines give three candidates, in the order of their first line and with the lowest age" {
+    std.test.assert_eq("answer", read_all([MAIN]), .Ok(main_answer()))
+}
+
+/// The same for one body in pieces of this size.
+fn read_in_steps(body: [u8], size: u64) -> Result<Answer, Problem> {
+    let r = Reader {}
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + size, body.len())
+        let _ = feed(mut r, body[at..end])
+        at = end
+    }
+    try { .Ok(finish(move r)?) } catch { e => .Err(e) }
+}
+
+/// Reads a body whole, one byte at a time, and cut in two at every place, which must all give
+/// the same.
+fn check_body(name: str, body: [u8], want: Result<Answer, Problem>) needs { std.test.Asserts } {
+    std.test.assert_eq(name, read_all([body]), want)
+    std.test.assert_eq("$name, one byte at a time", read_in_steps(body, 1), want)
+    for cut in 0..=body.len() {
+        std.test.assert_eq("$name, cut at $cut", read_all([body[0..cut], body[cut..body.len()]]), want)
+    }
+}
+
+fn refused(reason: Reason, line: u64) -> Result<Answer, Problem> { .Err(Problem { reason, line }) }
+
+/// One accepted answer with no host in it.
+fn without_hosts(caches: u64, others: u64) -> Result<Answer, Problem> {
+    .Ok(Answer { caches, others, names_network: true })
+}
+
+test "the line end and the cuts change nothing" {
+    for end in ["\n", "\r", "\r\n"] { check_body("main", MAIN.replace("\n", end), .Ok(main_answer())) }
+    let mixed = "i|pong|lab|gnutella2\rh|192.0.2.10:6346|90\r\nh|192.0.2.10:6346|12\nh|192.0.2.10:6347|30\r\r\n\nh|198.51.100.8:6346|7\r\nu|http://cache.invalid/|0\r"
+    check_body("mixed, with empty lines", mixed, .Ok(main_answer()))
+    // The LF after a CR belongs to it, so the bad line is the second one each time.
+    for end in ["\n", "\r", "\r\n"] { check_body("line number", "i|pong|lab|gnutella2${end}bad$end", refused(.NotALine, 2)) }
+    // The other way round they are two line ends.
+    check_body("LF CR", "i|pong|lab|gnutella2\n\rbad\n", refused(.NotALine, 3))
+}
+
+test "the variants of the main answer" {
+    check_body("no host", "i|pong|lab|gnutella2\nu|http://cache.invalid/|0\n", without_hosts(1, 0))
+    check_body("bad last host", "${MAIN}h|203.0.113.5:65536|1\n", refused(.BadPort, 7))
+    check_body("another network", MAIN.replace("gnutella2", "gnutella"), refused(.WrongNetwork, 1))
+    let swapped = MAIN.replace("6346|90", "6346|x").replace("6346|12", "6346|90").replace("6346|x", "6346|12")
+    check_body("ages the other way round", swapped, .Ok(main_answer()))
+    for line in ["i|nets|gnutella", "i|networks|gnutella|edonkey", "i|net-not-supported", "i|pong|lab|gnutella"] {
+        check_body(line, "$MAIN$line\n", refused(.WrongNetwork, 7))
+    }
+    check_body("hosts without a pong", "h|192.0.2.10:6346|12\n", refused(.NoPong, 1))
+}
+
+// What the response.rs of gwc-edge 0.8.3, commit 2538b8a, writes for invented hosts.
+test "answers written by gwc-edge are read" {
+    let hosts = "i|pong|gwc-edge 0.8.3|gnutella2\nh|192.0.2.10:6346|42\nh|192.0.2.11:6347|75||120|TEST|7300|300\nh|192.0.2.12:65535|31536000\nu|http://cache.example.net/|0\n"
+    check_body("hosts", hosts, .Ok(Answer {
+        candidates: [
+            Candidate { ip: [192, 0, 2, 10], port: 6346, age: 42 },
+            Candidate { ip: [192, 0, 2, 11], port: 6347, age: 75 },
+            Candidate { ip: [192, 0, 2, 12], port: 65535, age: 31536000 },
+        ],
+        hosts: 3, caches: 1, names_network: true,
+    }))
+    // It writes the same when it has no host and when it limits how often a client may ask.
+    check_body("no host", "i|pong|gwc-edge 0.8.3|gnutella2\nu|http://cache.example.net/|0\n", without_hosts(1, 0))
+    let one = Candidate { ip: [192, 0, 2, 10], port: 6346, age: 42 }
+    check_body("support line", "i|pong|gwc-edge 0.8.3|gnutella2\ni|support|gnutella2\nh|192.0.2.10:6346|42\nu|http://cache.example.net/|0\n",
+        .Ok(Answer { candidates: [one], hosts: 1, caches: 1, others: 1, names_network: true }))
+    check_body("no pong asked", "h|192.0.2.10:6346|42\nu|http://cache.example.net/|0\n", refused(.NoPong, 2))
+}
+
+test "what the cache says of itself" {
+    let good = [
+        ("i|pong|lab|gnutella-gnutella2", true, 0u64), ("I|PONG|lab|GNUTELLA2", true, 0), ("i|pong|lab|gnutella2|more|fields", true, 0),
+        ("i|pong||gnutella2", true, 0), ("i|pong|lab", false, 0), ("i|pong|", false, 0), ("i|pong|lab|", false, 0),
+        ("i|pong|lab\ni|nets|gnutella-gnutella2", true, 0), ("i|pong|lab\ni|networks|gnutella|gnutella2", true, 0),
+        ("i|pong|lab\ni|nets|", false, 0), ("i|pong|lab\ni|networks", false, 0), ("i|pong|lab\ni|networks|", false, 0), ("i|pong|lab\ni|networks||gnutella2", true, 0), ("i|nets|gnutella2\ni|pong|lab", true, 0),
+        ("i|pong|lab|gnutella2\ni|pong|other", true, 0), ("i|pong|lab\ni|support|gnutella2", false, 1),
+        ("i|pong|lab\ni|force|other", false, 1), ("i|pong|lab\ni|update|WARNING|bad url", false, 1), ("i|pong|lab\ni|nothing\ni|access|period|9", false, 2),
+        ("i|pong|lab\ni|whatever\ni|blah||bar\nI|\n7|x|y", false, 4),
+    ]
+    for row in good {
+        check_body(row.0, "${row.0}\n", .Ok(Answer { others: row.2, names_network: row.1 }))
+    }
+    let bad: Vec<(str, Reason, u64)> = [
+        ("i|pong|lab|gnutella2x", .WrongNetwork, 1), ("i|pong|lab|xgnutella2", .WrongNetwork, 1), ("i|pong|lab|gnutella 2", .WrongNetwork, 1),
+        ("i|pong|lab|gnutella2 ", .WrongNetwork, 1), ("i|pong|lab|-", .WrongNetwork, 1), ("i|pong|gnutella2|gnutella", .WrongNetwork, 1),
+        ("i|networks|gnutella-gnutella2", .WrongNetwork, 1), ("i|networks||gnutella", .WrongNetwork, 1), ("i|pong", .NoPongName, 1), ("i|nothing", .NoPong, 1), ("i|nets|gnutella2", .NoPong, 1),
+        ("i|error|client required", .CacheError, 1), ("i|pong|lab|gnutella2\nERROR", .CacheError, 2), ("Error: disk full", .CacheError, 1),
+        ("i|pong|lab|gnutella2\ni|force|remove", .AsksRemoval, 2), ("I|FORCE|REMOVE", .AsksRemoval, 1),
+    ]
+    for row in bad { check_body(row.0, "${row.0}\n", refused(row.1, row.2)) }
+}
+
+test "a host is four decimal numbers, a port and an age" {
+    let good: Vec<(str, [u8; 4], u16, u32)> = [
+        ("192.0.2.0:1|0", [192, 0, 2, 0], 1, 0), ("203.0.113.255:65535|9", [203, 0, 113, 255], 65535, 9),
+        ("192.0.2.1:2|31535999", [192, 0, 2, 1], 2, 31535999), ("192.0.2.1:2|31536000", [192, 0, 2, 1], 2, 31536000),
+        ("192.0.2.1:2|31536001", [192, 0, 2, 1], 2, 31536000), ("192.0.2.1:2|4294967295", [192, 0, 2, 1], 2, 31536000),
+        ("192.0.2.1:2|5|", [192, 0, 2, 1], 2, 5), ("192.0.2.1:2|5|any|thing||x y", [192, 0, 2, 1], 2, 5),
+    ]
+    for row in good {
+        let want = Answer { candidates: [Candidate { ip: row.1, port: row.2, age: row.3 }], hosts: 1, names_network: true }
+        for letter in ["h", "H"] { check_body(row.0, "i|pong|lab|gnutella2\n$letter|${row.0}\n", .Ok(want.clone())) }
+    }
+    let huge = "9".repeat(900)
+    let bad: Vec<(str, Reason)> = [
+        ("256.0.2.1:2|5", .BadAddress), ("192.256.2.1:2|5", .BadAddress), ("192.0.256.1:2|5", .BadAddress), ("192.0.2.256:2|5", .BadAddress),
+        ("192.0.2:2|5", .BadAddress), ("192.0.2.1.1:2|5", .BadAddress), ("192.0.2.:2|5", .BadAddress), (".192.0.2.1:2|5", .BadAddress),
+        ("192.00.2.1:2|5", .BadAddress), ("192.0.2.01:2|5", .BadAddress), ("192.0.2.+1:2|5", .BadAddress), ("192.0.2.-1:2|5", .BadAddress),
+        ("192.0.2.0x1:2|5", .BadAddress), (" 192.0.2.1:2|5", .BadAddress), ("192.0.2.1 :2|5", .BadAddress), ("192.0.2.1|5", .BadAddress),
+        ("192.0.2.$huge:2|5", .BadAddress), ("host.invalid:2|5", .BadAddress), ("http://192.0.2.1:2/|5", .BadAddress), ("x192.0.2.1:2|5", .BadAddress),
+        ("[2001:db8::1]:2|5", .BadAddress), ("2001:db8::1|5", .BadAddress), ("|5", .BadAddress), ("", .BadAddress), (":2|5", .BadAddress),
+        ("192.0.2.1:0|5", .BadPort), ("192.0.2.1:65536|5", .BadPort), ("192.0.2.1:|5", .BadPort), ("192.0.2.1:02|5", .BadPort),
+        ("192.0.2.1:+2|5", .BadPort), ("192.0.2.1:2 |5", .BadPort), ("192.0.2.1:2:3|5", .BadPort), ("192.0.2.1:2/|5", .BadPort),
+        ("192.0.2.1:18446744073709551618|5", .BadPort), ("192.0.2.1:$huge|5", .BadPort),
+        ("192.0.2.1:2", .BadAge), ("192.0.2.1:2|", .BadAge), ("192.0.2.1:2||5", .BadAge), ("192.0.2.1:2|-1", .BadAge), ("192.0.2.1:2|+1", .BadAge),
+        ("192.0.2.1:2|05", .BadAge), ("192.0.2.1:2|1.5", .BadAge), ("192.0.2.1:2| 5", .BadAge), ("192.0.2.1:2|4294967296", .BadAge),
+        ("192.0.2.1:2|18446744073709551621", .BadAge), ("192.0.2.1:2|$huge", .BadAge),
+    ]
+    for row in bad {
+        let body = "i|pong|lab|gnutella2\nh|${row.0}\n"
+        if body.len() < 100 { check_body(row.0, body, refused(row.1, 2)) } else { std.test.assert_eq(row.0, read_all([body]), refused(row.1, 2)) }
+    }
+}
+
+test "an address of a cache is counted and is never a host" {
+    let pong = "i|pong|lab|gnutella2\n"
+    check_body("caches", "${pong}u|http://cache.invalid/|0\nU|HTTP://192.0.2.1:80/gwc|x|y\nu|http://c\n", without_hosts(3, 0))
+    check_body("other addresses", "${pong}u|https://cache.invalid/|0\nu|http://|0\nu|192.0.2.1:6346|5\n", without_hosts(0, 3))
+    for line in ["u|", "u||5"] { check_body(line, "$pong$line\n", refused(.NoUrl, 2)) }
+}
+
+test "a body that is no list of lines in the right form is refused" {
+    let empty: Vec<(str, u64)> = [("", 0), ("\n", 1), ("\r\n\r\n", 2), ("\r\r\n\n", 3)]
+    for row in empty { check_body("empty", row.0, refused(.Empty, row.1)) }
+    let first = [
+        "HTTP/1.1 200 OK", "<html>", "PONG lab 1.0", "192.0.2.10:6346", "http://cache.invalid/", "h", "hh|192.0.2.1:2|5", "|h|192.0.2.1:2|5",
+        " h|192.0.2.1:2|5", "-|x", "é|x", "UKHL|192.0.2.1:2", " ", "xERROR",
+    ]
+    for line in first { check_body(line, "$line\r\n\r\n", refused(.NotALine, 1)) }
+    for code in [0u8, 1, 9, 27, 31, 127] {
+        // In text that is not used too, and before the line is over.
+        let body: Vec<u8> = []
+        body.push_bytes(MAIN)
+        body.push_bytes("x|")
+        body.push(code)
+        std.test.assert_eq("control byte $code", read_all([body]), refused(.ControlByte, 7))
+    }
+    let high: Vec<u8> = [0x69, 0x7C, 0x70, 0x6F, 0x6E, 0x67, 0x7C, 0xE9, 0xFF, 0x80, 0x0A]
+    check_body("bytes above 127 in the name", high, .Ok(Answer {}))
+    // A number that is cut short is still a number, so the end of the line must be there.
+    for cut in ["h|192.0.2.10:6346|1", "h", "u|http://cache.inv"] { check_body(cut, "i|pong|lab|gnutella2\n$cut", refused(.NoLineEnd, 2)) }
+}
+
+/// An accepted body of exactly this many bytes, with lines of 1024 bytes at most.
+fn body_of(size: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes("i|pong|lab|gnutella2\n")
+    while body.len() < size {
+        let left = size - body.len()
+        // No rest may be too short for a line.
+        let length = if left <= 1025 { left } else { std.num.min(1025, left - 4) }
+        body.push_bytes("x|")
+        for _ in 3..length { body.push(65) }
+        body.push(10)
+    }
+    body
+}
+
+test "the body limit, one byte less and one byte more" {
+    for size in [65535u64, 65536, 65537] {
+        let body = body_of(size)
+        std.test.assert_eq("size", body.len(), size)
+        let got = read_all([body])
+        if size <= 65536 { std.test.assert_eq("$size", got, without_hosts(0, 64)) } else { std.test.assert_eq("$size", got, refused(.BodyTooLong, 65)) }
+        // The cut before the last byte, and a CRLF whose LF is the last byte. There the CR has
+        // ended line 65 already.
+        let crlf = body.clone()
+        crlf[size - 2] = 13
+        std.test.assert_eq("$size, CRLF", read_all([crlf]), if size <= 65536 { without_hosts(0, 64) } else { refused(.BodyTooLong, 66) })
+        std.test.assert_eq("$size, cut", read_all([body[0..size - 1], body[size - 1..size]]), got)
+    }
+}
+
+test "the line limit, one byte less and one byte more" {
+    for end in ["\n", "\r", "\r\n"] { for size in [1023u64, 1024, 1025] {
+        let body = "i|pong|lab|gnutella2${end}x|${"a".repeat(size - 2)}$end"
+        std.test.assert_eq("$size", read_all([body]), if size <= 1024 { without_hosts(0, 1) } else { refused(.LineTooLong, 2) })
+    } }
+}
+
+test "the limit of lines, one less and one more" {
+    for lines in [255u64, 256, 257] {
+        for end in ["\n", "\r\n"] {
+            let body = "i|pong|lab|gnutella2$end${end.repeat(lines - 1)}"
+            std.test.assert_eq("$lines", read_all([body]), if lines <= 256 { without_hosts(0, 0) } else { refused(.TooManyLines, 257) })
+        }
+    }
+}
+
+fn many_hosts(count: u64) -> str {
+    let body = "i|pong|lab|gnutella2\n"
+    for i in 0..count { body.push("h|203.0.113.${i}:6346|50\n") }
+    body
+}
+
+test "the limit of candidates, one less and one more, and a repeated host in a full list" {
+    for count in [63u64, 64] {
+        let .Ok(answer) = read_all([many_hosts(count)]) else { fail std.NotFound { } }
+        std.test.assert_eq("$count", answer.candidates.len(), count)
+    }
+    std.test.assert_eq("65", read_all([many_hosts(65)]), refused(.TooManyCandidates, 66))
+    let .Ok(full) = read_all(["${many_hosts(64)}h|203.0.113.63:6346|3\nh|203.0.113.0:6346|99\n"]) else { fail std.NotFound { } }
+    std.test.assert_eq("counts", (full.hosts, full.candidates.len()), (66u64, 64u64))
+    std.test.assert_eq("ages", (full.candidates[0].age, full.candidates[63].age), (50u32, 3u32))
+    // An error in the last line takes all of them back.
+    std.test.assert_eq("late error", read_all(["${many_hosts(64)}h|203.0.113.63:0|3\n"]), refused(.BadPort, 66))
+}
+
+test "after a problem no later byte matters, and nothing is kept" {
+    let r = Reader {}
+    assert feed(mut r, many_hosts(64))
+    std.test.assert_eq("held", (r.answer.candidates.len(), r.problem.is_none()), (64u64, true))
+    assert !feed(mut r, "bad\n$MAIN")
+    std.test.assert_eq("kept", (r.answer.candidates.cap(), r.line.cap(), r.bytes), (0u64, 0u64, many_hosts(64).len() + 4))
+    assert !feed(mut r, MAIN)
+    let result: Result<Answer, Problem> = try { .Ok(finish(move r)?) } catch { e => .Err(e) }
+    std.test.assert_eq("result", result, refused(.NotALine, 66))
+}
+
+// What the reader holds at most, and all that it allocates on the way. The second number is a
+// sum, not a peak.
+test "a full reader holds 1792 bytes" {
+    let r = Reader {}
+    let body = many_hosts(64)
+    let before = std.perf.heap_bytes()
+    assert feed(mut r, body)
+    assert feed(mut r, "x|")
+    for _ in 0..1022u64 { assert feed(mut r, "a") }
+    let taken = std.perf.heap_bytes() - before
+    std.test.assert_eq("held", (r.line.cap(), r.answer.candidates.cap() * std.mem.size_of<Candidate>()), (1024u64, 768u64))
+    std.test.assert_msg(taken <= 3656, "$taken")
+}
+
+test "a million bytes without a line end stop at the line limit" {
+    let endless: Vec<u8> = Vec.filled(1000000, 65)
+    let r = Reader {}
+    let before = std.perf.heap_bytes()
+    assert !feed(mut r, endless)
+    let taken = std.perf.heap_bytes() - before
+    std.test.assert_eq("looked at, kept", (r.bytes, r.line.cap()), (1025u64, 0u64))
+    std.test.assert_msg(taken <= 2120, "$taken")
+}
+
+// Generated answers, cuts and damage.
+
+/// One line of a generated answer. The numbers choose from short lists, so that the same
+/// address comes back often.
+@derive(Copy) enum Row { Host { ip: u64, port: u64, age: u64, long: bool }, Cache, Other { which: u64 }, Nets { which: u64 }, Blank }
+
+const PLACES: [[u8; 4]; 4] = [[192, 0, 2, 10], [192, 0, 2, 100], [198, 51, 100, 8], [203, 0, 113, 255]]
+const PORTS: [u16; 4] = [1, 6346, 6347, 65535]
+const AGES: [u64; 6] = [0, 9, 10, 31535999, 31536000, 4294967295]
+const OTHER_LINES: [str; 6] = ["u|https://cache.invalid/|0", "i|support|gnutella", "i|update|period|3600", "7|x", "G|h|192.0.2.1:2|5", "i||gnutella"]
+const NETS_LINES: [str; 4] = ["i|nets|edonkey-gnutella2", "I|Networks|gnutella|GNUTELLA2", "i|pong|a second one", "i|pong|x|gnutella2|y"]
+const BAD_LINES: [str; 12] = [
+    "h|192.0.2.10:65536|5", "h|192.0.2.256:1|5", "h|192.0.2.10:1|-5", "h|192.0.2.10:1", "u|", "hello", "ERROR", "i|force|remove", "i|error|x", "i|nets|gnutella",
+    "i|pong|x|gnutella", "i|net-not-supported",
+]
+const BAD_REASONS: [Reason; 12] = [
+    .BadPort, .BadAddress, .BadAge, .BadAge, .NoUrl, .NotALine, .CacheError, .AsksRemoval, .CacheError, .WrongNetwork, .WrongNetwork, .WrongNetwork,
+]
+
+/// A generated body and what the reader must make of it, which comes from the draws and not
+/// from the text.
+struct Plan { body: str, want: Result<Answer, Problem> }
+
+fn draw_plan(mut t: std.Tape) -> Plan {
+    let rows: Vec<Row> = []
+    for _ in 0..t.pick(14) {
+        rows.push(match t.pick(8) {
+            0 => .Cache,
+            1 => .Other { which: t.pick(6) },
+            2 => .Nets { which: t.pick(4) },
+            3 => .Blank,
+            _ => .Host { ip: t.pick(4), port: t.pick(4), age: t.pick(6), long: t.bool() },
+        })
+    }
+    let pong_at = t.pick(rows.len() + 1)
+    let bad_at: Option<u64> = if t.pick(4) == 0 { .Some(t.pick(rows.len() + 1)) } else { .None }
+    let bad = t.pick(12)
+    let want = Answer { names_network: t.bool() }
+    let pong = if want.names_network { "i|pong|lab|gnutella2" } else { "i|pong|lab" }
+    let body = ""
+    let after_cr = false
+    let lines: u64 = 0
+    let problem: Option<Problem> = .None
+    for i in 0..=rows.len() {
+        if i == pong_at { add_line(mut body, pong, mut after_cr, mut t); lines += 1 }
+        if bad_at is .Some(at) && at == i {
+            add_line(mut body, BAD_LINES[bad], mut after_cr, mut t)
+            lines += 1
+            problem = .Some(Problem { reason: BAD_REASONS[bad], line: lines })
+        }
+        if i == rows.len() { break }
+        lines += 1
+        match rows[i] {
+            .Blank => add_line(mut body, "", mut after_cr, mut t),
+            .Cache => {
+                want.caches += 1
+                add_line(mut body, "u|http://cache.invalid/|77", mut after_cr, mut t)
+            },
+            .Other { which } => {
+                want.others += 1
+                add_line(mut body, OTHER_LINES[which], mut after_cr, mut t)
+            },
+            .Nets { which } => {
+                want.names_network = want.names_network || which != 2
+                add_line(mut body, NETS_LINES[which], mut after_cr, mut t)
+            },
+            .Host { ip, port, age, long } => {
+                want.hosts += 1
+                note_host(mut want.candidates, Candidate { ip: PLACES[ip], port: PORTS[port], age: std.num.min(AGES[age], 31536000).to_u32() })
+                let a = PLACES[ip]
+                add_line(mut body, "${if long { "h" } else { "H" }}|${a[0]}.${a[1]}.${a[2]}.${a[3]}:${PORTS[port]}|${AGES[age]}${if long { "||12|TEST|x" } else { "" }}", mut after_cr, mut t)
+            },
+        }
+    }
+    if problem is .Some(known) { return Plan { body, want: .Err(known) } }
+    Plan { body, want: .Ok(want) }
+}
+
+/// Adds a line with one of the three line ends. An LF right after a CR would be no line of its
+/// own, so an empty line there has another end.
+fn add_line(mut body: str, text: str, mut after_cr: bool, mut t: std.Tape) {
+    let which = t.pick(3)
+    if which == 0 && after_cr && text.len() == 0 { which = 1 }
+    body.push(text)
+    body.push(["\n", "\r", "\r\n"][which])
+    after_cr = which == 1
+}
+
+fn note_host(mut candidates: Vec<Candidate>, found: Candidate) {
+    let at = std.slice.find_index(candidates, { (one: Candidate) -> bool => one.ip == found.ip && one.port == found.port })
+    if at is .Some(i) { if found.age < candidates[i].age { candidates[i] = found } } else { candidates.push(found) }
+}
+
+/// Reads a body in pieces whose sizes are drawn.
+fn read_in_pieces(body: [u8], mut t: std.Tape) -> Result<Answer, Problem> {
+    let r = Reader {}
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + 1 + t.pick(if t.bool() { 3 } else { 60 }), body.len())
+        let _ = feed(mut r, body[at..end])
+        at = end
+    }
+    try { .Ok(finish(move r)?) } catch { e => .Err(e) }
+}
+
+test "a generated answer gives what it was made of, whatever the order, the line ends and the cuts" (seed: u64, mut t: std.Tape) {
+    let plan = draw_plan(mut t)
+    std.test.assert_eq("pieces", read_in_pieces(plan.body, mut t), plan.want)
+    std.test.assert_eq("whole", read_all([plan.body]), plan.want)
+}
+
+/// A second reader, written for these tests in another way: it has the whole text, splits it
+/// into lines and fields, and checks a number by writing it again. It has no limits, and the
+/// bodies it gets do not reach them.
+fn model(body: str) -> Result<Answer, Problem> {
+    let lines = std.text.split(body.replace("\r\n", "\n").replace("\r", "\n"), "\n")
+    let last = lines.len() - 1
+    let answer = Answer {}
+    let places: Vec<str> = []
+    let has_text = false
+    let has_pong = false
+    for i in 0..lines.len() {
+        let line = i + 1
+        for byte in std.bytes.of_str(lines[i]) { if byte < 32 || byte == 127 { return refused(.ControlByte, line) } }
+        if i == last { if lines[i] != "" { return refused(.NoLineEnd, line) } else { break } }
+        if lines[i] == "" { continue }
+        has_text = true
+        let low = std.text.lower(lines[i])
+        if low.starts_with("error") { return refused(.CacheError, line) }
+        let fields = std.text.split(low, "|")
+        if fields.len() < 2 || fields[0].len() != 1 || !"abcdefghijklmnopqrstuvwxyz0123456789".contains(fields[0]) { return refused(.NotALine, line) }
+        if fields[0] == "h" {
+            let halves = std.text.splitn(fields[1], ":", 2)
+            let numbers = std.text.split(halves[0], ".")
+            if halves.len() < 2 || numbers.len() != 4 { return refused(.BadAddress, line) }
+            for number in numbers { if number_of(number, 255).is_none() { return refused(.BadAddress, line) } }
+            if (number_of(halves[1], 65535) ?? 0) == 0 { return refused(.BadPort, line) }
+            let .Some(age) = number_of(if fields.len() > 2 { fields[2] } else { "" }, 4294967295) else { return refused(.BadAge, line) }
+            let found = Candidate { ip: [0, 0, 0, 0], port: (number_of(halves[1], 65535) ?? 0).to_u16(), age: std.num.min(age, 31536000).to_u32() }
+            for k in 0..4u64 { found.ip[k] = (number_of(numbers[k], 255) ?? 0).to_u8() }
+            answer.hosts += 1
+            if std.slice.find_index(places, { (one: str) -> bool => one == fields[1] }) is .Some(at) {
+                answer.candidates[at].age = std.num.min(answer.candidates[at].age, found.age)
+            } else {
+                places.push(fields[1].clone())
+                answer.candidates.push(found)
+            }
+        } else if fields[0] == "u" {
+            if fields[1] == "" { return refused(.NoUrl, line) }
+            if fields[1].starts_with("http://") && fields[1] != "http://" { answer.caches += 1 } else { answer.others += 1 }
+        } else if fields[0] == "i" {
+            let value = if fields.len() > 2 { fields[2].clone() } else { "" }
+            let nets: Option<Vec<str>> = .None
+            if fields[1] == "net-not-supported" { return refused(.WrongNetwork, line) }
+            if fields[1] == "error" { return refused(.CacheError, line) }
+            if fields[1] == "force" && value == "remove" { return refused(.AsksRemoval, line) }
+            if fields[1] == "pong" {
+                if fields.len() == 2 { return refused(.NoPongName, line) }
+                has_pong = true
+                nets = .Some(if fields.len() > 3 && fields[3] != "" { std.text.split(fields[3], "-") } else { [] })
+            } else if fields[1] == "nets" {
+                nets = .Some(if value != "" { std.text.split(value, "-") } else { [] })
+            } else if fields[1] == "networks" {
+                nets = .Some(if value != "" || fields.len() > 3 { fields.slice(2, fields.len()) } else { [] })
+            }
+            match nets {
+                .None => { answer.others += 1 },
+                .Some(names) => if names.len() > 0 {
+                    if std.slice.find_index(names, { (one: str) -> bool => one == "gnutella2" }).is_none() { return refused(.WrongNetwork, line) }
+                    answer.names_network = true
+                },
+            }
+        } else { answer.others += 1 }
+    }
+    if !has_text { return refused(.Empty, last) }
+    if !has_pong { return refused(.NoPong, last) }
+    .Ok(answer)
+}
+
+/// The number that is written exactly like this, up to a limit.
+fn number_of(text: str, most: u64) -> Option<u64> {
+    let number: Option<u64> = try std.text.parse_u64(text)
+    if number is .Some(n) && "$n" == text && n <= most { number } else { .None }
+}
+
+/// Bytes that matter to a reader of these lines, as the damage puts them in.
+const DAMAGE: str = "0123456789.:|-\r\n\t hHuUiIgG2x/"
+
+test "a damaged answer gives what the second reader makes of it" (seed: u64, mut t: std.Tape) {
+    let body: Vec<u8> = []
+    body.push_bytes(draw_plan(mut t).body)
+    for _ in 0..t.pick(4) {
+        let at = t.pick(body.len())
+        let byte = DAMAGE.byte(t.pick(DAMAGE.len()))
+        match t.pick(4) {
+            0 => { body[at] = byte },
+            1 => { body.insert(at, byte)? },
+            2 => { let _ = body.remove(at)? },
+            _ => body.truncate(at + 1),
+        }
+        if body.len() == 0 { body.push(byte) }
+    }
+    let text = std.text.from_utf8(body)?
+    let want = model(text)
+    std.test.assert_eq("whole", read_all([text]), want)
+    std.test.assert_eq("pieces", read_in_pieces(text, mut t), want)
+}
