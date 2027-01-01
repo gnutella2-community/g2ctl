@@ -1,0 +1,36 @@
+# The experimental clients of a web cache, apart from the checks of g2ctl in ci.yml. This builds them
+# and runs their tests without a connection. Their test servers need a network namespace, which the
+# hosted runner does not let a user make, so `scripts/verify-gwc.sh loopback` runs by hand.
+name: GWC experiments
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gwc-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  offline:
+    name: GWC clients, tests without a connection
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@8418fedb1110381a0d3ba51a7a415d7c1b884550 # v5.2.2
+        with:
+          version: "2026.12.15"
+          install_args: --locked github:anomalyco/blood
+          cache: false
+      - name: Build the clients and run their tests
+        run: scripts/verify-gwc.sh offline
+      - name: The checks changed no tracked file
+        run: git diff --exit-code HEAD --

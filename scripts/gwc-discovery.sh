@@ -2,7 +2,8 @@
 # Builds the experiment that goes from the answer of a web cache to a Gnutella2 session, and runs
 # it: one client, and one program that plays the cache, two hubs and a listener that nobody may
 # contact. Both run in a network namespace of their own, which has only the loopback interface.
-# scripts/verify.sh and CI do not run it.
+# With --offline it ends before that, after the tests without a connection. scripts/verify.sh does
+# not run it, and scripts/verify-gwc.sh does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,9 +27,10 @@ here=$PWD
 cd "$work"
 step "$blood" check
 step "$blood" lint
-step "$blood" test
+step "$here/scripts/all-tests.sh" "$blood"
 step "$blood" build -o "$work/client"
 cd "$here"
+[[ ${1-} == --offline ]] && exit
 [[ ${1-} == --build ]] && { cp "$work/client" "$2"; exit; }
 echo "== discovery/network.py"
-unshare --user --map-root-user --net python3 -I discovery/network.py "$work/client"
+scripts/alone.sh python3 -I discovery/network.py "$work/client"

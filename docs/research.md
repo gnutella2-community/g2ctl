@@ -2047,7 +2047,7 @@ These are the smallest limits that pass, to about 2 %. The test in CI has the la
 scripts/gwc-http.sh
 ```
 
-It needs Linux and Python 3.9 or later, and a number after it changes the 20 runs without waiting. The client takes only a port, and its address is fixed in the code. Do not point it at another program.
+It needs Python 3.9 or later, `unshare` and a Linux that lets users make namespaces, and a number after it changes the 20 runs without waiting. The client takes only a port, and its address is fixed in the code. Do not point it at another program.
 
 ### What Blood was like to use for M9b
 
@@ -2165,7 +2165,7 @@ These were chosen before the code. The numbers are failing tests, and for TCP fa
 | A hub is taken when none of the set is named | 2 | 1 | 1 |
 | Ports that are the same are accepted | 1 | 1 | 1 |
 
-The two rows without TCP weaken the limits to the allowed hubs, so they ran with scripted sockets only. **CI does not find two of the defects,** the second hub and the lost signal, because it does not build this client. The lost signal shows in no scenario on TCP either: no test there can place it between the two connections. With 2000 seeds the generated runs of the path find all but the last. One case of the second hub was reduced and replayed: it fails with the defect and passes without it.
+The two rows without TCP weaken the limits to the allowed hubs, so they ran with scripted sockets only. **CI did not find two of the defects,** the second hub and the lost signal, because it did not build this client. Since then it runs the [tests without a connection](#checks-of-the-web-cache-clients-in-ci), which find both. The lost signal shows in no scenario on TCP either: no test there can place it between the two connections. With 2000 seeds the generated runs of the path find all but the last. One case of the second hub was reduced and replayed: it fails with the defect and passes without it.
 
 **Failures on the way.** The first test of the choice failed before there was one, as it should. The simulated path had one wrong failure: the script reported the error of the second connection before anybody had opened it. That was a mistake in the test. The review found no defect in the choice or in the two parts that the client joins, and one wrong word in its report: a stopped attempt to connect was called `failed`. **Added after the first results:** the hub that names another one, the hub that stays silent, the look at open descriptors, and the check that the counters of the kernel move.
 
@@ -2288,7 +2288,7 @@ BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gwc_http_chunk_tests.blood -k '
 
 **What changed in the old tests.** The sixteenth experiment refused every `Transfer-Encoding`. Chunked alone is now read. Chunked beside a length is still refused, with a reason of its own. `identity` is refused as before. The old generated test had chunked as one of its bad fields, and now has `gzip` there. The same two cases changed on TCP, and two messages of the client were reworded.
 
-**With scripted sockets.** The two scripts now run 9 and 12 tests before they open a connection, of which 2 each are new. The path is also cut at every place of a chunked answer, and its generated runs draw one of the two ways to give the length. 20,000 seeds pass. Two tests of the seventeenth experiment that CI cannot run were repeated with a chunked answer: a signal between the two connections, and a chosen hub that fails.
+**With scripted sockets.** The two scripts now run 9 and 12 tests before they open a connection, of which 2 each are new. The path is also cut at every place of a chunked answer, and its generated runs draw one of the two ways to give the length. 20,000 seeds pass. Two tests of the seventeenth experiment that CI did not run then were repeated with a chunked answer: a signal between the two connections, and a chosen hub that fails.
 
 **On real TCP.**
 
@@ -2317,7 +2317,7 @@ These were chosen before the code. The numbers are failing tests, and for TCP fa
 | The other hub is tried after a failure | 0 | 0 | 0 | 4 | 0 | 4 |
 | The signal is not asked for between the connections | 0 | 0 | 0 | 4 | 0 | 0 |
 
-- **CI finds the first thirteen.** It does not build the client that goes on to a hub, so the last two are not in its reach, as in the seventeenth experiment. The scripted path finds both, and now also after a chunked answer: each fails four of its tests, one of them new. With 2000 seeds its generated run finds both too.
+- **CI found the first thirteen.** It did not build the client that goes on to a hub, so the last two were not in its reach, as in the seventeenth experiment. Since then it runs the [tests without a connection](#checks-of-the-web-cache-clients-in-ci) too. The scripted path finds both, and now also after a chunked answer: each fails four of its tests, one of them new. With 2000 seeds its generated run finds both too.
 - The generated test does not find four of them with 2000 seeds. Its answers are too short to come near the limits, and it does not look at memory. The fixed tests do.
 - Real TCP does not show the last three defects of the reader, and was not expected to.
 - **Two predictions were wrong.** The scripted path finds the skipped trailer fields too, which was not expected. And TCP should have shown the moving deadline and did not. In that scenario a byte came every 0.1 seconds from the head on, so the time was over before the first chunk. Now the head comes at once, here and with the scripted socket, and TCP finds it. This change came after the first results, and the table has the new ones.
@@ -2350,7 +2350,7 @@ scripts/gwc-http.sh
 scripts/gwc-discovery.sh
 ```
 
-The first takes about 13 seconds and the second about 30. The seventeenth experiment says what the second needs.
+The first takes about 13 seconds and the second about 30. The seventeenth experiment says what both need.
 
 ### What Blood was like to use for M9d.1
 
@@ -2438,7 +2438,7 @@ Expected before the code, and observed. Only the certificate that is not valid y
 - **Stopping.** A signal ended the client within a second while the resolver or the connection was waiting, in the handshake, and in the answer, there with the engine. After a signal that cannot be caught, the engine ended by itself.
 - All of this passed with Python 3.14.11 and OpenSSL 3.5.10, and with Python 3.12.3 and OpenSSL 3.0.13.
 
-CI runs none of these. It runs the tests of the HTTP reader, which did not change apart from the name in the request.
+CI ran none of these then, only the tests of the HTTP reader, which did not change apart from the name in the request. Since then it runs the [tests without a connection](#checks-of-the-web-cache-clients-in-ci), and nothing over TLS.
 
 ### Deliberate defects (M9d.2)
 
@@ -2477,7 +2477,7 @@ These came from the review. The tests missed them at first:
 | Ctrl-C also reaches the engine | 0 | 0 | 1 |
 | The variable for the keys of the session is kept | 0 | 0 | 1 |
 
-- **CI finds none of them,** because it builds neither process.
+- **CI found none of them,** because it built neither process. Since then it runs the [tests without a connection](#checks-of-the-web-cache-clients-in-ci).
 - Over TLS a few are not seen. The client then does the same on loopback, or the server and OpenSSL refuse first.
 - **Two predictions were wrong.** The tests without TLS did not find the lost CRLF at first, and have a case for it since then. And TLS finds the defect with `is_global` too, because one scenario has a multicast address, and `is_global` takes that one.
 - Where many scenarios fail, the defect breaks every run, and the number says little.
@@ -2530,6 +2530,59 @@ These hold for version 0.0.26:
 - OpenSSL works through one message at a time without asking for the time. A server that is trusted and sends empty ones without a pause was not tried.
 - If nobody reads the output of the client, its last write can wait longer than the 15 seconds. The engine and the connection are over by then.
 - One computer, Linux x86-64 under WSL2.
+
+## Checks of the web cache clients in CI
+
+**Question (M9e).** Which defects that CI lets pass can a clean runner find with synthetic answers only, and what does that cost for each pull request?
+
+[`scripts/verify-gwc.sh`](../scripts/verify-gwc.sh) has the checks of the three clients, and [a second workflow](../.github/workflows/gwc.yml) runs its first part. The ordinary workflow did not change.
+
+| Check | In CI | By hand |
+|---|---|---|
+| `scripts/verify.sh`: `g2ctl`, its tests and its executable | yes | yes |
+| `verify-gwc.sh offline`: the three clients are built, and their Blood tests run with scripted sockets | yes | yes |
+| `verify-gwc.sh offline`: the tests of the TLS channel, without a connection | yes | yes |
+| `verify-gwc.sh`: the three clients with their test servers on `127.0.0.1` | **no** | yes |
+| The leaf, with its five scripts and its scripted tests | no | yes |
+| Longer runs of generated tests, measurements, sessions with another program | no | yes |
+
+**Why the test servers are not in CI.** Their scripts run in a network namespace that has only the loopback interface, and [`scripts/alone.sh`](../scripts/alone.sh) shows that before it starts anything. The hosted runner, `ubuntu-24.04`, does not let an ordinary user make one: on 2027-01-01 `unshare` ended there with `write failed /proc/self/uid_map: Operation not permitted`. The script then said so and started no client and no server. Changing the protections of the runner for this is not wanted, so that part stays local.
+
+**A test that does not run is an error.** The scripts compare the tests that ran with those that are written, and the check needs the last line of each suite. No number is fixed in the workflow. So a test that is skipped or not found is seen, and a test or a scenario that somebody deletes is not.
+
+### Deliberate defects (M9e)
+
+Each defect was put alone into a temporary copy, which compiled. The numbers are failing tests, and for the test servers failing scenarios. "Before" is with the tests as they were. Each script ran to its end for these numbers, while the check itself stops at the first suite that fails.
+
+| Defect | `verify.sh` | Without a connection, before | Without a connection, now | Test servers |
+|---|---:|---:|---:|---:|
+| A stop between the cache and the hub is lost | 0 | 4 | 4 | 0 of 46 |
+| The other hub is tried after a failure | 0 | 4 | 4 | 4 of 46 |
+| A second address is tried after a failure | 0 | **0** | 1 | 1 of 54 |
+| The request goes out before the handshake | 0 | **0** | 1 | 40 of 54 |
+| The engine tells an address of the answer | 0 | 2 | 2 | 13 of 54 |
+| The text of an exception is printed | 0 | **0** | 1 | 2 of 54 |
+| The reader waits for the end of the connection | 6 | 20 | 20 | 86 of 168 |
+| The TLS channel waits for the end of the connection | 0 | 5 | 5 | 24 of 54 |
+
+- The ordinary check finds one of the eight. The command of the new job finds all eight, and ended with an error for each. This was seen on one computer. No defect was sent to GitHub.
+- Three escaped at first, as predicted. Each got one test in [`gwc-https/channel_tests.py`](../gwc-https/channel_tests.py).
+- The engine that tells an address did not compile at the first try. It was corrected and run again. The tests that find it are older.
+- The stop is found only without a connection: no scenario can place it between the two connections.
+- The second address is a simpler defect than the one of the nineteenth experiment, which three scenarios found. The other defects there were not run again, and this says nothing about them.
+- The last row had 23 of 54 in the first round. Where a defect breaks the timing, the number can differ between runs.
+
+### Time (M9e)
+
+Three runs in a row in a clean clone on one computer, with nothing else running. All passed:
+
+| Check | Time |
+|---|---:|
+| `scripts/verify.sh`, once | 7.0 s |
+| `scripts/verify-gwc.sh offline` | 11.8 to 14.1 s |
+| `scripts/verify-gwc.sh` | 54.8 to 55.1 s |
+
+On GitHub the new job took 32 seconds the first time, 23 of them for the script. It runs beside the ordinary one.
 
 ## Three kinds of evidence
 

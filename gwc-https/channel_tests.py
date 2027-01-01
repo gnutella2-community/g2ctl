@@ -3,7 +3,8 @@
 usage: python3 -I gwc-https/channel_tests.py
 
 `Script` stands for the wait of the channel: each time the channel has nothing left to do, the next
-step of the script happens. So every order of events here is the same in each run.
+step of the script happens. So every order of events here is the same in each run. Nothing here
+may use the network, and in this process a call that would is stopped.
 """
 
 import sys
@@ -15,15 +16,28 @@ import importlib.util
 import os
 import pathlib
 import re
+import select
 import signal
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
+# Python remembers this. The channel clears the environment, and with it the place for such files.
+tempfile.gettempdir()
 spec = importlib.util.spec_from_file_location("channel", HERE / "channel.py")
 channel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(channel)
 ssl, End = channel.ssl, channel.End
+
+
+def no_network(event, _):
+    if event in ("socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
+        raise AssertionError(f"a test without a connection used {event}")
+
+
+sys.addaudithook(no_network)
 
 # The registry of IANA for special-purpose IPv4 addresses, and multicast.
 # https://www.iana.org/assignments/iana-ipv4-special-registry/
@@ -293,5 +307,57 @@ class Handshake(unittest.TestCase):
         self.assertEqual((caught.exception.reason, tls.closed), ("alpn", True))
 
 
+class Attempt(unittest.TestCase):
+    """The whole way of the channel, up to where it has to stop."""
+
+    def fetch(self, dial):
+        guard = type("Guard", (), {"wait": lambda _, read=(), write=(): select.select(read, write, [], 10)})()
+        names = []
+        route = channel.Route("cache.g2ctl.test", lambda name: names.append(name) or ["5.6.7.8", "1.2.3.4"], dial, channel.SYSTEM_ROOTS)
+        with self.assertRaises(End) as caught, mock.patch.object(channel.subprocess, "Popen") as engine:
+            channel.fetch(guard, route, "engine", {})
+        engine.assert_not_called()
+        self.assertEqual(names, ["cache.g2ctl.test"])
+        return caught.exception.outcome, caught.exception.reason
+
+    def test_after_a_failed_connection_no_other_address_is_tried(self):
+        asked = []
+
+        def dial(_, address):
+            asked.append(address)
+            raise End("failed")
+
+        self.assertEqual(self.fetch(dial), ("failed", "-"))
+        self.assertEqual(asked, ["5.6.7.8"])
+
+    def test_before_the_certificate_only_the_handshake_goes_out(self):
+        ours, theirs = channel.socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        ours.setblocking(False)
+        theirs.sendall(b"this is no TLS")
+        self.assertEqual(self.fetch(lambda *_: ours), ("failed", "protocol"))
+        sent = theirs.recv(65536)
+        # One record of the handshake, and after that at most one that tells of the mistake.
+        size = 5 + int.from_bytes(sent[3:5], "big")
+        self.assertEqual((sent[0], sent[5]), (22, 1))
+        self.assertIn(sent[size:size + 1], (b"", b"\x15"))
+        self.assertLessEqual(len(sent) - size, 7)
+
+    def test_the_text_of_a_failed_resolver_is_not_told(self):
+        with tempfile.TemporaryDirectory() as place:
+            client = [sys.executable, "-I", str(HERE / "lab_client.py"), "engine", "system", str(pathlib.Path(place, "calls")), "fails"]
+            done = subprocess.run(client, stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+        self.assertEqual((done.returncode, done.stdout), (1, b""))
+        self.assertRegex(done.stderr, rb"\Aphase=resolve outcome=failed reason=-( [a-z_]+=[0-9-]+)+\n\Z")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    done = unittest.main(exit=False).result
+    written = len(re.findall(r"^    def test_", pathlib.Path(__file__).read_text(), re.M))
+    if len(sys.argv) == 1 and (done.testsRun != written or done.skipped):
+        sys.exit(f"{written} tests are written here, {done.testsRun} ran and {len(done.skipped)} of them were skipped")
+    if not done.wasSuccessful():
+        sys.exit(1)
+    if len(sys.argv) == 1:
+        print(f"channel_tests: all {written} tests ran")

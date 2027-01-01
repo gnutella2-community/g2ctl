@@ -114,9 +114,11 @@ The script runs these steps with the pinned compiler and stops at the first fail
 
 To run a step alone, put `mise exec --` before the `blood` command. A longer run of the generated packets, and how to repeat a failure, are in [Research](docs/research.md#run-it).
 
+The three experimental clients of a web cache have a check of their own, `scripts/verify-gwc.sh offline`, which CI runs as a second workflow. It builds them and runs their tests without a connection. Without `offline` it also runs the last three scripts of the next section, in about a minute. What runs where is in [Research](docs/research.md#checks-of-the-web-cache-clients-in-ci).
+
 ## Run the experiments on this computer
 
-These are the only parts that open a connection, so neither `scripts/verify.sh` nor CI runs them. They need Python 3.9 or later besides the tools above, and the last one Python 3.12 or later and the `openssl` command:
+These are the only parts that open a connection, so neither `scripts/verify.sh` nor CI runs them as they are here. They need Python 3.9 or later besides the tools above, and the last one Python 3.12 or later and the `openssl` command:
 
 ```sh
 scripts/loopback.sh
@@ -139,7 +141,7 @@ scripts/gwc-https.sh
 
 **The experiment with compressed packets.** The fifth script lets the same leaf exchange packets that are compressed with zlib. The hub, [`bind-first/zlib_hub.py`](bind-first/zlib_hub.py), has Python's zlib and the leaf has Blood's, so each opens what the other one wrote. Some streams are damaged on purpose or hold too much. The leaf acknowledges those too, because the datagrams arrived, and hands nothing on. The script takes about 25 seconds.
 
-**The experiment with a web cache over HTTP.** The sixth script builds a client and `g2ctl`, and runs the client against [`gwc-http/cache.py`](gwc-http/cache.py), a test server in Python. Each run has a new port of `127.0.0.1`, one connection and one request. The server checks the whole request, sends an answer whole, in pieces, in chunks, too late or cut short, and compares what the client prints with `g2ctl gwc inspect`. The script takes about 13 seconds, five of them for an answer that never ends. The client reads a small part of HTTP, and it must not be used with a cache in use: it refuses answers that a cache may rightly send.
+**The experiment with a web cache over HTTP.** The sixth script builds a client and `g2ctl`, and runs the client against [`gwc-http/cache.py`](gwc-http/cache.py), a test server in Python. Each run has a new port of `127.0.0.1`, one connection and one request, in a network namespace as in the seventh script. The server checks the whole request, sends an answer whole, in pieces, in chunks, too late or cut short, and compares what the client prints with `g2ctl gwc inspect`. The script takes about 13 seconds, five of them for an answer that never ends. The client reads a small part of HTTP, and it must not be used with a cache in use: it refuses answers that a cache may rightly send.
 
 **The experiment from the answer to a session.** The seventh script builds a client from the web cache client and the leaf that listens, and runs it against [`discovery/network.py`](discovery/network.py), which plays a web cache, two hubs and a listener that nobody may contact. Both run in a network namespace of their own with the loopback interface only, which needs `unshare` and a Linux that lets users make namespaces. The kernel counts there the connections that the client starts, and the attempts that have no route. The script takes about 30 seconds.
 
