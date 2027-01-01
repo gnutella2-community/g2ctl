@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Twenty experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2) and the [order of several hubs](#twentieth-experiment) (M10a). The results of the first six and of the last eleven are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Twenty-one experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a) and the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b). The results of the first six and of the last twelve are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -2535,7 +2535,7 @@ These hold for version 0.0.26:
 
 **Question (M9e).** Which defects that CI lets pass can a clean runner find with synthetic answers only, and what does that cost for each pull request?
 
-[`scripts/verify-gwc.sh`](../scripts/verify-gwc.sh) has the checks of the three clients, and [a second workflow](../.github/workflows/gwc.yml) runs its first part. The ordinary workflow did not change.
+[`scripts/verify-gwc.sh`](../scripts/verify-gwc.sh) has the checks of the three clients, and [a second workflow](../.github/workflows/gwc.yml) runs its first part. The [fourth client](#twenty-first-experiment) came later, and both parts have it too. The ordinary workflow did not change.
 
 | Check | In CI | By hand |
 |---|---|---|
@@ -2588,7 +2588,7 @@ On GitHub the new job took 32 seconds the first time, 23 of them for the script.
 
 **Question (M10a).** Given one whole answer of a web cache, a list of permits and the outcomes of the attempts, is it exactly foreseeable which hubs are proposed, in which order, and when the plan stops?
 
-Yes, for the rules below. [`hub_plan.blood`](../hub_plan.blood) opens no connection, reads no clock, and no client uses it. The client of the [seventeenth experiment](#seventeenth-experiment) still makes one attempt.
+Yes, for the rules below. [`hub_plan.blood`](../hub_plan.blood) opens no connection and reads no clock, and no client used it then. The client of the [seventeenth experiment](#seventeenth-experiment) still makes one attempt.
 
 ### Source (M10a)
 
@@ -2698,6 +2698,147 @@ These hold for version 0.0.26:
 - The age is only what the cache says. A low age does not show that the hub can be reached.
 - No pause between attempts, no memory between plans, and no reading of the hubs that a refusal names.
 - The stop signal has a gap: it can come after the look at it and before the next connection, as in the seventeenth experiment.
+
+## Twenty-first experiment
+
+**Question (M10b).** When the first of three permitted test hubs refuses the TCP connection, does the leaf go on to the second one and end a whole session there, without a word to the third?
+
+Yes, in ten runs of ten. A new client, [`second-hub/`](../second-hub/client.blood), carries out the plan of the [twentieth experiment](#twentieth-experiment), whose code did not change. The client of the [seventeenth experiment](#seventeenth-experiment) still makes one attempt.
+
+### Sources (M10b)
+
+The handshake, the ping, the pong and the `/LNI` are those of the [tenth experiment](#tenth-experiment), and the answer of the cache is that of the [fifteenth](#fifteenth-experiment). The order and the stops are rules of this laboratory. The reference has a worked example with other ones, as the [twentieth experiment](#source-m10a) says: there a leaf also goes on after a node that is no hub or does not agree, and then to the hubs that refusals name. This client does neither.
+
+**A refused connection can be told from a local error.** A small program was tried first, in a network namespace with only the loopback interface:
+
+| Case | What Blood 0.0.26 gives |
+|---|---|
+| The port is taken and nobody listens | `connect_start` is in progress, and after the event `connect_finish` fails with `ECONNREFUSED` |
+| There is no route | `connect_start` fails with `ENETUNREACH` |
+| `connect_finish` is asked again after the refusal | No error: the system gives the error of a socket once |
+
+### What leads to another hub
+
+| How the attempt ended | For the plan |
+|---|---|
+| `ECONNREFUSED` | TCP refused, and the next hub |
+| Not open after the 4 seconds of the leaf | TCP timed out, and the next hub |
+| Any other error of the system, also its own time limit | Local error, and the end |
+| No listener or no UDP socket | Local error, and the end. Nothing connected |
+| Any code but 200, such as a `503`, with or without other addresses | Refused by the hub, and the end |
+| A 200 that does not agree on Gnutella2, a malformed answer, the end of the stream, silence | Protocol error, and the end |
+| The session became active, however it ended later | Active, and the end |
+| The stop signal | Stopped, and the end |
+
+The report has the exchange apart from that: `answered` if there was a ping and every byte of the leaf was written, and otherwise `unfinished`. The exit code is zero only for an active session with that exchange that the hub then closed.
+
+### Two attempts share nothing
+
+Each attempt is one whole run of the [bind-first leaf](#tenth-experiment), which is as it was. It opens its listener, its UDP socket, its connection, its queue and its clock, and closes all of them before it returns.
+
+- **The pair of sockets is opened again** for each hub, so the leaf gets its port from the system again and says that one in `Listen-IP` and `/LNI`. To keep the pair would need a leaf that takes sockets from outside. No hub that refuses a TCP connection has learned the first port.
+- **A late event of A cannot reach B,** also when B gets the same descriptor. The queue that knew the socket of A is closed.
+- **No time of A is left.** The clock of B starts with B.
+
+### What the compiler holds, and what it does not (M10b)
+
+[`second-hub/attempt.blood`](../second-hub/attempt.blood) is in the namespace of the plan, and its functions are the only way to it from outside. `carry_out` takes an attempt, finds the port in it, runs the leaf and reports what it found. Each misuse was compiled alone:
+
+| Misuse in the client | Compiler |
+|---|---|
+| Report an outcome that the caller chose | Refused: `report` is private |
+| Carry out one attempt twice, or drop it | Refused |
+| A fourth permit, or permits made by hand | Refused |
+| Two plans at once | **Allowed** |
+
+Left to the order of the code, and so to the tests: that the outcome is read from the run that just ended, that there is one plan, which [`second-hub/client.blood`](../second-hub/client.blood) begins once, and that everything of an attempt is closed. The three ports are checked before there is a plan: three, all different and different from that of the cache. The client takes ports only, so no other address can be given.
+
+**The stop has a gap.** It is looked at after the answer and after each attempt that leads on, just before the next proposal. The leaf then opens its pair and begins to connect before it waits for the first time. A signal in between ends that attempt, but the hub may have seen a connection.
+
+### The scenario
+
+The cache names C, A and B, in this order, with the ages 30, 10 and 20, and the permits are given as B, C and A. So A, B and C can come only from the ages. The last byte of the answer comes after a pause of 0.15 seconds. At its start and at its end the client has one connection, that to the cache.
+
+| Destination | Expected | Observed, in each of ten runs |
+|---|---|---|
+| Cache | one connection, one request | The same |
+| A, whose port is taken and has no listener | one attempt, refused by the kernel | The same |
+| B | three blocks, one `/LNI` with the true address, one pong for one ping, and the end by B | The same |
+| C, which listens from before the start until after the end | nobody, also not in its queue | The same |
+| All | 3 connections started, 2 taken by a listener, 1 failed, no datagram, no attempt without a route | The same |
+| The plan | ends because the session is active | The same |
+
+Three sources show this, and each has a gap that another one closes:
+
+| Source | What it shows | What it does not |
+|---|---|---|
+| Counters of the kernel, for the whole namespace | How many connections were started, taken and failed, to any address | Where they went |
+| [`second-hub/trace.py`](../second-hub/trace.py), with `ptrace`, for the client alone | Each `connect` with its address, and the error of the socket later. `EINPROGRESS` is no outcome | Input and output that goes around system calls. The client made no such call, and the counters would show it |
+| The listeners, and what the client prints | Who came, and that nobody waits at C | Attempts to a place without a listener |
+
+The counters and the trace are first tried on known connections, one of them refused. In the trace the socket to A is closed, with its listener and UDP socket, before the pair for B is bound. After its report the client had no socket. Two connections were still in `TIME_WAIT`, which belong to no process.
+
+### Tests (M10b)
+
+Eleven tests run the real client with scripted sockets, queue and clock, and ten of them compare the whole list of calls. One more reads the arguments. CI runs all twelve in `scripts/verify-gwc.sh offline`.
+
+| Event | Hubs tried | End |
+|---|---|---|
+| The answer is cut short, or its last line is bad | none | no plan |
+| A refuses, B takes the session and closes | A, B | active, exchange answered |
+| A does not open in time, B opens after 3.9 s and answers after 9.9 s | A, B | active |
+| A gives `503` and names B and C | A | refused by the hub |
+| A opens and stays silent | A | protocol error, after 10 s |
+| The stop comes after A | A | stopped |
+| The stop comes while B connects | A, B | stopped |
+| No listener can be opened | none | local error |
+| All three refuse | A, B, C | the list is exhausted |
+| A late event of A while B connects | A, B | active |
+| B becomes active and ends before its ping | A, B | active, exchange unfinished |
+
+All are as expected before the code. The script delivers the late event only while the queue of A is open. So that row shows that the queue is closed before B waits, and not that B sees such an event and ignores it. Other tests have hosts in the answer that are not permitted, and a failure of each single wait. The arguments are refused with a port that is zero or there twice, also as that of the cache, with a fourth hub, and with an address or a name. A generated test draws what each of the three hubs does, and 20,000 seeds passed.
+
+### Deliberate defects (M10b)
+
+The first eight were chosen before the code. Each was put alone into a temporary copy, and all compiled. The numbers are failing tests, and the scenario ran twice for each:
+
+| Defect | `verify.sh`, of 288 | One attempt (M9c), of 12 | New tests, of 12 | Scenario |
+|---|---:|---:|---:|---|
+| The order of the cache | 3 | 0 | 10 | found |
+| Gives up after a refused connection | 0 | 0 | 7 | found |
+| Goes on after a `503` | 0 | 0 | 2 | **passes** |
+| The stop is lost | 0 | 0 | 1 | **passes** |
+| The time of A counts for B | 0 | 0 | 2 | **passes** |
+| The outcome of A is given for B | 0 | 0 | 8 | found: a fourth connection |
+| C is asked after the success | 2 | 0 | 6 | found: a fourth connection |
+| The port of the hub in `/LNI/NA` | 0 | 1 | 1 | found |
+| The queue of A stays open | 0 | 2 | 3 | found: a descriptor is left |
+
+- The new tests find all nine. The scenario has no `503`, stop or slow connection, so it cannot find those three.
+- **The last one escaped the new tests at first.** The script gave the late event to nobody, because it took the closed queue of the look at the signal for that of A, and no test counted the queues. Both were corrected.
+
+### Time and memory (M10b)
+
+From the last byte of the cache to the report, with the trace, four rounds of ten runs had medians of 9, 25, 20 and 17 ms, and the longest run took 43 ms. The trace makes each system call slower, so these are no times of the client alone. The client had at most 2404 KiB in memory. Its allocations were not measured apart from that.
+
+**One early run failed, and not because of the client.** The test network then expected that the kernel sends no segment again, and in the second run ever made it did so once. Which segment it was is not known: it did not happen in more than 100 later runs. Such a segment is no attempt, so the network now only reports it.
+
+### Run it (M10b)
+
+```sh
+scripts/gwc-second-hub.sh
+```
+
+It ends with an error if it cannot make a network namespace, before it opens a socket.
+
+### Limits (M10b)
+
+- One real scenario. A connection that times out, a stop and a refusal by the hub are only simulated.
+- `ECONNREFUSED` says that the system reports a refusal, and not who refused. A firewall can cause the same.
+- The plan learns that a session was active when the session is over, because the leaf returns only then. If the system fails while the leaf waits, the report says so and not whether the session had been active.
+- Three ports of one computer are no list of hubs. How many permits a plan may have is not decided.
+- The trace knows Linux on x86-64 only.
+- All hubs and the cache are programs of this project. This shows no interoperability.
 
 ## Three kinds of evidence
 

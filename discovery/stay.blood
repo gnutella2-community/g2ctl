@@ -1,4 +1,5 @@
-/// What the executable of this experiment takes from the bind-first one, which keeps it private.
+/// What the clients that go from the answer of a web cache to a session share: two things that the
+/// bind-first experiment keeps private, and a look at the stop signal.
 namespace g2ctl.loopback
 
 pub fn who() -> g2ctl.session.Identity { identity() }
@@ -6,3 +7,12 @@ pub fn who() -> g2ctl.session.Identity { identity() }
 /// Waits for the end of the input for a short time, so that the test network can look at a
 /// process that has closed all of its sockets.
 pub fn stay() needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } { linger()? }
+
+/// Whether the signal is there now. Nobody reads it, so it stays for the next one who asks.
+pub fn is_stopped(stop: i32) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, stop, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+}

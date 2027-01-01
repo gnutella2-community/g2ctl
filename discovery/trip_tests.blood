@@ -1,0 +1,129 @@
+/// A script of several connections, one after another, for the tests of the clients that go from
+/// the answer of a web cache to a session. It puts worlds of ../loopback/wire_tests.blood in a row:
+/// the first has the web cache, and each other one a hub. Every call to open, bind, connect or close
+/// is written down in one list, also those that fail, so a test sees each attempt, to any address.
+/// Every socket of one kind has the same descriptor, so each new one has that of the one before.
+namespace g2ctl.session
+
+const ASK: str = "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:41000\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+const HELLO: str = "GNUTELLA CONNECT/0.6\r\nListen-IP: 127.0.0.1:40001\r\nRemote-IP: 127.0.0.1\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept: application/x-gnutella2\r\nX-Hub: False\r\nX-Hub-Needed: True\r\n\r\n"
+const TAKEN: str = "GNUTELLA/0.6 200 OK\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\nX-Hub: True\r\n\r\n"
+const AGREED: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+/// Port 40001 is 0x9C41.
+const ABOUT: [u8; 35] = [
+    0x54, 0x1E, 'L', 'N', 'I',
+    0x48, 0x06, 'N', 'A', 127, 0, 0, 1, 0x41, 0x9C,
+    0x48, 0x10, 'G', 'U', 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+]
+const EMPTY_PING: [u8; 4] = [0x48, 0x00, 0x50, 0x49]
+const EMPTY_PONG: [u8; 3] = [0x08, 0x50, 0x4F]
+
+/// The worlds of one run, in order. The time and the list of calls go from one to the next.
+struct Trip {
+    worlds: Vec<World>,
+    at: u64 = 0,
+    /// When the connection of the current world opens. The world learns it when somebody connects,
+    /// so a connection that will fail says nothing before.
+    opens_at: Option<u64> = .Some(0),
+    /// The wait with this number fails, counted from one over the whole run.
+    broken_wait: u64 = 0,
+    waits: u64 = 0,
+    /// The connection to the first hub, closed by then, gives an event at this time, and another
+    /// connection has its descriptor. Only the queue that knew the first one could give it, so the
+    /// script delivers it, to whoever waits, only while that queue is open. Two queues have to be
+    /// closed by then: that one, and that of the look at the signal after it.
+    late_at: Option<u64> = .None,
+    queues_before: u64 = 0,
+}
+
+/// After the connection of one world is closed, the next one begins.
+fn close_in(mut t: Trip, fd: Option<i32>) {
+    let at = t.at
+    if fd is .Some(raw) {
+        t.worlds[at].sockets_closed += 1
+        t.worlds[at].calls.push("close ${name_of(raw)}")
+    } else {
+        t.worlds[at].queues_closed += 1
+    }
+    if fd != .Some(SOCKET_FD) || at + 1 == t.worlds.len() { return }
+    t.at = at + 1
+    t.opens_at = t.worlds[at + 1].opens_at
+    t.worlds[at + 1].opens_at = .None
+    t.worlds[at + 1].now_ns = t.worlds[at].now_ns
+    t.worlds[at + 1].calls = t.worlds[at].calls.clone()
+    t.worlds[at + 1].sockets_closed = t.worlds[at].sockets_closed
+    t.worlds[at + 1].queues_closed = t.worlds[at].queues_closed
+    t.queues_before = t.worlds[at].queues_closed
+    // The ports that the system picks go on too.
+    t.worlds[at + 1].listens = t.worlds[at].listens
+    t.worlds[at + 1].binds = t.worlds[at].binds
+}
+
+fn wait_on(mut t: Trip, wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> {
+    t.waits += 1
+    if t.waits == t.broken_wait { return .Err(std.os.EIO) }
+    let at = t.at
+    if t.late_at is .Some(late) && at == 2 {
+        let now = world_ms(t.worlds[at])
+        let old_queue = t.worlds[at].queues_closed < t.queues_before + 2
+        if old_queue && now >= late {
+            t.late_at = .None
+            t.worlds[at].calls.push("late event")
+            return .Ok(Woke { readable: true, writable: true, error: true, stop: false })
+        }
+        if old_queue { return wait_in(mut t.worlds[at], wanted, .Some(std.num.min(timeout_ns ?? 60000000000, (late - now) * 1000000))) }
+    }
+    wait_in(mut t.worlds[at], wanted, timeout_ns)
+}
+
+fn trip_state(move trip: Trip) -> std.sync.Shared<std.sync.Mutex<Trip>> { std.sync.Shared.new_mutex<Trip>(move trip) }
+
+layer WireOfTrip(move trip: Trip): Wire {
+    let state: std.sync.Shared<std.sync.Mutex<Trip>> = trip_state(move trip)
+
+    fn now_ns() -> u64 { std.sync.Shared.with_mutex<Trip, u64>(state, |mut t: Trip| -> u64 { t.worlds[t.at].now_ns }) }
+    fn dial(address: str) -> Dial { std.sync.Shared.with_mutex<Trip, Dial>(state, |mut t: Trip| -> Dial {
+            t.worlds[t.at].calls.push("connect ${address}")
+            if t.at > 0 { t.worlds[t.at].opens_at = t.opens_at }
+            t.worlds[t.at].dial
+        }) }
+    fn finish() -> bool { std.sync.Shared.with_mutex<Trip, bool>(state, |mut t: Trip| -> bool { !t.worlds[t.at].refuses }) }
+    fn listen(port: u16) -> Result<(), i32> { std.sync.Shared.with_mutex<Trip, Result<(), i32>>(state, |mut t: Trip| -> Result<(), i32> { listen_in(mut t.worlds[t.at], port) }) }
+    fn picked() -> u16 { std.sync.Shared.with_mutex<Trip, u16>(state, |mut t: Trip| -> u16 { PICKED_PORT + t.worlds[t.at].listens.to_u16() - 1 }) }
+    fn bind(address: str) -> Result<(), i32> { std.sync.Shared.with_mutex<Trip, Result<(), i32>>(state, |mut t: Trip| -> Result<(), i32> { bind_in(mut t.worlds[t.at], address) }) }
+    fn accept() -> Result<(), i32> { std.sync.Shared.with_mutex<Trip, Result<(), i32>>(state, |mut t: Trip| -> Result<(), i32> { accept_in(mut t.worlds[t.at]) }) }
+    fn read_visitor(most: u64) -> Result<Vec<u8>, i32> { std.sync.Shared.with_mutex<Trip, Result<Vec<u8>, i32>>(state, |mut t: Trip| -> Result<Vec<u8>, i32> { read_visitor_in(mut t.worlds[t.at], most) }) }
+    fn datagram(most: u64) -> Result<Letter, i32> { std.sync.Shared.with_mutex<Trip, Result<Letter, i32>>(state, |mut t: Trip| -> Result<Letter, i32> { datagram_in(mut t.worlds[t.at], most) }) }
+    fn send(port: u16, bytes: Vec<u8>) -> Result<u64, i32> { std.sync.Shared.with_mutex<Trip, Result<u64, i32>>(state, |mut t: Trip| -> Result<u64, i32> { send_in(mut t.worlds[t.at], port, bytes) }) }
+    fn wait(wanted: Wanted, timeout_ns: Option<u64>) -> Result<Woke, i32> { std.sync.Shared.with_mutex<Trip, Result<Woke, i32>>(state, |mut t: Trip| -> Result<Woke, i32> { wait_on(mut t, wanted, timeout_ns) }) }
+    fn write(bytes: Vec<u8>) -> Result<u64, i32> { std.sync.Shared.with_mutex<Trip, Result<u64, i32>>(state, |mut t: Trip| -> Result<u64, i32> { write_in(mut t.worlds[t.at], bytes) }) }
+    fn read(most: u64) -> Result<Vec<u8>, i32> { std.sync.Shared.with_mutex<Trip, Result<Vec<u8>, i32>>(state, |mut t: Trip| -> Result<Vec<u8>, i32> { read_in(mut t.worlds[t.at], most) }) }
+    fn count_closed(fd: Option<i32>) -> () { std.sync.Shared.with_mutex<Trip, ()>(state, |mut t: Trip| { close_in(mut t, fd) }) }
+    fn seen() -> Seen {
+        std.sync.Shared.with_mutex<Trip, Seen>(state, |mut t: Trip| -> Seen {
+            let w = t.worlds[t.at].clone()
+            Seen { got: w.got, now: world_ms(t.worlds[t.at]), waits: t.waits, left_when_full: 0, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: "", calls: w.calls, letters: w.letters }
+        })
+    }
+}
+
+fn text_of(text: str) -> Act { .Send { bytes: std.bytes.of_str(text) } }
+
+fn status(line: str, length: u64) -> str { "HTTP/1.1 $line\r\nContent-Length: $length\r\n\r\n" }
+
+/// A cache that says all of this, at once, when it has the whole request.
+fn cache_of(text: str) -> World { World { cues: [Cue { after: ASK.len(), delay: 10, act: text_of(text) }] } }
+
+fn whole_of(body: str) -> World { cache_of("${status("200 OK", body.len())}$body") }
+
+/// What the hub has when the leaf has said all that it says by itself.
+fn introduced() -> u64 { HELLO.len() + AGREED.len() + ABOUT.len() }
+
+/// A hub that accepts the leaf, sends one ping, and ends the session when it has the pong.
+fn good_hub() -> World {
+    World { cues: [
+        Cue { after: HELLO.len(), delay: 0, act: text_of(TAKEN) },
+        Cue { after: introduced(), delay: 0, act: .Send { bytes: std.slice.to_vec(EMPTY_PING) } },
+        Cue { after: introduced() + EMPTY_PONG.len(), delay: 0, act: .Close },
+    ] }
+}
