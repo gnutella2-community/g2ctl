@@ -1,0 +1,9 @@
+// The manifest of the experiment with a web cache over HTTP, apart from the command line in the
+// parent directory. scripts/gwc-http.sh builds it in a temporary directory, together with the
+// sources of the exchange and of the command line. `.Net` is wider than the experiment: it allows
+// any address, and only link.blood keeps it to 127.0.0.1.
+Package {
+    name: "g2ctl-gwc-http"
+    entry: "g2ctl.gwc_http.client.main"
+    caps: [.Env, .Stdio, .Net, .Clock]
+}

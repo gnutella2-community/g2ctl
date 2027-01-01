@@ -1,0 +1,98 @@
+/// Tests of the adapter with the scripted socket, queue and clock of
+/// ../loopback/wire_tests.blood. They share its namespace, because its names are not public.
+namespace g2ctl.session
+
+const ASK: str = "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:4242\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+const BODY: str = "i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\n"
+const MORE: str = "h|192.0.2.10:6346|12\n"
+
+fn head(length: u64) -> str { "HTTP/1.1 200 OK\r\nContent-Length: $length\r\n\r\n" }
+
+/// The server does this so long after it has the whole request and after the cue before it.
+fn cue(delay: u64, move act: Act) -> Cue { Cue { after: ASK.len(), delay, act } }
+fn send(delay: u64, text: str) -> Cue { cue(delay, .Send { bytes: std.bytes.of_str(text) }) }
+
+fn found(age: u32, hosts: u64) -> g2ctl.gwc_http.Outcome {
+    let one = g2ctl.gwc.Candidate { ip: [192, 0, 2, 10], port: 6346, age }
+    .Answer { answer: g2ctl.gwc.Answer { candidates: [one], hosts, names_network: true } }
+}
+
+/// Runs the adapter against this script. However it ends, it closed its one socket and its queue,
+/// and sent at most one request.
+fn check(name: str, move world: World, want: g2ctl.gwc_http.Outcome, at: u64) -> Seen needs { std.test.Asserts } fails { std.sys.IoError } {
+    let sockets: u64 = if world.dial == .Fails { 0 } else { 1 }
+    provide { WireOf(move world), WireClock, WirePoll, WireNet } {
+        std.test.assert_eq(name, g2ctl.gwc_http.run(4242, STOP_FD)?, want)
+        let seen = Wire.seen()
+        std.test.assert_eq("$name, time", seen.now, at)
+        std.test.assert_eq("$name, closed", (seen.sockets_closed, seen.queues_closed), (sockets, 1u64))
+        std.test.assert_eq("$name, address", seen.address, "127.0.0.1:4242")
+        assert std.bytes.of_str(ASK).view_of()[0..seen.got.len()] == seen.got
+        seen
+    }
+}
+
+test "the seven answers of the experiment" {
+    let _ = check("42", World { cues: [send(10, "${head(42)}$BODY")] }, found(90, 1), 10)?
+    let _ = check("63", World { cues: [send(10, "${head(63)}$BODY"), send(4000, MORE)] }, found(12, 2), 4010)?
+    let _ = check("63, end", World { cues: [send(10, "${head(63)}$BODY"), cue(0, .Close)] }, .CutShort { missing: 21 }, 10)?
+    let _ = check("63, silence", World { cues: [send(10, "${head(63)}$BODY")] }, .TimedOut, 5000)?
+    let _ = check("41", World { cues: [send(10, "${head(41)}${BODY[0..41]}")] }, .Refused { problem: g2ctl.gwc.Problem { reason: .NoLineEnd, line: 2 } }, 10)?
+    let _ = check("42, one byte missing", World { cues: [send(10, "${head(42)}${BODY[0..41]}"), cue(0, .Close)] }, .CutShort { missing: 1 }, 10)?
+}
+
+test "the deadline is five seconds after the start, and no byte moves it" {
+    let _ = check("just before", World { cues: [send(4999, "${head(42)}$BODY")] }, found(90, 1), 4999)?
+    let _ = check("at the limit", World { cues: [send(5000, "${head(42)}$BODY")] }, .TimedOut, 5000)?
+    let _ = check("just after", World { cues: [send(5001, "${head(42)}$BODY")] }, .TimedOut, 5000)?
+    let slow: Vec<Cue> = []
+    let text = "${head(42)}$BODY"
+    for i in 0..text.len() { slow.push(send(100, text[i..i + 1])) }
+    let seen = check("a byte every 100 ms", World { cues: move slow }, .TimedOut, 5000)?
+    assert seen.waits < 60
+    // The time to connect counts too.
+    let _ = check("slow connection", World { cues: [send(1000, "${head(42)}$BODY")], opens_at: .Some(4000) }, .TimedOut, 5000)?
+    let _ = check("no connection", World { opens_at: .None }, .TimedOut, 5000)?
+    // The whole answer is there, and the wait for it returns too late.
+    let _ = check("late", World { cues: [send(4000, "${head(42)}$BODY")], late_after: 4000, late_by: 1000 }, .TimedOut, 5000)?
+    let _ = check("nearly late", World { cues: [send(4000, "${head(42)}$BODY")], late_after: 4000, late_by: 999 }, found(90, 1), 4999)?
+}
+
+test "writes in parts, blocked writes and interrupted reads change nothing" {
+    let worlds: Vec<(str, World)> = [
+        ("one byte each", World { write_cap: 1 }),
+        ("blocked between", World { writes: [0, 5, 0, 0, 1, 7, 0] }),
+        ("full for a second", World { room: 20, drains_at: .Some(1000) }),
+        ("interrupted", World { interrupted_reads: 3 }),
+        ("waits that end early", World { spurious: 50 }),
+        ("at once", World { dial: .Connected }),
+    ]
+    while worlds.len() > 0 {
+        let (name, world) = worlds.remove(0)?
+        world.cues = [send(0, "${head(42)}$BODY")]
+        let at: u64 = if name == "full for a second" { 1000 } else if name == "waits that end early" { 50 } else { 0 }
+        let seen = check(name, move world, found(90, 1), at)?
+        std.test.assert_eq("request", seen.got, std.bytes.of_str(ASK))
+    }
+    let _ = check("full for good", World { room: 20 }, .TimedOut, 5000)?
+}
+
+test "each other end closes the connection and has its own outcome" {
+    let _ = check("refused", World { refuses: true }, .NotConnected, 0)?
+    let _ = check("no route", World { dial: .Fails }, .NotConnected, 0)?
+    let _ = check("reset in the body", World { cues: [send(10, "${head(63)}$BODY"), cue(5, .Reset)] }, .Broken, 15)?
+    let _ = check("reset before the answer", World { cues: [cue(5, .Reset)] }, .Broken, 5)?
+    let _ = check("a write that takes nothing", World { mute: true }, .Broken, 0)?
+    let _ = check("end before the answer", World { cues: [cue(5, .Close)] }, .HeadCutShort, 5)?
+    let _ = check("cancelled in the body", World { cues: [send(10, "${head(63)}$BODY")], stop_at: .Some(300) }, .Cancelled, 300)?
+    let _ = check("cancelled while it connects", World { opens_at: .None, stop_at: .Some(300) }, .Cancelled, 300)?
+    let _ = check("cancelled at the limit", World { stop_at: .Some(5000) }, .TimedOut, 5000)?
+    let _ = check("status", World { cues: [send(10, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:4243/\r\n\r\n")] }, .Status { code: 302 }, 10)?
+    let early: Vec<Cue> = [Cue { after: 20, delay: 0, act: .Send { bytes: std.bytes.of_str("${head(42)}$BODY") } }]
+    let _ = check("answer to half a request", World { cues: move early, room: 20 }, .Framing { fault: .EarlyAnswer }, 0)?
+}
+
+test "bytes after the length are never waited for" {
+    let _ = check("with the body", World { cues: [send(10, "${head(42)}$BODY$MORE")] }, found(90, 1), 10)?
+    let _ = check("later", World { cues: [send(10, "${head(42)}$BODY"), send(1, MORE)] }, found(90, 1), 10)?
+}

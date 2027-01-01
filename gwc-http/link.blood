@@ -1,0 +1,103 @@
+/// Runs one exchange with a web cache over a TCP connection to a test server on this computer.
+///
+/// ../gwc_http.blood decides everything about HTTP and the time. This file only tells it what the
+/// socket, the clock and the stop signal do.
+namespace g2ctl.gwc_http
+
+/// The most bytes read at once.
+const READ_BYTES: u64 = 4096
+
+const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+const STOP: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// What a wait found. With all of them false, only time has passed.
+@derive(Copy) struct Ready { stop: bool = false, readable: bool = false, writable: bool = false }
+
+/// Opens one connection to 127.0.0.1, sends one request and returns how it ended, with the
+/// connection closed. No other address is possible here. The exchange is cancelled when the
+/// descriptor `stop` can be read, or its other end closes.
+pub fn run(port: u16, stop: i32) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let x = open(port)
+    let start = std.sys.Clock.now()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, stop, STOP, std.sys.Interest.of(.Readable))?
+    let address = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = match try std.sys.Net.connect_start(address) {
+        .Ok(.Connected { fd }) => move fd,
+        .Ok(.InProgress { fd }) => move fd,
+        .Err(_) => return .NotConnected,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let interest = std.sys.Interest.of(.Writable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET, interest)?
+
+    let is_connected = false
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let chunk = std.bytes.Bytes.with_capacity(READ_BYTES)
+    loop {
+        if outcome(x) is .Some(outcome) { return outcome }
+        let wanted = std.sys.Interest.of(.Writable)
+        if is_connected { wanted = if pending(x).len() > 0 { wanted.with(.Readable) } else { std.sys.Interest.of(.Readable) } }
+        if wanted != interest {
+            std.sys.Poll.modify_fd(mut poller, fd.borrow(), SOCKET, wanted)?
+            interest = wanted
+        }
+        let ready = wait(mut poller, mut events, start)?
+        if ready.stop { cancel(mut x, since(start)) } else { tick(mut x, since(start)) }
+        if outcome(x).is_some() { continue }
+        if !is_connected {
+            // Before the socket is writable, `connect_finish` finds no error and would take a
+            // connection in progress for an open one.
+            if !ready.writable { continue }
+            match try std.sys.Net.connect_finish(fd) {
+                .Ok(_) => { is_connected = true }
+                .Err(_) => {
+                    not_connected(mut x, since(start))
+                    continue
+                }
+            }
+        }
+        // The request goes first, so that an answer which is there already counts as one to it.
+        if ready.writable && pending(x).len() > 0 {
+            match try std.sys.Net.send_vectored2(fd, pending(x), "") {
+                // A socket that takes nothing and does not say why would be asked forever.
+                .Ok(0) => broken(mut x, since(start)),
+                .Ok(count) => wrote(mut x, since(start), count),
+                .Err(e) => if !is_temporary(e.kind) { broken(mut x, since(start)) },
+            }
+        }
+        if ready.readable && outcome(x).is_none() {
+            chunk.clear()
+            match try std.sys.Net.recv_upto(fd, mut chunk, READ_BYTES) {
+                .Ok(0) => peer_closed(mut x, since(start)),
+                .Ok(_) => receive(mut x, since(start), chunk),
+                .Err(e) => if !is_temporary(e.kind) { broken(mut x, since(start)) },
+            }
+        }
+    }
+}
+
+/// Waits for an event or the deadline. The wait can also end early with nothing.
+priv fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, start: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let left = (start + DEADLINE_MS * 1000000).saturating_sub(std.sys.Clock.now())
+    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left))?
+    let ready = Ready {}
+    for event in events {
+        if event.token == STOP {
+            ready.stop = true
+        } else {
+            ready.readable = ready.readable || event.readable
+            ready.writable = ready.writable || event.writable
+        }
+    }
+    ready
+}
+
+/// The whole milliseconds since the start, by a clock that never goes back.
+priv fn since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+/// The operation did nothing, and a later one can succeed.
+priv fn is_temporary(kind: std.sys.IoKind) -> bool {
+    kind == .WouldBlock || kind == .Other { code: std.os.EINTR }
+}

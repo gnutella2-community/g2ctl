@@ -1,0 +1,236 @@
+/// One request for Gnutella2 hosts to a GWebCache over HTTP, and the answer to it.
+///
+/// Nothing here opens a connection or reads a clock: the caller says what happened and when, in
+/// milliseconds since the connection was started. The outcome is there only when it is final.
+/// This is no HTTP client: it takes a narrow profile and refuses other valid answers.
+/// docs/research.md has the rules and the reasons.
+namespace g2ctl.gwc_http
+
+/// The time for everything, from the start of the connection. Nothing extends it.
+pub const DEADLINE_MS: u64 = 5000
+/// The longest head, with the status line and the empty line at its end.
+pub const MAX_HEAD_BYTES: u64 = 8192
+/// The most header fields.
+pub const MAX_FIELDS: u64 = 64
+
+const TAB: u8 = 9
+const LF: u8 = 10
+const CR: u8 = 13
+const SPACE: u8 = 32
+
+/// Why the head of the answer is not one that this experiment reads.
+@derive(Copy, Eq, Show) pub enum Fault {
+    /// Bytes came before the whole request went out.
+    EarlyAnswer,
+    NotHttp,
+    Version,
+    BadLine,
+    HeadTooLong,
+    TooManyFields,
+    /// An interim answer, with a status from 100 to 199.
+    Interim,
+    /// Without a length the end of the connection would be the end of the body.
+    NoLength,
+    BadLength,
+    TwoLengths,
+    BodyTooLong,
+    TransferCoding,
+    ContentCoding,
+}
+
+/// How the exchange ended.
+@derive(Eq, Show) pub enum Outcome {
+    Answer { answer: g2ctl.gwc.Answer },
+    /// The body came whole, and the reader of web cache answers refuses it.
+    Refused { problem: g2ctl.gwc.Problem },
+    Status { code: u16 },
+    Framing { fault: Fault },
+    HeadCutShort,
+    /// The connection ended so many bytes before the end of the body.
+    CutShort { missing: u64 },
+    TimedOut,
+    Cancelled,
+    NotConnected,
+    /// The connection failed after it was open.
+    Broken,
+}
+
+pub struct Exchange {
+    request: Vec<u8>,
+    sent: u64 = 0,
+    /// The line of the head that is coming in, without its end.
+    line: Vec<u8> = [],
+    after_cr: bool = false,
+    head_bytes: u64 = 0,
+    has_status: bool = false,
+    fields: u64 = 0,
+    length: Option<u64> = .None,
+    /// How much of the body is missing. None while the head comes in.
+    left: Option<u64> = .None,
+    reader: g2ctl.gwc.Reader = g2ctl.gwc.Reader {},
+    outcome: Option<Outcome> = .None,
+}
+
+/// Starts an exchange with the cache at this port of 127.0.0.1, at time zero.
+priv fn open(port: u16) -> Exchange {
+    Exchange { request: std.bytes.of_str(
+        "GET /?get=1&hostfile=1&net=gnutella2&ping=1&client=GCTL HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUser-Agent: g2ctl (alpha, unreleased)\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+    ) }
+}
+
+/// How the exchange ended, or nothing while it goes on.
+priv fn outcome(x: Exchange) -> Option<Outcome> { x.outcome.clone() }
+
+/// The part of the request that did not go out yet.
+priv fn pending(x: Exchange) -> [u8] { x.request.view_of()[x.sent..x.request.len()] }
+
+/// So many more bytes of the request went out.
+priv fn wrote(mut x: Exchange, now: u64, count: u64) {
+    if !is_over(mut x, now) { x.sent += count }
+}
+
+/// Takes the next bytes of the answer. Those after the declared length are not looked at.
+priv fn receive(mut x: Exchange, now: u64, bytes: [u8]) {
+    if bytes.len() == 0 || is_over(mut x, now) { return }
+    if x.sent < x.request.len() { return end(mut x, .Framing { fault: .EarlyAnswer }) }
+    let at: u64 = 0
+    while at < bytes.len() && x.left.is_none() {
+        take_head_byte(mut x, bytes[at]) catch { outcome => return end(mut x, outcome) }
+        at += 1
+    }
+    let .Some(left) = x.left else { return }
+    let count = std.num.min(left, bytes.len() - at)
+    // A problem in the body is final for the reader, and is told when the body is whole.
+    let _ = g2ctl.gwc.feed(mut x.reader, bytes[at..at + count])
+    x.left = .Some(left - count)
+    if left == count {
+        let reader = std.mem.replace(mut x.reader, g2ctl.gwc.Reader {})
+        end(mut x, match try g2ctl.gwc.finish(move reader) {
+            .Ok(answer) => .Answer { answer },
+            .Err(problem) => .Refused { problem },
+        })
+    }
+}
+
+/// The other end sends nothing more.
+priv fn peer_closed(mut x: Exchange, now: u64) {
+    if !is_over(mut x, now) { end(mut x, if x.left is .Some(missing) { .CutShort { missing } } else { .HeadCutShort }) }
+}
+
+/// The connection did not open.
+priv fn not_connected(mut x: Exchange, now: u64) { if !is_over(mut x, now) { end(mut x, .NotConnected) } }
+
+/// The open connection failed.
+priv fn broken(mut x: Exchange, now: u64) { if !is_over(mut x, now) { end(mut x, .Broken) } }
+
+priv fn cancel(mut x: Exchange, now: u64) { if !is_over(mut x, now) { end(mut x, .Cancelled) } }
+
+/// Only time has passed.
+priv fn tick(mut x: Exchange, now: u64) { let _ = is_over(mut x, now) }
+
+/// Whether an event at this time changes nothing. At the deadline the time is over, whatever
+/// else happened.
+priv fn is_over(mut x: Exchange, now: u64) -> bool {
+    if x.outcome.is_none() && now >= DEADLINE_MS { end(mut x, .TimedOut) }
+    x.outcome.is_some()
+}
+
+/// Sets the outcome, and lets go of what came in.
+priv fn end(mut x: Exchange, move outcome: Outcome) {
+    x.outcome = .Some(outcome)
+    x.line = []
+    x.reader = g2ctl.gwc.Reader {}
+}
+
+priv fn take_head_byte(mut x: Exchange, byte: u8) fails { Outcome } {
+    if x.head_bytes == MAX_HEAD_BYTES { fail .Framing { fault: .HeadTooLong } }
+    x.head_bytes += 1
+    if x.after_cr && byte == LF {
+        x.after_cr = false
+        let line = std.mem.take(mut x.line)
+        read_line(mut x, line)?
+        line.clear()
+        x.line = line
+        return
+    }
+    if byte == CR && !x.after_cr {
+        x.after_cr = true
+        return
+    }
+    if x.after_cr || byte == 127 || (byte < SPACE && byte != TAB) { fail .Framing { fault: if x.has_status { .BadLine } else { .NotHttp } } }
+    x.line.push(byte)
+}
+
+priv fn read_line(mut x: Exchange, line: [u8]) fails { Outcome } {
+    if !x.has_status {
+        x.has_status = true
+        return read_status(line)?
+    }
+    if line.len() == 0 {
+        if x.length.is_none() { fail .Framing { fault: .NoLength } }
+        x.left = x.length
+        return
+    }
+    if x.fields == MAX_FIELDS { fail .Framing { fault: .TooManyFields } }
+    x.fields += 1
+    read_field(mut x, line) catch { fault => fail .Framing { fault } }
+}
+
+/// `HTTP/1.1 200 text`. The text can be empty, and the space before it cannot be left out.
+priv fn read_status(line: [u8]) fails { Outcome } {
+    if line.len() < 13 || !std.bytes.starts_with(line, "HTTP/") || !is_digit(line[5]) || line[6] != 46 || !is_digit(line[7]) || line[8] != SPACE || line[12] != SPACE {
+        fail .Framing { fault: .NotHttp }
+    }
+    if line[5] != 49 || line[7] != 49 { fail .Framing { fault: .Version } }
+    let code: u64 = 0
+    for digit in line[9..12] {
+        if !is_digit(digit) { fail .Framing { fault: .NotHttp } }
+        code = code * 10 + (digit - 48).to_u64()
+    }
+    if code >= 100 && code < 200 { fail .Framing { fault: .Interim } }
+    if code != 200 { fail .Status { code: code.to_u16() } }
+}
+
+/// `name: value`. Only the fields that say where the body ends and how it is coded matter.
+priv fn read_field(mut x: Exchange, line: [u8]) fails { Fault } {
+    let colon: u64 = 0
+    while colon < line.len() && is_name_byte(line[colon]) { colon += 1 }
+    if colon == 0 || colon == line.len() || line[colon] != 58 { fail .BadLine }
+    let start = colon + 1
+    let stop = line.len()
+    while start < stop && is_blank(line[start]) { start += 1 }
+    while start < stop && is_blank(line[stop - 1]) { stop -= 1 }
+    let name = line[0..colon]
+    let value = line[start..stop]
+    if is_word(name, "Transfer-Encoding") { fail .TransferCoding }
+    if is_word(name, "Content-Encoding") && !is_word(value, "identity") { fail .ContentCoding }
+    if is_word(name, "Content-Length") {
+        let length = read_length(value)?
+        if x.length.is_some() { fail .TwoLengths }
+        if length > g2ctl.gwc.MAX_BODY_BYTES { fail .BodyTooLong }
+        x.length = .Some(length)
+    }
+}
+
+/// A number of any size in decimal digits. One that does not fit counts as the highest.
+priv fn read_length(text: [u8]) -> u64 fails { Fault } {
+    if text.len() == 0 { fail .BadLength }
+    let length: u64 = 0
+    for digit in text {
+        if !is_digit(digit) { fail .BadLength }
+        length = length.saturating_mul(10).saturating_add((digit - 48).to_u64())
+    }
+    length
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= 48 && byte <= 57 }
+
+priv fn is_blank(byte: u8) -> bool { byte == SPACE || byte == TAB }
+
+/// The bytes that a field name can have: RFC 9110, section 5.6.2.
+priv fn is_name_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || std.bytes.find_byte_opt("!#$%&'*+-.^_`|~", byte).is_some() }
+
+/// Whether the text is this word, in any case.
+priv fn is_word(text: [u8], word: str) -> bool {
+    text.len() == word.len() && std.bytes.eq_ignore_ascii_case(text, 0, text.len(), word)
+}

@@ -1,0 +1,26 @@
+namespace g2ctl.gwc_http.client
+
+test "a port is a number from 1 to 65535" {
+    for text in ["", "0", "01", "+1", " 1", "1 ", "65536", "99999999999999999999", "127.0.0.1", "localhost", "x"] { std.test.assert_eq(text, parse_port(text), .None) }
+    for row in [("1", 1u16), ("80", 80), ("65535", 65535)] { std.test.assert_eq(row.0, parse_port(row.0), .Some(row.1)) }
+}
+
+test "only a whole answer goes to standard output, and each other outcome has its own text" {
+    let good = report(.Answer { answer: g2ctl.gwc.Answer {} })
+    std.test.assert_eq("answer", (good.text, good.is_error, good.exit_code), ("network=unstated hosts=0 duplicates=0 candidates=0 caches=0 other=0\n", false, 0u8))
+    let refused = report(.Refused { problem: g2ctl.gwc.Problem { reason: .NoLineEnd, line: 2 } })
+    std.test.assert_eq("refused", (refused.text, refused.is_error, refused.exit_code), ("g2ctl: invalid GWC answer: line 2 has no line end, so it may be cut short\n", true, 2u8))
+    let others: Vec<(g2ctl.gwc_http.Outcome, str)> = [
+        (.Status { code: 429 }, "status 429"), (.HeadCutShort, "end of the head"), (.CutShort { missing: 21 }, "missing from its body: 21"), (.TimedOut, "within 5000 ms"),
+        (.Cancelled, "stopped"), (.NotConnected, "cannot connect"), (.Broken, "connection failed"),
+        (.Framing { fault: .EarlyAnswer }, "before the whole request"), (.Framing { fault: .NotHttp }, "not a status line"), (.Framing { fault: .BadLine }, "a header line"),
+        (.Framing { fault: .BadLength }, "not one decimal number"), (.Framing { fault: .TwoLengths }, "more than one Content-Length"), (.Framing { fault: .Version }, "not HTTP/1.1"),
+        (.Framing { fault: .Interim }, "interim"), (.Framing { fault: .NoLength }, "has no Content-Length"), (.Framing { fault: .TransferCoding }, "Transfer-Encoding"),
+        (.Framing { fault: .ContentCoding }, "content coding"), (.Framing { fault: .HeadTooLong }, "longer than 8192"), (.Framing { fault: .TooManyFields }, "more than 64 header"),
+        (.Framing { fault: .BodyTooLong }, "more than 65536 bytes"),
+    ]
+    for row in others {
+        let reply = report(row.0)
+        std.test.assert_msg(reply.text.starts_with("g2ctl-gwc-http: ") && reply.text.contains(row.1) && reply.is_error && reply.exit_code == 1, reply.text)
+    }
+}
