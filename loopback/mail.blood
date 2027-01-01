@@ -16,8 +16,8 @@ const MOST_KEPT_BYTES: u64 = 30464
 /// already here then counts first, and datagrams that keep coming cannot stop the part.
 const READS_BEFORE_SEND: u64 = 64
 
-/// A packet for the leaf to send, and the first sequence to use.
-pub struct Message { pub sequence: [u8; 2], pub frame: Vec<u8> }
+/// A packet for the leaf to send, the first sequence to use, and whether to try zlib.
+pub struct Message { pub sequence: [u8; 2], pub frame: Vec<u8>, pub zlib: bool = false }
 
 /// Stands where a reader of packets would be, and writes down what it is given.
 @derive(Eq, Show) pub struct Consumer { pub count: u64 = 0, pub kept: Vec<Packet> = [] }
@@ -43,8 +43,8 @@ pub struct Mail {
 @derive(Copy, Eq) enum Taken { One, Nothing, Broken }
 
 /// What became of the packet that the leaf sent. `tries` and `unconfirmed` go by the numbers
-/// of the parts.
-@derive(Eq, Show) pub struct SendReport { pub delivery: Delivery, pub sequence: [u8; 2], pub datagrams: u64, pub bytes: u64, pub tries: Vec<u64>, pub unconfirmed: Vec<u64> }
+/// of the parts, and `bytes` are those of the datagrams, headers included.
+@derive(Eq, Show) pub struct SendReport { pub delivery: Delivery, pub sequence: [u8; 2], pub datagrams: u64, pub bytes: u64, pub tries: Vec<u64>, pub unconfirmed: Vec<u64>, pub compressed: bool }
 
 priv fn send_report(o: Outbox) -> SendReport {
     let tries: Vec<u64> = []
@@ -53,7 +53,7 @@ priv fn send_report(o: Outbox) -> SendReport {
         tries.push(one.tries)
         if !one.confirmed { unconfirmed.push(tries.len()) }
     }
-    SendReport { delivery: o.delivery, sequence: o.sequence, datagrams: o.datagrams, bytes: o.bytes, tries, unconfirmed }
+    SendReport { delivery: o.delivery, sequence: o.sequence, datagrams: o.datagrams, bytes: o.bytes, tries, unconfirmed, compressed: o.compressed }
 }
 
 /// What a leaf did with its datagrams.
@@ -93,9 +93,9 @@ priv fn take_mail(mut mail: Mail, fd: std.os.Fd, sender: Endpoint, now: u64) -> 
 /// it to, it never starts.
 priv fn begin_message(mut mail: Mail, now: u64) {
     if mail.sender.is_none() { return }
-    let .Some(Message { sequence, frame }) = std.Option.take(mut mail.message) else { return }
+    let .Some(Message { sequence, frame, zlib }) = std.Option.take(mut mail.message) else { return }
     mail.outbox.next = sequence[0].to_u64() * 256 + sequence[1].to_u64()
-    if try { begin(mut mail.outbox, now, move frame)? } is .Err(reason) { mail.outbox.delivery = .Refused { reason } }
+    if try { begin(mut mail.outbox, now, move frame, zlib)? } is .Err(reason) { mail.outbox.delivery = .Refused { reason } }
     // No acknowledgement can come from a socket that failed before.
     if mail.failed.is_some() { stop_sending(mut mail.outbox, .Failed { reason: mail.failed }) }
 }

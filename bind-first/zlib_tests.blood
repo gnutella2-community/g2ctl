@@ -1,0 +1,64 @@
+/// Tests of compressed packets with the scripted sockets of ../loopback/wire_tests.blood. The
+/// rules have tests of their own in ../gnd_zlib_tests.blood, so these are about the session,
+/// the consumer, the clock and the reports.
+namespace g2ctl.session
+
+/// The packet /A in three parts of its zlib stream, by the number of the part.
+fn zipped_a(number: u8, last: u8) -> Vec<u8> {
+    let stream: [u8; 13] = [0x78, 0x9C, 0x73, 0x60, 0x72, 0x64, 0x64, 0x02, 0x00, 0x02, 0x14, 0x00, last]
+    let out: Vec<u8> = [0x47, 0x4E, 0x44, 0x03, 0x12, 0xA7, number, 0x03]
+    out.push_bytes(match number { 1 => stream[0..5], 2 => stream[5..10], _ => stream[10..13] })
+    out
+}
+
+test "parts 3, 1, 3, 2 and 2 of a compressed packet give five acknowledgements, and one packet if it opens" {
+    for case in [(0x87u8, 1u64), (0x86, 0)] {
+        let (bound, seen) = play_mail([
+            mail(5, zipped_a(3, case.0)), mail(5, zipped_a(1, case.0)), mail(5, zipped_a(3, case.0)),
+            mail(5, zipped_a(2, case.0)), mail(5, zipped_a(2, case.0)), mail(5, DATA_V2),
+        ], [], [])?
+        check_acks(seen, [acked_a(3), acked_a(1), acked_a(3), acked_a(2), acked_a(2), std.slice.to_vec(ACK_V3)])
+        check_consumer(bound, if case.1 == 1 { [[0x12, 0xA7], [0, 2]] } else { [[0, 2]] })
+        std.test.assert_eq("tally", bound.mail.tally, Tally { data: 6, copies: 2, inflations: 1, bad_streams: 1 - case.1 })
+    }
+}
+
+/// The packet /A of 3076 bytes: 1024 bytes of a fixed generator, three times. Only zlib knows
+/// that they come again.
+fn sent_block() -> Vec<u8> {
+    let out: Vec<u8> = [0x80, 0x00, 0x0C, 0x41]
+    let x: u64 = 1
+    for _ in 0..1024u64 {
+        x = (1664525 * x + 1013904223) % 4294967296
+        out.push((x / 16777216).to_u8())
+    }
+    for i in 0..2048u64 { out.push(out[4 + i]) }
+    out
+}
+
+test "a compressed packet goes out in three parts, and only the part without an acknowledgement again" {
+    let cues = timed([ack_at(1, 1), ack_at(1, 3), ping_at(5000), ack_at(10001, 2)])
+    cues.push(close(announced() + PONG.len(), 10))
+    let ran = play_message(.Some(SENDER), Message { sequence: [0x12, 0xA7], frame: sent_block(), zlib: true }, World { cues })?
+    let .Ok(bound) = ran.bound else { assert false }
+    std.test.assert_eq("bytes at the hub", ran.seen.got, told(1))
+    let times: Vec<(u64, u8)> = []
+    let stream: Vec<u8> = []
+    for letter in ran.seen.letters {
+        std.test.assert_eq("header", letter.bytes.slice(0, 8), [0x47u8, 0x4E, 0x44, 0x03, 0x12, 0xA7, letter.bytes[6], 0x03])
+        times.push((letter.at, letter.bytes[6]))
+        if times.len() < 4 { stream.push_bytes(letter.bytes[8..letter.bytes.len()]) }
+    }
+    std.test.assert_eq("datagrams", times, [(0u64, 1u8), (0, 2), (0, 3), (10000, 2)])
+    assert ran.seen.letters[3].bytes == ran.seen.letters[1].bytes
+    assert std.compress.deflate.inflate_zlib(stream, std.compress.deflate.Options { max_out: 7616 })? == sent_block()
+    let sending = bound.mail.sending
+    std.test.assert_eq("delivery", (sending.delivery, sending.compressed, sending.tries.clone()), (Delivery.Confirmed, true, [1u64, 2, 1]))
+    std.test.assert_eq("bytes", sending.bytes, stream.len() + 24 + 484)
+}
+
+test "a packet that zlib does not make shorter goes as it is" {
+    let ran = play_message(.Some(SENDER), Message { sequence: [0x12, 0xA7], frame: std.slice.to_vec(FRAME_A), zlib: true }, World { cues: timed([ack_at(1, 1), (10, .Close)]) })?
+    std.test.assert_eq("datagram", ran.seen.letters[0].bytes, asks(0x12, 0xA7))
+    assert ran.bound is .Ok(bound) && bound.mail.sending.delivery == .Confirmed && !bound.mail.sending.compressed
+}

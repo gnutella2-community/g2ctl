@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Thirteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b) and the [parts that the leaf sends](#thirteenth-experiment) (M8c). The results of the first six and of the last four are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Fourteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c) and the [compressed packets](#fourteenth-experiment) (M8d). The results of the first six and of the last five are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -1153,7 +1153,7 @@ The three byte strings are the fixtures of that page, [`tests/udp-header.json`](
 
 ### Rules of this leaf
 
-This is a part of the layer, on purpose, and not a complete implementation. It takes packets of one part that are not compressed. The [twelfth experiment](#twelfth-experiment) adds packets of several parts, so the code that is linked here now does more than this table says. [`gnd.blood`](../gnd.blood) has the header and the memory, without a socket or a clock, and [`loopback/mail.blood`](../loopback/mail.blood) has the socket.
+This is a part of the layer, on purpose, and not a complete implementation. It takes packets of one part that are not compressed. The [twelfth experiment](#twelfth-experiment) adds packets of several parts and the [fourteenth](#fourteenth-experiment) compressed ones, so the code that is linked here now does more than this table says. [`gnd.blood`](../gnd.blood) has the header and the memory, without a socket or a clock, and [`loopback/mail.blood`](../loopback/mail.blood) has the socket.
 
 | Case | What the leaf does | Origin |
 |---|---|---|
@@ -1400,7 +1400,7 @@ The reference is still at commit `098393236812213d526205c2ecefee76bc201837`, and
 |---|---|---|
 | Rule of the wiki | All parts of a packet have the same sequence. The next packet has another one, which was not used recently | H3 |
 | Rule of the wiki | A part is not sent again once it is acknowledged. One without an acknowledgement is sent again a limited number of times | H5 |
-| Rule of the wiki | The sender decides whether to compress. This leaf never does | H2 |
+| Rule of the wiki | The sender decides whether to compress. The leaf of this experiment never does. The [fourteenth](#fourteenth-experiment) adds that | H2 |
 | Advice of the wiki | 10 seconds between attempts, 26 seconds in all, at most 476 bytes after the header | H6 |
 
 All other numbers and rules below are choices of this experiment, and no advice for another program.
@@ -1520,7 +1520,7 @@ These are the first results. One differs from the plan: the scripted tests did n
 | Held after the end | The records, for the report | No byte of the packet |
 | Allocated at the start | The records. The packet moves in without a copy | 392 |
 | Allocated for one attempt, and freed after it | One datagram: 484 | 520 |
-| Allocated in all for the largest packet, each part three times | 48 datagrams: 23,232 | Not measured. 48 times 520 is 24,960 |
+| Allocated in all for the largest packet, each part three times | 48 datagrams: 23,232 | Not measured. 48 times 520 is 24,960 for the attempts alone, and 25,352 with the 392 of the start |
 
 This is apart from the memory of the receiver, which has not changed, and from the text of the report. `gnd_out_tests.blood` checks the measured numbers.
 
@@ -1551,6 +1551,196 @@ These hold for version 0.0.26:
 - The leaf and the hub come from one author and one reading of the reference. No other client took part, so this is no evidence of interoperability.
 - One computer, Linux x86-64 under WSL2.
 
+## Fourteenth experiment
+
+**Question.** Can the same leaf send and take a packet that is compressed with zlib, with nothing but Blood's standard library, with a limit on what comes out while it is being decompressed, and with the acknowledgements, the delivery and the second attempts of the last three experiments unchanged?
+
+The leaf, the sockets and the limits to `127.0.0.1` are those of the [thirteenth experiment](#thirteenth-experiment). The leaf takes compressed packets whenever it has a sender. It sends one only if it is started with the word `zlib` after the packet.
+
+### Source (M8d)
+
+The reference is still at commit `098393236812213d526205c2ecefee76bc201837`, and the links of the [eleventh experiment](#source-m8a) hold. No statement of it conflicts with this plan.
+
+| Kind | Statement | Source |
+|---|---|---|
+| Rule of the wiki | Software must support compression. The sender decides for each packet | H2 |
+| Rule of the wiki | The whole packet is compressed, in the zlib format, and then split. The flag `01` says so | H2 |
+| Rule of the wiki | The receiver joins the parts in the order of their numbers, and then decompresses the result if the flag `01` is set | H2, H5 |
+| Read in the source of four writers | They set `01` in each part of a compressed packet | W1, W2, W4, W5 |
+| Read in the source of two of them | Each tries only from a size of its own, 45 bytes in one and more than 64 in the other. The first keeps the result only if it is smaller | W1, W5 |
+
+All other numbers and rules below are choices of this experiment, and no advice for another program.
+
+### The library first
+
+Before any other code, a small program was compiled and run with [`std.compress.deflate`](https://github.com/anomalyco/blood/blob/v0.0.26/std/compress/deflate/lib.blood) of the pinned version. `inflate_zlib` reads one stream in the format of [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950). The stream here is `78 9C 73 60 72 64 64 02 00 02 14 00 87`, which holds the five bytes `40 02 41 01 02`:
+
+| Input | Limit | Expected | Observed |
+|---|---:|---|---|
+| The stream | 5 | `40 02 41 01 02` | The same |
+| The stream | 4 | Too much output | `OutputTooLarge` |
+| Last byte `86` instead of `87` | 5 | A wrong checksum | `ChecksumMismatch` |
+| One byte `00` after the stream | 5 | Refused | `Malformed` |
+
+So the library can do what the question asks, and this leaf has no decoder of its own. The library also has functions that accept bytes after the stream or only its beginning. This leaf uses neither. The library calls `max_out` a hard bound on the bytes that a decoder writes. An error alone does not show that, so an [offline test](#offline-tests-m8d) also measures it. The option says nothing about the memory of the decoder itself. A second option, `max_blocks`, stays at its default of 1,000,000: a block takes at least 10 bits, so 7616 bytes cannot hold more than 6092.
+
+### Rules of this leaf (M8d)
+
+**It sends** ([`gnd_out.blood`](../gnd_out.blood)):
+
+- The packet has to be exactly one packet of at most 7616 bytes before anything is compressed.
+- With `zlib`, the whole packet is compressed once. The stream is used only if it is strictly shorter. If not, the packet goes as it is, without the flag `01`.
+- That choice comes before the number of parts, and holds until the end. All parts have the flags `03`, or all have `02`.
+- A second attempt sends the same bytes again. Nothing is compressed twice.
+- The start, the sequences, the times, the outcomes and the one receiver are those of the thirteenth experiment.
+
+**It takes** ([`gnd.blood`](../gnd.blood)):
+
+- The first datagram that gets a place fixes the count and the flag `01` for its sequence, whichever part it is. A datagram with the other flag is a conflict, also with the same payload and also after the last part. It gets no acknowledgement and changes nothing.
+- The flag `02` still belongs to each datagram. The 64 places, the two times of 30 seconds and the one sender do not change.
+- The leaf keeps the parts as they arrived, and compares copies with those bytes.
+- When the last part is there, it joins them and starts the decoder, once. The bytes have to be exactly one zlib stream, and no more than 7616 bytes may come out. The stream itself can be longer than the packet in it.
+- What comes out has to be exactly one packet for the reader of the [second experiment](#second-experiment). The consumer gets those bytes.
+- The leaf counts three failures apart: no good stream, too much output, and no whole packet. In each case the last part is acknowledged if it asks for that, because it arrived. Nothing is handed on, and the packet is remembered for 30 seconds like any other. The leaf never tries to read the stream as a packet.
+
+### The decisive pair
+
+The packet `/A` has 3076 bytes: `80 00 0C 41` and a body of 1024 generated bytes, three times. Python's zlib 1.4 makes 1110 bytes of it at level 6, in parts of 476, 476 and 158. A second sequence has the same three parts, with one bit of the last byte changed, which belongs to the checksum. Both arrive in the order 3, 1, 3, 2, 2, and each datagram asks for an acknowledgement:
+
+| Stream | After each datagram | Expected | Observed |
+|---|---|---|---|
+| Good | Acknowledged part | 3, 1, 3, 2, 2 | The same |
+| | Times that the decoder has started | 0, 0, 0, 1, 1 | The same |
+| | Packets handed on | 0, 0, 0, 1, 1 | The same |
+| | Bad streams at the end | 0 | 0 |
+| Bad checksum | Acknowledged part | 3, 1, 3, 2, 2 | The same |
+| | Times that the decoder has started | 0, 0, 0, 1, 1 | The same |
+| | Packets handed on | 0, 0, 0, 0, 0 | The same |
+| | Bad streams at the end | 1 | 1 |
+
+The offline test sees each step. It also sends a copy 29,999 ms later, which is acknowledged without the decoder, and then another packet, which is handed on. Over the sockets, the acknowledgements were read one by one. The other rows come from the counts at the end, and there too the next packet was handed on. An acknowledgement therefore says nothing about the stream.
+
+### Offline tests (M8d)
+
+They are in [`gnd_zlib_tests.blood`](../gnd_zlib_tests.blood), which CI runs, and with scripted sockets in [`bind-first/zlib_tests.blood`](../bind-first/zlib_tests.blood):
+
+- **Kinds of blocks.** Stored, with fixed codes and with dynamic codes. The type of the first block is read from its bits.
+- **The limit.** One whole packet of 7615, 7616 and 7617 bytes, each from a stream of 37 bytes. The first two are handed on. The third is too large, and is not counted as a bad packet. 7616 bytes that are no packet are counted as one.
+- **The limit acts early.** A stream of a million zeros is refused as too large, with 15,977 bytes allocated for its last part. So the decoder stops, and does not write all of it first.
+- **Streams that are no use.** Raw DEFLATE, gzip, a stream that needs a dictionary, each of the 13 beginnings of the short stream, each byte of the checksum changed, a byte after the stream, two streams, two packets in one stream, nothing in it, and a packet with the flag `01` that is not compressed. After each one the next packet is handed on.
+- **Cuts.** The short stream cut at each of its 12 places, in both orders, and in 13 parts of one byte. So the header and the checksum are cut too.
+- **The rest.** The other flag for each part, before and after the end. Both times, to the millisecond. A compressed packet and an ordinary one between each other. All places taken.
+- **Sending.** The end of the time and a cancelled delivery, which let the stream go. The forms of the table below, a stream of exactly the size of its packet, which is not used, and a packet of 7617 bytes, which is refused although its stream would have 37.
+
+One old test expected a compressed datagram to be dropped, and so did one step of the test hub of the eleventh experiment. Both cases moved to the new tests, where the leaf takes that packet. The 3375 histories of the thirteenth experiment still give 343, 2401, 631 and 0.
+
+**Generated packets.** Bodies of 1 to 7612 bytes, of zeros, a short period, a repeated block or noise, compressed at levels 1 to 9 or not, with a bad checksum in some, in 1 to 16 parts with any cuts, in any order, with copies and with datagrams that have another flag, byte or count. All draws come before the run. The longer run has 20,000 seeds, took three seconds and passed:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gnd_zlib_tests.blood -k 'a packet with or without' --engine native --seeds 0:20000
+```
+
+With the fourth defect below, the `--replay` command that Blood prints fails. The same command passes without the defect.
+
+### Results on the wire (M8d)
+
+The answer is yes, for this computer and this hub. [`bind-first/zlib_hub.py`](../bind-first/zlib_hub.py) compresses and decompresses with Python's zlib, so each end reads what another implementation wrote.
+
+**The leaf sends.** The same packets with and without the word `zlib`. The bytes include the headers of eight bytes, and leave out the acknowledgements, which are eight bytes for each part:
+
+| Packet | | Parts | Flags | Bytes over UDP |
+|---|---|---:|---|---:|
+| 953 bytes, of the thirteenth experiment | Without | 3 | `02` | 977 |
+| | With `zlib` | 1 | `03` | 292 |
+| 3076 bytes, of the decisive pair | Without | 7 | `02` | 3132 |
+| | With `zlib` | 3 | `03` | 1133 |
+| 5 bytes | With `zlib` | 1 | `02` | 13 |
+| 7616 bytes of noise | With `zlib` | 16 | `02` | 7744 |
+
+These packets were made to be easy or hard to compress. They say nothing about the savings with real traffic.
+
+**A second attempt.** The leaf sent the 3076 bytes in three parts, and the hub did not acknowledge the first part 2. That part alone came again, with the same bytes, after 10.000 seconds in one run and 10.001 in the next. The receiver of the hub had handed the packet on after the first three datagrams, and did not do it again when part 2 came back. In all, the leaf sent 4 datagrams with 1617 bytes. During the wait it answered a ping over TCP about once a second, and took a compressed packet from the hub with the same sequence.
+
+**The leaf takes.** The decisive pair, the three sizes around the limit, a stored stream of 7616 bytes in 16 parts for a packet of 7605, 13 streams that are no use, the other flag, and two packets between each other. All went as planned.
+
+**A corpus in both directions.** In 64 runs, each made from its number alone, the leaf opened 510 streams of Python, with any level, window, memory and strategy that Python offers. It sent 64 packets, 40 of them compressed, and Python opened those 40. The hub also checks that a stream which the leaf uses is shorter than its packet, and that Python would save four bytes at most on a packet that the leaf did not compress. No stream needs to have fixed bytes for this: Blood makes 1109 bytes of the packet of 3076, and Python 1110.
+
+### Deliberate defects (M8d)
+
+They were chosen before the code was written, with the place where each should be found. Each was alone in a temporary copy that compiled. The numbers are the tests that failed, and for the test hub its failed scenarios, with eight runs of the corpus:
+
+| Defect | Tests in CI | Scripted tests of the leaf | Test hub |
+|---|---:|---:|---:|
+| Each part is compressed by itself | 1 | 1 | 5 |
+| The count comes from the size before compression | 1 | 1 | 5 |
+| Part 2 lacks the flag `01` | 1 | 1 | 2 |
+| A datagram with the other flag is accepted | 2 | 0 | 1 |
+| The limit is one byte higher | 1 | 0 | 1 |
+| Bytes after the stream are accepted | 1 | 0 | 1 |
+| The last part of a bad stream is not acknowledged | 3 | 1 | 3 |
+| A copy after the end starts the decoder again | 5 | 1 | 4 |
+| Added later: the limit is checked only after everything is decompressed | 2 | 0 | 0 |
+| Added later: the other flag starts the 30 seconds again | 2 | 0 | 0 |
+| Added later: a stream is used only if it is half as long | 1 | 0 | 1 |
+
+The first eight are first results, and each defect was found where the plan said, with the three zeros. The last three came after the review. Older tests in CI find them too, but no test measured directly that the decoder stops early, none had the other flag just before the end of the first 30 seconds, and the hub could not see the third. Two tests and a check in the hub were added for that.
+
+**One error of the tests.** In the first run, 12 of the 64 runs of the corpus failed. The hub joined two pieces of a stream in the wrong order, so the streams were broken and the leaf was right to refuse them. The hub now opens each stream itself before it sends it.
+
+### Memory (M8d)
+
+The first three rows count every allocation, also what is freed at once. They are no peak:
+
+| What | Without zlib | With zlib |
+|---|---:|---:|
+| Allocated when a packet of 7616 bytes starts | 392 | 391,408 for noise, 382,848 for zeros |
+| Allocated when the packet of 3076 bytes starts | 176 | 283,904 |
+| Allocated for the last part of a packet that comes in | 8144 at most | 15,768 at most |
+| Held for a packet that goes out | Its bytes | Its stream, or its bytes if they are shorter. 4096 bytes are reserved for a stream of 37 |
+| Held for a packet that comes in | Its parts | Its parts, still compressed. The consumer's copy of 7616 bytes had 8704 reserved |
+
+The second packet of a process allocates as much as the first. The memory of the process shows a little about the peak: a program that compresses 7616 bytes of noise had 1.9 MB resident before, 2.4 MB after the first time, and still 2.4 MB after 10,000 more times and 10,000 streams opened. So the work is freed. The peak of the leaf itself was not measured.
+
+A temporary test, which is not in the repository, measured the time, 2000 times for each packet, in three rounds that differ by 12 % at most. Without `zlib`, the start is that of the thirteenth experiment:
+
+| Packet | Start without zlib | Start with zlib | Opening the stream |
+|---|---:|---:|---:|
+| 5 bytes | 0.2 µs | 21 µs | 0.5 µs |
+| 953 bytes | 0.2 µs | 41 µs | 2.4 µs |
+| 3076 bytes | 0.3 µs | 196 µs | 36 µs |
+| 7616 bytes, zeros | 0.3 µs | 207 µs | 9.5 µs |
+| 7616 bytes, noise | 0.3 µs | 338 µs | 1.5 µs |
+
+These are times of one computer. The first use of a process was not measured alone.
+
+### Run it (M8d)
+
+```sh
+scripts/udp-zlib.sh
+```
+
+It takes about 25 seconds, 20 of them for the second attempt and the silence after it. A number after the command changes how many runs the corpus has. `scripts/verify.sh` took seven seconds. The code of this experiment is commit `069d743cbc93ace4516a62c494346a7fb4339218`.
+
+### What Blood was like to use for M8d
+
+These hold for version 0.0.26:
+
+- The standard library had what was needed: an exact reader with a limit, separate errors for too much output and a bad checksum, and a writer. No package, no `ffi` and no new capability.
+- The functions that accept bytes after the stream say so. That `inflate_zlib` refuses them is not in its description. The small program showed it.
+- The writer allocates between 380 and 392 KB in all for a packet of 7616 bytes. Another function takes a scratch space that can be used again. One packet for each run does not need it.
+- The lint refuses a handler that hides which error it caught, and led to a better one.
+- No confirmed compiler or library defect was found.
+
+### Limits (M8d)
+
+- At most 7616 bytes, before and after compression, and at most 16 parts.
+- The leaf has one level of compression, the default of the library, and no smallest size for trying.
+- With this leaf, a bad stream costs the whole packet: the sender gets all its acknowledgements and does not learn of it.
+- 30 seconds of memory were tested offline and not on the sockets.
+- No network lost, repeated or reordered anything.
+- The two implementations of zlib are independent. The leaf and the hub are not: they have one author and one reading of the reference. No other client took part, so this is no evidence of interoperability.
+- One computer, Linux x86-64 under WSL2.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -1565,4 +1755,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, compressed datagrams, more than one packet on its way at a time, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.
+What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, more than one packet on its way at a time, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.

@@ -82,7 +82,7 @@ fn check_delivery(bound: Bound, delivery: Delivery, tries: Vec<u64>, unconfirmed
     for i in 0..tries.len() { bytes += tries[i] * (if i == 2 { 9 } else { 484 }) }
     let datagrams: u64 = 0
     for one in tries { datagrams += one }
-    std.test.assert_eq("delivery", got, SendReport { delivery, sequence: [0x12, 0xA7], datagrams, bytes, tries: tries.clone(), unconfirmed: unconfirmed.clone() })
+    std.test.assert_eq("delivery", got, SendReport { delivery, sequence: [0x12, 0xA7], datagrams, bytes, tries: tries.clone(), unconfirmed: unconfirmed.clone(), compressed: false })
 }
 
 /// Each part three times, at 0, 10000 and 20000 ms.

@@ -33,7 +33,7 @@ struct Sendoff { shots: Vec<Shot>, handed: Vec<Vec<u8>>, delivery: Delivery, end
 /// becomes of each attempt. An acknowledgement comes at once, and goes back as bytes.
 fn play_fates(packet: Vec<u8>, fates: Vec<Vec<Fate>>, start: u64) -> Sendoff fails { Unsendable } {
     let o = outbox()
-    begin(mut o, start, packet.clone())?
+    begin(mut o, start, packet.clone(), false)?
     let there = Receiver {}
     let here = Receiver {}
     let run = Sendoff { shots: [], handed: [], delivery: .Nothing, ended: start }
@@ -139,7 +139,7 @@ test "a packet has the parts that its size needs, and never an empty one" {
     for case in [(5u64, 1u64, 5u64), (475, 1, 475), (476, 1, 476), (477, 2, 1), (952, 2, 476), (953, 3, 1), (7140, 15, 476), (7141, 16, 1), (7616, 16, 476)] {
         let packet = packet_of(case.0)
         let o = outbox()
-        begin(mut o, 0, packet.clone())?
+        begin(mut o, 0, packet.clone(), false)?
         let joined: Vec<u8> = []
         let last: u64 = 0
         for number in 1..case.1 + 1 {
@@ -157,7 +157,7 @@ test "a packet has the parts that its size needs, and never an empty one" {
 
 fn check_refused(mut o: Outbox, packet: Vec<u8>, want: Unsendable) needs { std.test.Asserts } {
     let before = o.delivery
-    assert try { begin(mut o, 0, packet.clone())? } is .Err(why) && why == want
+    assert try { begin(mut o, 0, packet.clone(), false)? } is .Err(why) && why == want
     assert o.delivery == before
 }
 
@@ -168,7 +168,7 @@ test "only one whole packet of 7616 bytes at most starts, and one at a time" {
     two.push_bytes(packet_of(5))
     for bad in [two, [], [0x40, 0x02, 0x41, 0x01], [0x00]] { check_refused(mut o, bad, .NotOnePacket) }
     std.test.assert_eq("nothing to do", (next_part(o, 0), sending_deadline(o)), (Option.None, Option.None))
-    begin(mut o, 0, packet_of(5))?
+    begin(mut o, 0, packet_of(5), false)?
     check_refused(mut o, packet_of(5), .Busy)
     // A refusal uses no sequence.
     std.test.assert_eq("sequence", o.sequence, [0x12u8, 0xA7])
@@ -178,7 +178,7 @@ test "no sequence comes twice, and after the last one nothing starts" {
     let o = outbox()
     let seen: Vec<bool> = Vec.filled(65536, false)
     for _ in 0..65536u64 {
-        begin(mut o, 0, packet_of(5))?
+        begin(mut o, 0, packet_of(5), false)?
         let number = o.sequence[0].to_u64() * 256 + o.sequence[1].to_u64()
         assert !seen[number]
         seen[number] = true
@@ -191,7 +191,7 @@ test "no sequence comes twice, and after the last one nothing starts" {
 /// Starts the long packet at 0 ms and sends all its parts, or all but some.
 fn started(parts: Vec<u8>) -> Outbox fails { Unsendable } {
     let o = outbox()
-    begin(mut o, 0, long_packet())?
+    begin(mut o, 0, long_packet(), false)?
     for part in parts { sent(mut o, 0, part, 484) }
     o
 }
@@ -243,7 +243,7 @@ test "an acknowledgement that is left over from the first packet does not count 
     let r = Receiver {}
     hears(mut o, mut r, 5, acked([0x12, 0xA7], 1))
     expire(mut o, 26000)
-    begin(mut o, 26000, long_packet())?
+    begin(mut o, 26000, long_packet(), false)?
     std.test.assert_eq("sequence", o.sequence, [0x12u8, 0xA8])
     for part in [1u8, 2, 3] { sent(mut o, 26000, part, 484) }
     for part in [1u64, 2, 3] { hears(mut o, mut r, 26001, acked([0x12, 0xA7], part)) }
@@ -292,9 +292,9 @@ test "each attempt takes the bytes of one datagram, and the packet is let go at 
     let o = outbox()
     let packet = packet_of(7616)
     let before = std.perf.heap_bytes()
-    begin(mut o, 0, move packet)?
+    begin(mut o, 0, move packet, false)?
     assert std.perf.heap_bytes() - before <= 392
-    std.test.assert_eq("held", (o.frame.len(), o.parts.len(), std.mem.size_of<OutPart>()), (7616u64, 16u64, 24u64))
+    std.test.assert_eq("held", (o.wire.len(), o.parts.len(), std.mem.size_of<OutPart>()), (7616u64, 16u64, 24u64))
     for round in 0..3u64 { for part in 1..17u8 {
         let start = std.perf.heap_bytes()
         let bytes = part_datagram(o, part)
@@ -302,7 +302,7 @@ test "each attempt takes the bytes of one datagram, and the packet is let go at 
         assert bytes.len() == 484 && std.perf.heap_bytes() - start <= 520
     } }
     expire(mut o, 26000)
-    std.test.assert_eq("after", (o.frame.len(), o.frame.cap(), o.datagrams, o.bytes), (0u64, 0u64, 48u64, 23232u64))
+    std.test.assert_eq("after", (o.wire.len(), o.wire.cap(), o.datagrams, o.bytes), (0u64, 0u64, 48u64, 23232u64))
 }
 
 // Generated deliveries: data and acknowledgements that are lost, late, doubled and mixed.
@@ -399,7 +399,7 @@ test "each part goes out until it is acknowledged, whatever is lost, late, doubl
     let want = foretell(trip)
     let count = trip.copies.len()
     let o = outbox()
-    assert try { begin(mut o, trip.start, trip.packet.clone())? } is .Ok(_)
+    assert try { begin(mut o, trip.start, trip.packet.clone(), false)? } is .Ok(_)
     let there = Receiver {}
     let here = Receiver {}
     let flying: Vec<InFlight> = []
