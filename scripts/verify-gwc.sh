@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks the three experimental clients of a web cache. .github/workflows/gwc.yml runs this same
-# script, once for each part.
+# Checks the three experimental clients of a web cache. CI runs the first part, and the second one
+# runs by hand, because the hosted runner lets no user make a network namespace.
 #
 #   scripts/verify-gwc.sh offline     builds the clients and runs their tests without a connection
 #   scripts/verify-gwc.sh [loopback]  does that, and runs the clients against their test servers
