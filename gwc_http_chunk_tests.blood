@@ -1,0 +1,375 @@
+/// Tests of an answer with a chunked body. The helpers and the two fragments are those of
+/// gwc_http_tests.blood. The chunks are written here by hand, and no code of the reader makes them.
+namespace g2ctl.gwc_http
+
+const CHUNKED: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+/// Both fragments and the last chunk, without the empty line that ends the answer.
+fn prefix() -> str { "${CHUNKED}2a\r\n$A\r\n15\r\n$B\r\n0\r\n" }
+
+/// An exchange that has all of the prefix, at 1 ms.
+fn waiting() -> Exchange {
+    let x = asked()
+    receive(mut x, 1, prefix())
+    x
+}
+
+test "the last chunk is not the end of the answer, and the empty line after it is" {
+    let x = waiting()
+    std.test.assert_eq("last chunk", outcome(x), .None)
+    tick(mut x, 4998)
+    std.test.assert_eq("pause", outcome(x), .None)
+    receive(mut x, 4998, "\r")
+    std.test.assert_eq("CR", outcome(x), .None)
+    receive(mut x, 4999, "\n")
+    std.test.assert_eq("CR and LF, and the connection is still open", outcome(x), one(12, 2))
+}
+
+test "without the empty line there is no result, whatever comes instead" {
+    for more in ["", "\r"] {
+        let x = waiting()
+        receive(mut x, 2, more)
+        let .Some(c) = x.chunks else { assert false }
+        std.test.assert_eq("where it is", (c.part, c.count, c.data, c.after_cr), (Part.End, 2u64, 63u64, more == "\r"))
+        peer_closed(mut x, 3)
+        std.test.assert_eq("end", outcome(x), .Some(.ChunksCutShort))
+
+        let x = waiting()
+        receive(mut x, 2, more)
+        tick(mut x, 5000)
+        receive(mut x, 5000, "\r\n")
+        std.test.assert_eq("silence", outcome(x), .Some(.TimedOut))
+
+        let x = waiting()
+        receive(mut x, 2, more)
+        cancel(mut x, 3)
+        receive(mut x, 4, "\r\n")
+        std.test.assert_eq("cancel", outcome(x), .Some(.Cancelled))
+    }
+}
+
+/// The digits of the size of a chunk, in lower case.
+fn hex(size: u64) -> str {
+    let text = ""
+    let rest = size
+    loop {
+        let digit = rest % 16
+        text = "${"0123456789abcdef"[digit..digit + 1]}$text"
+        rest = rest / 16
+        if rest == 0 { return text }
+    }
+}
+
+fn chunk(data: str) -> str { "${hex(data.len())}\r\n$data\r\n" }
+
+/// This body in chunks of this size, and a shorter one for the rest.
+fn in_chunks(body: str, size: u64) -> str {
+    let text = CHUNKED.clone()
+    let at: u64 = 0
+    while at < body.len() {
+        let stop = std.num.min(at + size, body.len())
+        text.push(chunk(body[at..stop]))
+        at = stop
+    }
+    "${text}0\r\n\r\n"
+}
+
+fn best() -> Outcome { one(12, 2) ?? .Broken }
+
+test "all 1954 ways to cut the body into one, two or three chunks give what its length gives" {
+    let body = "$A$B"
+    let want = inspected(body)
+    std.test.assert_eq("with a length", play([whole(body)]), want)
+    std.test.assert_eq("one host", want, best())
+    let ways: u64 = 0
+    for i in 1..=63u64 {
+        for j in i..=63u64 {
+            // i is the end of the first chunk, and j that of the second. At 63 the body is over.
+            if i == j && i != 63 { continue }
+            let text = "$CHUNKED${chunk(body[0..i])}"
+            if j > i { text.push(chunk(body[i..j])) }
+            if j < 63 { text.push(chunk(body[j..63])) }
+            std.test.assert_eq("$i, $j", play(["${text}0\r\n\r\n"]), want)
+            ways += 1
+        }
+    }
+    std.test.assert_eq("ways", ways, 1 + 62 + 1891)
+}
+
+test "the same answer is the same in all pieces, and every shorter one is cut short" {
+    let text = "${prefix()}\r\n"
+    check_answer("whole", text, best())
+    for size in 0..text.len() {
+        std.test.assert_eq("$size", play([text[0..size]]), if size < CHUNKED.len() { .HeadCutShort } else { .ChunksCutShort })
+    }
+}
+
+test "the line end of a chunk does not end a line of the body" {
+    let body = "$A${B[0..20]}"
+    check_answer("no last LF", "$CHUNKED${chunk(A)}${chunk(B[0..20])}0\r\n\r\n", refused(.NoLineEnd, 3) ?? .Broken)
+    std.test.assert_eq("with a length", play([whole(body)]), refused(.NoLineEnd, 3) ?? .Broken)
+    // Two halves of one line are one line.
+    check_answer("a cut line", "$CHUNKED${chunk("i|po")}${chunk("ng|lab|gnutella2\nh|192.0.2.10:63")}${chunk("46|90\n")}0\r\n\r\n", one(90, 1) ?? .Broken)
+    check_answer("no data", "${CHUNKED}0\r\n\r\n", refused(.Empty, 0) ?? .Broken)
+}
+
+test "sizes and the header field can be written in every form that the profile has" {
+    let body = filler(0x1ab)
+    for digits in ["1ab", "1AB", "1aB", "01ab", "${"0".repeat(123)}1Ab"] {
+        for last in ["0", "000", "0".repeat(126)] {
+            check_answer("$digits, $last", "$CHUNKED$digits\r\n$body\r\n$last\r\n\r\n", answer_of(body))
+        }
+    }
+    for field in ["transfer-encoding: chunked", "TRANSFER-ENCODING:CHUNKED", "Transfer-Encoding: \tChunKed \t"] {
+        check_answer(field, "HTTP/1.1 200 OK\r\nServer: lab\r\n$field\r\nX: y\r\n\r\n${chunk(A)}${chunk(B)}0\r\n\r\n", best())
+    }
+}
+
+test "an answer outside the profile is refused, each for its own reason" {
+    let ok = "HTTP/1.1 200 OK\r\n"
+    let te = "Transfer-Encoding: chunked\r\n"
+    let heads: Vec<(str, Fault)> = [
+        ("$ok${te}Content-Length: 63\r\n", .LengthAndChunks), ("${ok}Content-Length: 63\r\n$te", .LengthAndChunks), ("$ok${te}Content-Length: 65537\r\n", .LengthAndChunks), ("$ok${te}Content-Length: x\r\n", .BadLength),
+        ("$ok$te$te", .TransferCoding), ("${ok}Transfer-Encoding: chunked, chunked\r\n", .TransferCoding), ("${ok}Transfer-Encoding: gzip, chunked\r\n", .TransferCoding), ("${ok}Transfer-Encoding: gzip\r\n$te", .TransferCoding),
+        ("$ok${te}Transfer-Encoding: gzip\r\n", .TransferCoding), ("${ok}Transfer-Encoding:\r\n", .TransferCoding), ("${ok}Transfer-Encoding: chunked;q=1\r\n", .TransferCoding), ("${ok}Transfer-Encoding: identity\r\n", .TransferCoding), ("${ok}Transfer-Encoding: \"chunked\"\r\n", .TransferCoding),
+        ("$ok${te}Content-Encoding: gzip\r\n", .ContentCoding), ("HTTP/1.0 200 OK\r\n$te", .Version), ("HTTP/1.1 103 Early Hints\r\n$te", .Interim), ("${ok}TE: chunked\r\n", .NoLength),
+    ]
+    for row in heads { check_answer(row.0, "${row.0}\r\n${chunk(A)}${chunk(B)}0\r\n\r\n", fault(row.1)) }
+    let first = chunk(A)
+    let bodies: Vec<(str, Fault)> = [
+        // In a line with a size.
+        ("\r\n", .BadChunk), ("g\r\n", .BadChunk), ("G\r\n", .BadChunk), ("`\r\n", .BadChunk), ("@\r\n", .BadChunk), ("/\r\n", .BadChunk), (":\r\n", .BadChunk), (" 2a\r\n", .BadChunk), ("-1\r\n", .BadChunk), ("+1\r\n", .BadChunk), ("0x2a\r\n", .BadChunk), ("2a\n$A", .BadChunk), ("2a\r$A", .BadChunk), ("2a\r\r\n", .BadChunk), ("2a\0\r\n", .BadChunk), ("2a,\r\n", .BadChunk), ("\u{661}\r\n", .BadChunk),
+        ("2a;a=b\r\n$A\r\n", .ChunkExtension), ("2a;\r\n", .ChunkExtension), ("2a \r\n", .ChunkExtension), ("2a\t;a\r\n", .ChunkExtension), ("0;a=\"b\"\r\n\r\n", .ChunkExtension), (";a\r\n", .BadChunk),
+        // After the data: one byte too many, one too few, and no CRLF.
+        ("29\r\n$A\r\n0\r\n\r\n", .BadChunk), ("2b\r\n$A\r\n0\r\n\r\n", .BadChunk), ("2a\r\n${A}0\r\n\r\n", .BadChunk), ("2a\r\n$A\n0\r\n\r\n", .BadChunk), ("2a\r\n$A\r0\r\n\r\n", .BadChunk), ("2a\r\n$A\r\n\r\n0\r\n\r\n", .BadChunk),
+        // After the last chunk.
+        ("0\r\nX-Sum: 1\r\n\r\n", .Trailer), ("0\r\nContent-Length: 42\r\n\r\n", .Trailer), ("0\r\n0\r\n\r\n", .Trailer), ("0\r\n\n", .BadChunk), ("0\r\n\rX", .BadChunk), ("0\r\n X\r\n", .BadChunk), ("0\r\n:\r\n", .BadChunk),
+    ]
+    for row in bodies {
+        check_answer(row.0, "$CHUNKED${row.0}", fault(row.1))
+        check_answer("second, ${row.0}", "$CHUNKED$first${row.0}", fault(row.1))
+    }
+}
+
+/// A valid body of this size, with one host line in none of its lines.
+fn filler(size: u64) -> str {
+    let body = "i|pong|lab|gnutella2\n"
+    while body.len() < size {
+        let rest = size - body.len()
+        // No line is shorter than four bytes.
+        let take = if rest <= 1024 { rest } else if rest < 1028 { 1020 } else { 1024 }
+        body.push("x|${"a".repeat(take - 3)}\n")
+    }
+    body
+}
+
+fn answer_of(body: str) -> Outcome needs { std.test.Asserts } {
+    let want = inspected(body)
+    assert want is .Answer { .. }
+    want
+}
+
+/// Each byte of the body in a chunk of its own, with this many digits in each size.
+fn in_bytes(body: str, digits: u64) -> str {
+    let text = CHUNKED.clone()
+    let size = "${"0".repeat(digits - 1)}1\r\n"
+    for i in 0..body.len() { text.push("$size${body[i..i + 1]}\r\n") }
+    text
+}
+
+test "the limits of a chunked body, one less, exact and one more" {
+    for digits in [125u64, 126, 127] {
+        let line = "${"0".repeat(digits - 2)}2a\r\n"
+        std.test.assert_eq("line", line.len(), digits + 2)
+        check_answer("a line of ${line.len()}", "$CHUNKED$line$A\r\n0\r\n\r\n", if digits <= 126 { one(90, 1) ?? .Broken } else { fault(.SizeLineTooLong) })
+        check_answer("a last line of ${line.len()}", "$CHUNKED${chunk(A)}${"0".repeat(digits)}\r\n\r\n", if digits <= 126 { one(90, 1) ?? .Broken } else { fault(.SizeLineTooLong) })
+    }
+    for count in [4095u64, 4096, 4097] {
+        let body = filler(count)
+        std.test.assert_eq("$count chunks", play(["${in_bytes(body, 1)}0\r\n\r\n"]), if count <= 4096 { answer_of(body) } else { fault(.TooManyChunks) })
+    }
+    // 252 chunks with 130 bytes of framing each, the last one with these zeros, and the empty line.
+    for zeros in [3u64, 4, 5] {
+        let body = filler(252)
+        let text = "${in_bytes(body, 126)}${"0".repeat(zeros)}\r\n\r\n"
+        std.test.assert_eq("framing", text.len() - CHUNKED.len() - 252, 32764 + zeros)
+        std.test.assert_eq("$zeros zeros", play([text]), if zeros <= 4 { answer_of(body) } else { fault(.TooMuchFraming) })
+    }
+    // Every chunk is small enough alone. Only the sum is not.
+    for size in [65535u64, 65536, 65537] {
+        for step in [1000u64, 32768, 65536] {
+            let body = filler(size)
+            std.test.assert_eq("$size in $step", play([in_chunks(body, step)]), if size <= 65536 { answer_of(body) } else { fault(.BodyTooLong) })
+        }
+    }
+}
+
+test "a size is refused at the digit that makes it too big, before any data" {
+    // 0x10000 is the limit itself.
+    let sizes: [(str, u64)] = [("10001", 5), ("fffff", 5), ("10000000000000000", 6), ("1${"0".repeat(120)}", 6), ("F".repeat(126), 5), ("000${"9".repeat(40)}", 8)]
+    for (digits, at) in sizes {
+        let x = asked()
+        receive(mut x, 1, "$CHUNKED${digits[0..at - 1]}")
+        std.test.assert_eq("$digits, before", outcome(x), .None)
+        receive(mut x, 1, digits[at - 1..at])
+        std.test.assert_eq("$digits, digit $at", outcome(x), .Some(fault(.BodyTooLong)))
+    }
+    // 42 bytes came already, and 65,494 are left, which is 0xffd6.
+    let x = asked()
+    receive(mut x, 1, "$CHUNKED${chunk(A)}ffd6")
+    std.test.assert_eq("all that is left", outcome(x), .None)
+    let x = asked()
+    receive(mut x, 1, "$CHUNKED${chunk(A)}ffd7")
+    std.test.assert_eq("one more", outcome(x), .Some(fault(.BodyTooLong)))
+}
+
+test "of two limits the one whose byte comes first gives the reason, and for one byte their order is fixed" {
+    let many = in_bytes(filler(4096), 1)
+    std.test.assert_eq("a chunk too many that is also too big", play(["${many}10000\r\n"]), fault(.BodyTooLong))
+    std.test.assert_eq("a chunk too many with an extension", play(["${many}1;a\r\n"]), fault(.ChunkExtension))
+    // The byte 129 of this line is also byte 32,769 of the framing.
+    let full = "${in_bytes(filler(251), 126)}000001\r\na\r\n"
+    std.test.assert_eq("framing so far", full.len() - CHUNKED.len() - 252, 32640)
+    std.test.assert_eq("line and framing", play(["$full${"0".repeat(129)}\r\n\r\n"]), fault(.TooMuchFraming))
+    std.test.assert_eq("one byte earlier", play([full, "0".repeat(128)]), .ChunksCutShort)
+    // 0xffd6 bytes are left. The byte 129 of the line makes the size too big, or is no digit.
+    let line = "$CHUNKED${chunk(A)}${"0".repeat(124)}ffd6"
+    std.test.assert_eq("line and data", play(["${line}0\r\n"]), fault(.SizeLineTooLong))
+    std.test.assert_eq("line and form", play(["${line}g\r\n"]), fault(.SizeLineTooLong))
+}
+
+test "a problem of the reader is told only when the chunks are whole" {
+    let bad = chunk("h|x\n$A")
+    check_answer("whole", "$CHUNKED${bad}0\r\n\r\n", refused(.BadAddress, 1) ?? .Broken)
+    check_answer("no end", "$CHUNKED${bad}0\r\n", .ChunksCutShort)
+    check_answer("a bad size after it", "$CHUNKED${bad}x\r\n", fault(.BadChunk))
+    check_answer("a trailer after it", "$CHUNKED${bad}0\r\nX: y\r\n\r\n", fault(.Trailer))
+    check_answer("too much after it", "$CHUNKED${bad}10000\r\n", fault(.BodyTooLong))
+}
+
+test "bytes after the empty line change nothing, and nothing is waited for" {
+    let text = "${prefix()}\r\n"
+    for more in ["x", "\r\n", B, "0\r\n\r\n", whole("ERROR\n"), text.clone()] { check_answer(more, "$text$more", best()) }
+    let x = waiting()
+    receive(mut x, 2, "\r\n$B")
+    receive(mut x, 3, "5\r\n")
+    cancel(mut x, 4)
+    std.test.assert_eq("outcome", outcome(x), .Some(best()))
+}
+
+test "no chunk moves the deadline" {
+    for last in [4999u64, 5000] {
+        let x = asked()
+        let now: u64 = 0
+        for byte in std.bytes.of_str("$A$B") {
+            receive(mut x, now, if now == 0 { "${CHUNKED}1\r\n" } else { "1\r\n" })
+            receive(mut x, now, [byte])
+            receive(mut x, now, "\r\n")
+            now += 75
+        }
+        receive(mut x, last, "0\r\n\r\n")
+        std.test.assert_eq("$last", outcome(x), .Some(if last < 5000 { best() } else { .TimedOut }))
+    }
+}
+
+/// What an exchange allocates from its first byte to its end, as a sum and not a peak.
+fn allocated(text: str) -> u64 {
+    let x = asked()
+    let before = std.perf.heap_bytes()
+    receive(mut x, 1, text)
+    std.perf.heap_bytes() - before
+}
+
+test "chunks and their sizes allocate nothing" {
+    let body = "$A$B"
+    let few = allocated(in_chunks(body, 63))
+    std.test.assert_msg(few > 0 && few <= 700, "$few")
+    for size in [1u64, 2, 21, 42] { std.test.assert_eq("chunks of $size", allocated(in_chunks(body, size)), few) }
+    let long = filler(4096)
+    std.test.assert_eq("4096 chunks and one", allocated(in_chunks(long, 1)), allocated(in_chunks(long, 4096)))
+    std.test.assert_eq("a size without data", allocated("${CHUNKED}ffff\r\n"), allocated("${CHUNKED}1\r\n"))
+}
+
+// Generated answers. All is drawn before anything is played.
+
+const CODINGS: [str; 4] = ["Transfer-Encoding: chunked", "transfer-encoding:CHUNKED", "TRANSFER-ENCODING: \tChunked ", "Transfer-encoding:  chunkeD\t"]
+
+/// A size with digits in either case and zeros before it.
+fn draw_size(mut t: std.Tape, size: u64) -> str {
+    let text = "0".repeat(if t.pick(3) == 0 { t.pick(6) } else { 0 })
+    let small = hex(size)
+    for i in 0..small.len() {
+        let at = std.bytes.find_byte("0123456789abcdef", 0, 16, std.bytes.of_str(small)[i])
+        text.push("${(if t.bool() { "0123456789ABCDEF" } else { "0123456789abcdef" })[at..at + 1]}")
+    }
+    text
+}
+
+fn draw_chunked(mut t: std.Tape) -> Plan {
+    let body = draw_body(mut t)
+    let want = inspected(body)
+    let settles: u64 = 0
+    // 0 to 3 a whole answer, 4 a length beside the chunks, 5 and 6 damage, 7 cut short.
+    let kind = t.pick(8)
+    let fields: Vec<str> = []
+    for _ in 0..t.pick(4) { fields.push(PLAIN[t.pick(4)].clone()) }
+    let coding_at = t.pick(fields.len() + 1)
+    let _ = try fields.insert(coding_at, CODINGS[t.pick(4)].clone())
+    let length_at = if t.bool() { coding_at } else { coding_at + 1 }
+    if kind == 4 { let _ = try fields.insert(length_at, "Content-Length: ${body.len()}") }
+    let text = "HTTP/1.1 200 OK\r\n"
+    for i in 0..fields.len() {
+        text.push("${fields[i]}\r\n")
+        // The second of the two fields settles it.
+        if kind == 4 && i == coding_at + 1 {
+            want = fault(.LengthAndChunks)
+            settles = text.len()
+        }
+    }
+    text.push("\r\n")
+    let head_size = text.len()
+    let sizes: Vec<u64> = []
+    let left = body.len()
+    while left > 0 {
+        let size = std.num.min(left, 1 + t.pick(if t.bool() { 3 } else { 60 }))
+        sizes.push(size)
+        left -= size
+    }
+    sizes.push(0)
+    let damage_at = if kind == 5 || kind == 6 { t.pick(sizes.len()) } else { sizes.len() }
+    let at: u64 = 0
+    for i in 0..sizes.len() {
+        let size = draw_size(mut t, sizes[i])
+        let data = body[at..at + sizes[i]]
+        at += sizes[i]
+        if i != damage_at {
+            text.push("$size\r\n$data\r\n")
+            // The last chunk has no data, so its line and the empty line are all of it.
+            continue
+        }
+        // The damage ends with the byte that settles it, and the rest follows.
+        let damage: [(str, Fault)] = [
+            ("$size;", .ChunkExtension), ("$size ", .ChunkExtension), ("g", .BadChunk), ("\r", .BadChunk), ("$size\n", .BadChunk), ("$size\rx", .BadChunk), ("10001", .BodyTooLong), ("${"0".repeat(129)}", .SizeLineTooLong),
+            ("$size\r\n${data}x", if sizes[i] == 0 { .Trailer } else { .BadChunk }), ("$size\r\n$data\n", .BadChunk), ("$size\r\n$data\rx", .BadChunk),
+        ]
+        let (bytes, reason) = damage[t.pick(11)]
+        text.push(bytes)
+        want = fault(reason)
+        settles = text.len()
+        text.push("\r\n")
+    }
+    if settles == 0 { settles = text.len() }
+    if kind == 7 {
+        let size = t.pick(text.len())
+        want = if size < head_size { .HeadCutShort } else { .ChunksCutShort }
+        text = "${text[0..size]}"
+        settles = size + 1
+    } else if t.bool() {
+        text.push(B)
+    }
+    plan_of(mut t, text, move want, settles)
+}
+
+test "a generated answer in chunks ends as it was made to, whatever the pieces and the times" (seed: u64, mut t: std.Tape) {
+    check_plan(draw_chunked(mut t))
+}

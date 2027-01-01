@@ -11,11 +11,13 @@ test "only a whole answer goes to standard output, and each other outcome has it
     let refused = report(.Refused { problem: g2ctl.gwc.Problem { reason: .NoLineEnd, line: 2 } })
     std.test.assert_eq("refused", (refused.text, refused.is_error, refused.exit_code), ("g2ctl: invalid GWC answer: line 2 has no line end, so it may be cut short\n", true, 2u8))
     let others: Vec<(g2ctl.gwc_http.Outcome, str)> = [
-        (.Status { code: 429 }, "status 429"), (.HeadCutShort, "end of the head"), (.CutShort { missing: 21 }, "missing from its body: 21"), (.TimedOut, "within 5000 ms"),
+        (.Status { code: 429 }, "status 429"), (.HeadCutShort, "end of the head"), (.CutShort { missing: 21 }, "missing from its body: 21"), (.ChunksCutShort, "end of its chunks"), (.TimedOut, "within 5000 ms"),
         (.Cancelled, "stopped"), (.NotConnected, "cannot connect"), (.Broken, "connection failed"),
         (.Framing { fault: .EarlyAnswer }, "before the whole request"), (.Framing { fault: .NotHttp }, "not a status line"), (.Framing { fault: .BadLine }, "a header line"),
         (.Framing { fault: .BadLength }, "not one decimal number"), (.Framing { fault: .TwoLengths }, "more than one Content-Length"), (.Framing { fault: .Version }, "not HTTP/1.1"),
-        (.Framing { fault: .Interim }, "interim"), (.Framing { fault: .NoLength }, "has no Content-Length"), (.Framing { fault: .TransferCoding }, "Transfer-Encoding"),
+        (.Framing { fault: .Interim }, "interim"), (.Framing { fault: .NoLength }, "neither a Content-Length nor chunks"), (.Framing { fault: .TransferCoding }, "other than chunked alone"),
+        (.Framing { fault: .LengthAndChunks }, "both a Content-Length and"), (.Framing { fault: .BadChunk }, "not in the right form"), (.Framing { fault: .ChunkExtension }, "an extension"), (.Framing { fault: .Trailer }, "after its last chunk"),
+        (.Framing { fault: .SizeLineTooLong }, "longer than 128"), (.Framing { fault: .TooManyChunks }, "more than 4096"), (.Framing { fault: .TooMuchFraming }, "longer than 32768"),
         (.Framing { fault: .ContentCoding }, "content coding"), (.Framing { fault: .HeadTooLong }, "longer than 8192"), (.Framing { fault: .TooManyFields }, "more than 64 header"),
         (.Framing { fault: .BodyTooLong }, "more than 65536 bytes"),
     ]

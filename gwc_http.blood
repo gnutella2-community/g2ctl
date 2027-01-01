@@ -12,13 +12,21 @@ pub const DEADLINE_MS: u64 = 5000
 pub const MAX_HEAD_BYTES: u64 = 8192
 /// The most header fields.
 pub const MAX_FIELDS: u64 = 64
+/// The longest line with the size of a chunk, with its CRLF.
+pub const MAX_SIZE_LINE_BYTES: u64 = 128
+/// The most chunks with data.
+pub const MAX_CHUNKS: u64 = 4096
+/// The most bytes of a chunked body that are not data: the lines with a size, the CRLF after
+/// each chunk, and the empty line at the end.
+pub const MAX_FRAMING_BYTES: u64 = 32768
 
 const TAB: u8 = 9
 const LF: u8 = 10
 const CR: u8 = 13
 const SPACE: u8 = 32
+const SEMICOLON: u8 = 59
 
-/// Why the head of the answer is not one that this experiment reads.
+/// Why the form of the answer is not one that this experiment reads.
 @derive(Copy, Eq, Show) pub enum Fault {
     /// Bytes came before the whole request went out.
     EarlyAnswer,
@@ -29,13 +37,24 @@ const SPACE: u8 = 32
     TooManyFields,
     /// An interim answer, with a status from 100 to 199.
     Interim,
-    /// Without a length the end of the connection would be the end of the body.
+    /// Without a length or chunks the end of the connection would be the end of the body.
     NoLength,
     BadLength,
     TwoLengths,
     BodyTooLong,
+    /// Any Transfer-Encoding but `chunked` alone and once.
     TransferCoding,
+    /// Both a Content-Length and chunks say where the body ends.
+    LengthAndChunks,
     ContentCoding,
+    /// The size of a chunk or a line end is not where it has to be.
+    BadChunk,
+    /// HTTP allows extensions and trailer fields. This experiment does not read them.
+    ChunkExtension,
+    Trailer,
+    SizeLineTooLong,
+    TooManyChunks,
+    TooMuchFraming,
 }
 
 /// How the exchange ended.
@@ -48,11 +67,38 @@ const SPACE: u8 = 32
     HeadCutShort,
     /// The connection ended so many bytes before the end of the body.
     CutShort { missing: u64 },
+    /// The connection ended before the empty line at the end of a chunked body.
+    ChunksCutShort,
     TimedOut,
     Cancelled,
     NotConnected,
     /// The connection failed after it was open.
     Broken,
+}
+
+/// What the next byte of a chunked body belongs to.
+@derive(Copy, Eq, Show) enum Part {
+    /// The line with the size of a chunk.
+    Size,
+    Data,
+    /// The CRLF after the data of a chunk.
+    DataEnd,
+    /// The part after the last chunk, which has to be an empty line.
+    End,
+}
+
+/// Where a chunked body is. It holds no byte of it.
+@derive(Copy) struct Chunks {
+    part: Part = .Size,
+    after_cr: bool = false,
+    /// The bytes of this line with a size so far.
+    line: u64 = 0,
+    /// The size in this line so far, and then how much of the data is missing.
+    left: u64 = 0,
+    /// The chunks with data, their sizes in all, and all other bytes.
+    count: u64 = 0,
+    data: u64 = 0,
+    framing: u64 = 0,
 }
 
 pub struct Exchange {
@@ -65,8 +111,11 @@ pub struct Exchange {
     has_status: bool = false,
     fields: u64 = 0,
     length: Option<u64> = .None,
-    /// How much of the body is missing. None while the head comes in.
+    is_chunked: bool = false,
+    /// How much of a body with a length is missing. None while the head comes in.
     left: Option<u64> = .None,
+    /// None while the head comes in, and for a body with a length.
+    chunks: Option<Chunks> = .None,
     reader: g2ctl.gwc.Reader = g2ctl.gwc.Reader {},
     outcome: Option<Outcome> = .None,
 }
@@ -89,32 +138,112 @@ priv fn wrote(mut x: Exchange, now: u64, count: u64) {
     if !is_over(mut x, now) { x.sent += count }
 }
 
-/// Takes the next bytes of the answer. Those after the declared length are not looked at.
+/// Takes the next bytes of the answer. Those after the end of the body are not looked at.
 priv fn receive(mut x: Exchange, now: u64, bytes: [u8]) {
     if bytes.len() == 0 || is_over(mut x, now) { return }
     if x.sent < x.request.len() { return end(mut x, .Framing { fault: .EarlyAnswer }) }
     let at: u64 = 0
-    while at < bytes.len() && x.left.is_none() {
+    while at < bytes.len() && x.left.is_none() && x.chunks.is_none() {
         take_head_byte(mut x, bytes[at]) catch { outcome => return end(mut x, outcome) }
         at += 1
+    }
+    if x.chunks is .Some(so_far) {
+        let chunks = so_far
+        let is_whole = take_chunks(mut x.reader, mut chunks, bytes[at..bytes.len()]) catch { fault => return end(mut x, .Framing { fault }) }
+        x.chunks = .Some(chunks)
+        if is_whole { finish_body(mut x) }
+        return
     }
     let .Some(left) = x.left else { return }
     let count = std.num.min(left, bytes.len() - at)
     // A problem in the body is final for the reader, and is told when the body is whole.
     let _ = g2ctl.gwc.feed(mut x.reader, bytes[at..at + count])
     x.left = .Some(left - count)
-    if left == count {
-        let reader = std.mem.replace(mut x.reader, g2ctl.gwc.Reader {})
-        end(mut x, match try g2ctl.gwc.finish(move reader) {
-            .Ok(answer) => .Answer { answer },
-            .Err(problem) => .Refused { problem },
-        })
+    if left == count { finish_body(mut x) }
+}
+
+/// The body is whole, and the reader says what it is.
+priv fn finish_body(mut x: Exchange) {
+    let reader = std.mem.replace(mut x.reader, g2ctl.gwc.Reader {})
+    end(mut x, match try g2ctl.gwc.finish(move reader) {
+        .Ok(answer) => .Answer { answer },
+        .Err(problem) => .Refused { problem },
+    })
+}
+
+/// Takes the next bytes of a chunked body, gives its data to the reader, and returns whether the
+/// body is whole. Then it has not looked at the bytes after it.
+priv fn take_chunks(mut reader: g2ctl.gwc.Reader, mut c: Chunks, bytes: [u8]) -> bool fails { Fault } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if c.part == .Data {
+            let count = std.num.min(c.left, bytes.len() - at)
+            let _ = g2ctl.gwc.feed(mut reader, bytes[at..at + count])
+            c.left -= count
+            if c.left == 0 { c.part = .DataEnd }
+            at += count
+        } else {
+            if take_framing_byte(mut c, bytes[at])? { return true }
+            at += 1
+        }
     }
+    false
+}
+
+/// Takes a byte that is not data, and returns whether it is the last one of the body. When one
+/// byte is over several limits, the first check here gives the reason.
+priv fn take_framing_byte(mut c: Chunks, byte: u8) -> bool fails { Fault } {
+    if c.framing == MAX_FRAMING_BYTES { fail .TooMuchFraming }
+    c.framing += 1
+    if c.part == .Size {
+        if c.line == MAX_SIZE_LINE_BYTES { fail .SizeLineTooLong }
+        c.line += 1
+    }
+    if c.after_cr {
+        if byte != LF { fail .BadChunk }
+        c.after_cr = false
+        return end_framing_line(mut c)?
+    }
+    // A line with a size has a digit before its end, and the other lines are empty.
+    if byte == CR && (c.part != .Size || c.line > 1) {
+        c.after_cr = true
+        return false
+    }
+    if c.part == .End && is_name_byte(byte) { fail .Trailer }
+    if c.part != .Size { fail .BadChunk }
+    if c.line > 1 && (byte == SEMICOLON || is_blank(byte)) { fail .ChunkExtension }
+    // `left` is never over the limit of a body, so this cannot overflow.
+    c.left = c.left * 16 + (hex_digit(byte) ?? fail .BadChunk)
+    if c.left > g2ctl.gwc.MAX_BODY_BYTES - c.data { fail .BodyTooLong }
+    false
+}
+
+priv fn end_framing_line(mut c: Chunks) -> bool fails { Fault } {
+    if c.part == .End { return true }
+    if c.part == .DataEnd {
+        c.part = .Size
+    } else if c.left == 0 {
+        c.part = .End
+    } else {
+        if c.count == MAX_CHUNKS { fail .TooManyChunks }
+        c.count += 1
+        c.data += c.left
+        c.part = .Data
+    }
+    c.line = 0
+    false
+}
+
+priv fn hex_digit(byte: u8) -> Option<u64> {
+    if is_digit(byte) { return .Some((byte - 48).to_u64()) }
+    let letter = byte | 32
+    if letter >= 97 && letter <= 102 { .Some((letter - 87).to_u64()) } else { .None }
 }
 
 /// The other end sends nothing more.
 priv fn peer_closed(mut x: Exchange, now: u64) {
-    if !is_over(mut x, now) { end(mut x, if x.left is .Some(missing) { .CutShort { missing } } else { .HeadCutShort }) }
+    if is_over(mut x, now) { return }
+    end(mut x, if x.left is .Some(missing) { .CutShort { missing } } else if x.chunks.is_some() { .ChunksCutShort } else { .HeadCutShort })
 }
 
 /// The connection did not open.
@@ -167,6 +296,10 @@ priv fn read_line(mut x: Exchange, line: [u8]) fails { Outcome } {
         return read_status(line)?
     }
     if line.len() == 0 {
+        if x.is_chunked {
+            x.chunks = .Some(Chunks {})
+            return
+        }
         if x.length.is_none() { fail .Framing { fault: .NoLength } }
         x.left = x.length
         return
@@ -202,11 +335,16 @@ priv fn read_field(mut x: Exchange, line: [u8]) fails { Fault } {
     while start < stop && is_blank(line[stop - 1]) { stop -= 1 }
     let name = line[0..colon]
     let value = line[start..stop]
-    if is_word(name, "Transfer-Encoding") { fail .TransferCoding }
+    if is_word(name, "Transfer-Encoding") {
+        if x.is_chunked || !is_word(value, "chunked") { fail .TransferCoding }
+        if x.length.is_some() { fail .LengthAndChunks }
+        x.is_chunked = true
+    }
     if is_word(name, "Content-Encoding") && !is_word(value, "identity") { fail .ContentCoding }
     if is_word(name, "Content-Length") {
         let length = read_length(value)?
         if x.length.is_some() { fail .TwoLengths }
+        if x.is_chunked { fail .LengthAndChunks }
         if length > g2ctl.gwc.MAX_BODY_BYTES { fail .BodyTooLong }
         x.length = .Some(length)
     }

@@ -16,6 +16,8 @@ A run can end in two other ways than a pass: `Failure`, the client did not do wh
 """
 
 import concurrent.futures
+import http.client
+import io
 import os
 import pathlib
 import random
@@ -49,6 +51,9 @@ EDGE_NONE = b"i|pong|gwc-edge 0.8.3|gnutella2\nu|http://cache.example.net/|0\n"
 NONE = b"network=gnutella2 hosts=0 duplicates=0 candidates=0 caches=1 other=0\n"
 
 
+CHUNKED = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
 class Failure(Exception):
     pass
 
@@ -68,6 +73,15 @@ def head(length, status=b"200 OK", more=b""):
 
 def whole(body):
     return head(len(body)) + body
+
+
+def chunks(*parts):
+    """An answer with these chunks, up to the line of the last chunk. The empty line is missing."""
+    return CHUNKED + b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in parts) + b"0\r\n"
+
+
+def divided(body, size):
+    return [body[at:at + size] for at in range(0, len(body), size)]
 
 
 def check_request(data, port):
@@ -106,12 +120,25 @@ def self_test():
         except Failure:
             continue
         raise SystemExit(f"self-test: this request was taken: {data!r}")
+    # The chunks of this server have to be right for a reader that neither side here wrote.
+    for size in (1, 15, 16, 17, 42, 63, 255, 4096):
+        for body in (A + B, EDGE_HOSTS * 9):
+            text = io.BytesIO(chunks(*divided(body, size)) + b"\r\n")
+            answer = http.client.HTTPResponse(type("Wire", (), {"makefile": lambda _, mode, text=text: text})())
+            answer.begin()
+            if not answer.chunked or answer.read() != body:
+                raise SystemExit(f"self-test: chunks of {size} bytes are wrong")
 
 
-def tcp_rows():
-    """The IPv4 TCP sockets of this network namespace: {(local, remote): (sent, received, inode)}."""
-    rows = {}
+def tcp_rows(port):
+    """The IPv4 TCP sockets here with this port at either end: {(local, remote): (sent, received, inode)}.
+
+    The table also has the closed connections of the last minute, and there can be a thousand.
+    Only the lines with the port are read, or one byte at a time takes longer than the deadline."""
+    rows, end = {}, ":%04X " % port
     for line in pathlib.Path("/proc/self/net/tcp").read_text().splitlines()[1:]:
+        if end not in line:
+            continue
         part = line.split()
         local, remote = (
             (socket.inet_ntoa(struct.pack("=I", int(address, 16))), int(port, 16))
@@ -172,7 +199,7 @@ class Run:
         here, seen = (HERE, self.port), 0
         # The two rows are not read at one moment, so they have to say it twice in a row.
         while seen < 2:
-            rows = tcp_rows()
+            rows = tcp_rows(self.port)
             ours, theirs = rows.get((here, self.peer)), rows.get((self.peer, here))
             done = theirs is None or theirs[2] == "0" or (ours and ours[0] == 0 and theirs[1] == 0)
             seen = seen + 1 if done else 0
@@ -270,22 +297,22 @@ class Lab:
 
     # The scenarios.
 
-    def pause(self):
+    def pause(self, before, after):
         def act(run):
-            run.send(head(63) + A)
+            run.send(before)
             run.check_quiet()
             time.sleep(1)
             run.check_quiet()
-            run.send(B)
+            run.send(after)
             self.closes.append(run.closed_by_client())
 
         expect("gwc inspect", self.inspect(A + B), (0, BOTH, b""))
         self.play(act, (0, BOTH, b""))
 
-    def timeout(self, drip):
+    def timeout(self, start, drip=b""):
         def act(run):
-            run.send(head(63) + A if not drip else b"HTTP/1.1 200 OK\r\n")
-            rest = iter(b"Content-Length: 63\r\n\r\n" + A + B)
+            run.send(start)
+            rest = iter(drip)
             while drip and run.process.poll() is None:
                 try:
                     run.send(bytes([next(rest)]))
@@ -324,14 +351,16 @@ class Lab:
         finally:
             run.close()
 
-    def cuts(self, first, step):
-        text = whole(A + B)
+    def cuts(self, text, first, step):
         for cut in range(first, len(text), step):
             self.answer(text[:cut], text[cut:], body=A + B)
 
-    def mixed(self):
+    def mixed(self, by_chunks):
         for seed in range(self.repeats):
             draw, text, pieces = random.Random(seed), whole(EDGE_HOSTS), []
+            if by_chunks:
+                ends = sorted({draw.randrange(1, len(EDGE_HOSTS)) for _ in range(12)} | {len(EDGE_HOSTS)})
+                text = chunks(*(EDGE_HOSTS[start:end] for start, end in zip([0, *ends], ends))) + b"\r\n"
             while text:
                 size = draw.randint(1, 60)
                 pieces.append(text[:size])
@@ -366,20 +395,25 @@ def scenarios(lab):
     assert len(long_body) == 65536
     short = b"incomplete HTTP answer: bytes missing from its body: %d"
     outside = b"outside this experiment: "
+    two_ends = b"invalid HTTP answer: it has both a Content-Length and a Transfer-Encoding"
     ok, size = b"HTTP/1.1 200 OK\r\n", b"Content-Length: 42\r\n"
     no_line_end = 2, b"", b"g2ctl: invalid GWC answer: line 2 has no line end, so it may be cut short\n"
+    no_end = b"incomplete HTTP answer: the connection ended before the end of its chunks"
+    stopped = b"stopped before the end of the answer"
+    both = chunks(A, B)
+    drip = b"Content-Length: 63\r\n\r\n" + A + B
     cuts = 8
     return [
         ("42 declared, 42 sent, connection open", lambda: lab.answer(head(42) + A, body=A, want=(0, ONE, b""))),
-        ("63 declared, a pause, then the rest", lab.pause),
+        ("63 declared, a pause, then the rest", lambda: lab.pause(head(63) + A, B)),
         ("63 declared, 42 sent, end", lambda: lab.fails(short % 21, head(63) + A, then=end)),
-        ("63 declared, 42 sent, silence", lambda: lab.timeout(False)),
+        ("63 declared, 42 sent, silence", lambda: lab.timeout(head(63) + A)),
         ("41 declared, 41 sent", lambda: lab.answer(head(41) + A[:41], body=A[:41], want=no_line_end)),
         ("42 declared, 41 sent, end", lambda: lab.fails(short % 1, head(42) + A[:41], then=end)),
-        *((f"cut in two at every place, {i + 1} of {cuts}", lambda i=i: lab.cuts(i + 1, cuts)) for i in range(cuts)),
+        *((f"cut in two at every place, {i + 1} of {cuts}", lambda i=i: lab.cuts(whole(A + B), i + 1, cuts)) for i in range(cuts)),
         ("one byte at a time", lambda: lab.answer(*(bytes([byte]) for byte in whole(A + B)), body=A + B, want=(0, BOTH, b""))),
-        (f"{lab.repeats} answers in many writes that TCP may join", lab.mixed),
-        ("a byte every 0.1 seconds", lambda: lab.timeout(True)),
+        (f"{lab.repeats} answers in many writes that TCP may join", lambda: lab.mixed(False)),
+        ("a byte every 0.1 seconds", lambda: lab.timeout(ok, drip)),
         ("a body of gwc-edge with hosts", lambda: lab.answer(whole(EDGE_HOSTS), body=EDGE_HOSTS)),
         ("a body of gwc-edge without hosts", lambda: lab.answer(whole(EDGE_NONE), body=EDGE_NONE, want=(0, NONE, b""))),
         ("65,536 bytes", lambda: lab.answer(whole(long_body), body=long_body, wait=False)),
@@ -391,16 +425,37 @@ def scenarios(lab):
         ("status 302 to another listener", lambda: lab.fails(b"the cache answered with HTTP status 302, not 200", redirect)),
         ("status 429", lambda: lab.fails(b"the cache answered with HTTP status 429, not 200", head(42, b"429 Too Many Requests", b"Retry-After: 1\r\n") + A)),
         ("status 503", lambda: lab.fails(b"the cache answered with HTTP status 503, not 200", head(42, b"503 Service Unavailable") + A)),
-        ("chunked", lambda: lab.fails(outside + b"the answer has a Transfer-Encoding, such as chunked", ok + b"Transfer-Encoding: chunked\r\n\r\n2a\r\n" + A + b"\r\n0\r\n\r\n")),
-        ("length and chunked", lambda: lab.fails(outside + b"the answer has a Transfer-Encoding, such as chunked", ok + size + b"Transfer-Encoding: chunked\r\n\r\n" + A)),
-        ("no length, then end", lambda: lab.fails(outside + b"the answer has no Content-Length", ok + b"\r\n" + A, then=end)),
+        ("chunks, connection open", lambda: lab.answer(both + b"\r\n", body=A + B, want=(0, BOTH, b""))),
+        ("chunks, a pause before the empty line", lambda: lab.pause(both, b"\r\n")),
+        ("chunks, a pause in the empty line", lambda: lab.pause(both + b"\r", b"\n")),
+        ("chunks, end before the empty line", lambda: lab.fails(no_end, both, then=end)),
+        ("chunks, end in the empty line", lambda: lab.fails(no_end, both + b"\r", then=end)),
+        ("chunks, silence before the empty line", lambda: lab.timeout(both)),
+        ("chunks, stopped before the empty line", lambda: lab.fails(stopped, both, then=stop)),
+        ("chunks without the last line end of the body", lambda: lab.answer(chunks(A, B[:-1]) + b"\r\n", body=A + B[:-1], want=(2, b"", no_line_end[2].replace(b"line 2", b"line 3")))),
+        *((f"chunks cut in two at every place, {i + 1} of {cuts}", lambda i=i: lab.cuts(both + b"\r\n", i + 1, cuts)) for i in range(cuts)),
+        ("chunks, one byte at a time", lambda: lab.answer(*(bytes([byte]) for byte in both + b"\r\n"), body=A + B, want=(0, BOTH, b""))),
+        (f"{lab.repeats} answers in chunks and many writes that TCP may join", lambda: lab.mixed(True)),
+        ("chunks, a byte every 0.1 seconds after the head", lambda: lab.timeout(CHUNKED, both[len(CHUNKED):] + b"\r\n")),
+        ("65,536 bytes in chunks", lambda: lab.answer(chunks(*divided(long_body, 1000)) + b"\r\n", body=long_body, wait=False)),
+        ("65,537 bytes in chunks", lambda: lab.fails(outside + b"the answer declares more than 65536 bytes", chunks(*divided(long_body, 1024), b"\n"))),
+        ("no body, in chunks", lambda: lab.answer(chunks() + b"\r\n", body=b"")),
+        ("more bytes after the chunks", lambda: lab.answer(both + b"\r\n" + B + whole(B), body=A + B, want=(0, BOTH, b""))),
+        ("a problem of the body, then end", lambda: lab.fails(no_end, chunks(b"h|x\n" + A), then=end)),
+        ("a chunk extension", lambda: lab.fails(outside + b"a chunk has an extension or a space after its size", both.replace(b"15\r\n", b"15;a=b\r\n") + b"\r\n")),
+        ("a trailer field", lambda: lab.fails(outside + b"the answer has fields after its last chunk", both + b"X-Sum: 1\r\n\r\n")),
+        ("a chunk that is longer than its size", lambda: lab.fails(b"invalid HTTP answer: its chunks are not in the right form", both.replace(b"15\r\n", b"14\r\n") + b"\r\n")),
+        ("length, then chunked", lambda: lab.fails(two_ends, ok + size + b"Transfer-Encoding: chunked\r\n\r\n" + A)),
+        ("chunked, then length", lambda: lab.fails(two_ends, ok + b"Transfer-Encoding: chunked\r\n" + size + b"\r\n2a\r\n" + A + b"\r\n0\r\n\r\n")),
+        ("gzip and chunked", lambda: lab.fails(outside + b"the answer has a Transfer-Encoding other than chunked alone", ok + b"Transfer-Encoding: gzip, chunked\r\n\r\n")),
+        ("no length, then end", lambda: lab.fails(outside + b"the answer has neither a Content-Length nor chunks", ok + b"\r\n" + A, then=end)),
         ("two equal lengths", lambda: lab.fails(b"invalid HTTP answer: it has more than one Content-Length", ok + size + size + b"\r\n" + A)),
         ("65,537 declared", lambda: lab.fails(outside + b"the answer declares more than 65536 bytes", head(65537))),
         ("gzip declared", lambda: lab.fails(outside + b"the body of the answer has a content coding", ok + b"Content-Encoding: gzip\r\n" + size + b"\r\n" + A)),
         ("an interim answer first", lambda: lab.fails(outside + b"the cache sent an interim answer first", b"HTTP/1.1 103 Early Hints\r\n\r\n" + whole(A))),
         ("reset in the body", lambda: lab.fails(b"the connection failed", head(63) + A, then=reset)),
         ("end before the answer", lambda: lab.fails(b"incomplete HTTP answer: the connection ended before the end of the head", then=lambda run: (run.send(b""), end(run)))),
-        ("stopped in the body", lambda: lab.fails(b"stopped before the end of the answer", head(63) + A, then=stop)),
+        ("stopped in the body", lambda: lab.fails(stopped, head(63) + A, then=stop)),
         ("nobody listens", lab.refused),
         ("standard input is /dev/null", lab.no_stdin),
     ]
