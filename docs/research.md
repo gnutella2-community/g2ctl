@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Nineteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1) and the [request over TLS](#nineteenth-experiment) (M9d.2). The results of the first six and of the last ten are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Twenty experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2) and the [order of several hubs](#twentieth-experiment) (M10a). The results of the first six and of the last eleven are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -2583,6 +2583,121 @@ Three runs in a row in a clean clone on one computer, with nothing else running.
 | `scripts/verify-gwc.sh` | 54.8 to 55.1 s |
 
 On GitHub the new job took 32 seconds the first time, 23 of them for the script. It runs beside the ordinary one.
+
+## Twentieth experiment
+
+**Question (M10a).** Given one whole answer of a web cache, a list of permits and the outcomes of the attempts, is it exactly foreseeable which hubs are proposed, in which order, and when the plan stops?
+
+Yes, for the rules below. [`hub_plan.blood`](../hub_plan.blood) opens no connection, reads no clock, and no client uses it. The client of the [seventeenth experiment](#seventeenth-experiment) still makes one attempt.
+
+### Source (M10a)
+
+- The answer is that of the reader of the [fifteenth experiment](#rules-of-this-reader), which did not change. An `H` line without an age makes it refuse the whole answer, so no host without an age can come this far. A repeated address keeps its first place and gets its lowest age.
+- The reference says that an age is the number of seconds since the address was submitted, and that a line does not show that the node can be reached: H5 and B2 in [`specifications/gwebcache.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/5be0084c79f6afa17bf401021ccd65fe8b0c7f67/specifications/gwebcache.md). It has no rule for repeated addresses or for an order by age. Its worked example takes the candidates in the order of the answer, goes on to the next one also when a node is no hub or does not agree on Gnutella2, and then to the hubs that refusals name. This plan differs on purpose: it sorts by age, a refusal by the hub ends it, and it does not read such names.
+
+**The rules are of this laboratory,** and not of Gnutella2 or of web caches.
+
+### Rules of a plan
+
+1. **Only a valid answer begins one.** A body that the reader refuses, or an HTTP answer without its end, gives no answer, and so no plan.
+2. **A permit is one IPv4 address with one port,** and comes from the caller. No permits means that nothing is allowed. A line of the cache is never a permit. Repeating a permit or changing the order of the permits changes nothing.
+3. **The lowest age comes first,** and of two with the same age the one that the answer names first. Each permitted hub is proposed once at most.
+4. **Three proposals at most,** one after another. Only a refused or an unfinished TCP connection leads to the next one. An active session, a stop, a local error, a refusal by the hub and a protocol error end the plan.
+5. **A stop that is there already comes before the next proposal.** It does not hide that there is none: without a host, without a permitted one, at the end of the list and at the limit the plan says so.
+6. **The ends are different:** no host, none allowed, the list is exhausted, or the limit is reached. The last one needs a permitted hub that was not tried. No end has an address in it.
+
+### The decisive answer (M10a)
+
+The hosts A, B, C, D and E have the ages 50, 30, 30, 40 and 1, in this order, and E has no permit. Then comes A again. The reader was checked first, and it agreed with the plan of the experiment, so no expectation changed:
+
+| Last line | Outcomes | Expected proposals and end | Observed |
+|---|---|---|---|
+| A 12 | active | A, active | The same |
+| A 99 | refused, timed out, active | B, C, D, active | The same |
+| A 30 | refused, active | A, B, active | The same |
+| A 12 | refused three times | A, B, C, limit reached, and D is left | The same |
+| A 12 | refused, and then a stop | A, stopped | The same |
+| A 12 | the hub refuses | A, refused by the hub | The same |
+| A xx | none | no proposal, `BadAge` in line 7 | The same |
+
+With the permits in the other order it is the same.
+
+### What the compiler holds, and what it does not
+
+An attempt is a `linear` value with private fields, and it has the rest of its plan in it. A separate small program tried to misuse a copy of these types from another namespace:
+
+| Use | Compiler |
+|---|---|
+| Report one attempt twice, or read it after the report | Refused |
+| Clone an attempt, or the turn that has it | Refused |
+| Drop an attempt without a report | Refused |
+| Make one, change one or take one apart | Refused |
+| Read a private field | **Allowed** in the same package |
+| Two plans, whose reports come in the other order | Allowed. Each report goes to its own plan |
+
+So an attempt cannot be reported twice, and a report moves only its own plan. Nothing ties the outcome to the hub: with two plans at once, a caller can mix them up. An ordinary value with private fields was not enough, because another namespace can clone it. A `linear` enum was too much, because another namespace cannot look into it.
+
+Left to the tests and to the caller: that the outcome is what really happened, that the stop signal is asked for just before the report, and everything inside the namespace itself. A late event of a closed connection is not seen here either. A client that has one must not turn it into a report.
+
+### Tests (M10a)
+
+The eight tests in [`hub_plan_tests.blood`](../hub_plan_tests.blood) run in `scripts/verify.sh`, and so in the ordinary CI. Those that play a plan compare the whole list of proposals and its end.
+
+- **Generated plans.** The draws have 0 to 12 lines with few hosts and ages, any permits, outcomes and stops. The expected plan sorts the drawn lines, while the code searches its list each time. 20,000 seeds pass in about a second, and nothing is thrown away. 18,407 of them are different, 13,849 repeat a host, and 9654 have two permitted hosts of the same age. Every end occurs at least 633 times.
+- **The same first hub as before.** The generated test of the seventeenth experiment now also asks a plan with the same two permits for its first proposal. It is the same in 20,000 seeds.
+- **An HTTP answer without its end.** The exchange of the [eighteenth experiment](#eighteenth-experiment) has both host lines and not the last empty line. It has no outcome, and then `ChunksCutShort`. With the line, the plan begins.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test hub_plan_tests.blood -k 'a generated plan' --engine native --seeds 0:20000
+```
+
+### Deliberate defects (M10a)
+
+Chosen before the code, and each alone in a temporary copy that compiled. The older tests found none, before the comparison with the same first hub was added to one of them. "Fixed" are the seven tests without a seed, and the last columns are the two generated tests:
+
+| Defect | Fixed, of 7 | Generated plan, 8 seeds | First seed that fails | Same first hub, 8 seeds |
+|---|---:|---|---:|---|
+| Only the port is compared | 1 | no | 14 | yes |
+| Only the address is compared | 1 | yes | 2 | yes |
+| The highest age comes first | 4 | yes | 0 | yes |
+| A tie goes to the last | 2 | yes | 1 | yes |
+| A hub is proposed again | 5 | yes | 0 | no |
+| A fourth proposal | 3 | yes | 5 | no |
+| The stop is lost | 2 | yes | 6 | no |
+| The plan goes on after an active session | 2 | no | 11 | no |
+
+- CI finds all eight. No test was added after these results.
+- One prediction was wrong: the eight seeds were expected to find the last defect.
+- The case of the fourth proposal was reduced and replayed: it fails with the defect and passes without it.
+
+**Mistakes on the way.** The limit for the steps of a report was first measured where the last hub of the list is taken, and the test takes the first one, which costs more. So that test failed without any defect, and the first round was repeated with the right limit.
+
+### Cost (M10a)
+
+A full answer with 64 hosts of the same age. The steps are the smallest limits that pass, to about 1 %:
+
+| | Steps | Allocated |
+|---|---:|---:|
+| Begin, with 64 permits in the other order | 711,000 | at most 776 bytes |
+| Begin, with one permit | 25,000 | not measured |
+| Report a failure and get the next proposal | 3700 | 0 |
+
+Each host is compared with each permit, so the beginning grows with both, and that is most of the work. The list of permits has no limit of its own. After that, one proposal is one search of the list. Blood counts no steps in the native engine outside a `@budget`, so these come from trying limits.
+
+### What Blood was like to use for M10a
+
+These hold for version 0.0.26:
+
+- **`linear` did what was needed** in one word, and only for the struct. Each `match` then has to do something with the attempt.
+- The lint refuses a public function that no program calls. So `start`, `report` and `hub` are private to the namespace for now, as `choose` is, and the test of the other namespace goes through a helper in the tests.
+- No confirmed compiler or library defect was found.
+
+### Limits (M10a)
+
+- Every outcome is simulated. Nothing here shows how a connection fails, or how long three attempts take.
+- The age is only what the cache says. A low age does not show that the hub can be reached.
+- No pause between attempts, no memory between plans, and no reading of the hubs that a refusal names.
+- The stop signal has a gap: it can come after the look at it and before the next connection, as in the seventeenth experiment.
 
 ## Three kinds of evidence
 

@@ -81,6 +81,20 @@ fn rank(lines: [Drawn], port: u16) -> Option<(u32, u64)> {
     .Some((lowest, at))
 }
 
+/// What a plan proposes first when it may contact the same two hubs, in the words of `choose`.
+fn first_proposal(answer: g2ctl.gwc.Answer) -> Choice {
+    match g2ctl.hub_plan.first(answer, [g2ctl.hub_plan.Permit { ip: HERE, port: A }, g2ctl.hub_plan.Permit { ip: HERE, port: B }]) {
+        .Ok(hub) => {
+            assert hub.ip == HERE
+            one(hub.port, hub.age)
+        },
+        .Err(end) => {
+            assert end is .NoHost | .NoneAllowed
+            if end == .NoHost { .NoHost } else { .NoneAllowed }
+        },
+    }
+}
+
 test "a generated answer gives the hub with the lowest age, then the first" (seed: u64, mut t: std.Tape) {
     let lines: Vec<Drawn> = []
     // Few ports and few ages, so that repeated hosts and ties are common.
@@ -105,5 +119,7 @@ test "a generated answer gives the hub with the lowest age, then the first" (see
         at = end
     }
     let plan = if swapped { plan(CACHE, 0, B, A)? } else { plan(CACHE, 0, A, B)? }
-    std.test.assert_eq("choice", choose(plan, g2ctl.gwc.finish(move r)?), want)
+    let answer = g2ctl.gwc.finish(move r)?
+    std.test.assert_eq("choice", choose(plan, answer), want)
+    std.test.assert_eq("first proposal of a plan", first_proposal(answer), want)
 }

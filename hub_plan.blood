@@ -1,0 +1,92 @@
+/// Proposes Gnutella2 hubs from the whole answer of a web cache, one after another and at most
+/// three, and only those that are permitted beforehand.
+///
+/// Nothing here opens a connection, reads a clock or is used by a client. The order, the limit and
+/// what ends a plan are rules of a laboratory, not of Gnutella2. docs/research.md has the reasons.
+namespace g2ctl.hub_plan
+
+/// The most hubs that one plan proposes.
+const MAX_TRIES: u64 = 3
+
+/// An address and port that may be contacted. The answer of a cache has no such thing.
+@derive(Copy) pub struct Permit { pub ip: [u8; 4], pub port: u16 }
+
+/// One proposed hub, and with it the rest of its plan. It has to be given to `report`, once:
+/// other namespaces can neither make, copy nor drop one. A report moves only the plan in its
+/// attempt, and whether the outcome is that of this hub is for the caller to know.
+pub linear struct Attempt { priv hub: g2ctl.gwc.Candidate, priv tries: u64, priv left: Vec<g2ctl.gwc.Candidate> }
+
+/// How an attempt ended.
+@derive(Copy, Eq, Show) pub enum Outcome {
+    /// The session is active.
+    Active,
+    TcpRefused,
+    TcpTimedOut,
+    /// The stop signal came during the attempt.
+    Stopped,
+    LocalError,
+    /// The hub answered, and does not take this leaf.
+    HubRefused,
+    ProtocolError,
+}
+
+/// Why there is no other proposal.
+@derive(Copy, Eq, Show) pub enum End {
+    /// The answer has no host.
+    NoHost,
+    /// It has hosts, and none of them is permitted.
+    NoneAllowed,
+    Active,
+    Stopped,
+    LocalError,
+    HubRefused,
+    ProtocolError,
+    /// Every permitted host was tried.
+    Exhausted,
+    /// Three were tried, and at least one more is permitted.
+    LimitReached,
+}
+
+pub enum Turn { Try { attempt: Attempt }, Over { end: End } }
+
+/// The hub to try.
+priv fn hub(attempt: Attempt) -> g2ctl.gwc.Candidate { attempt.hub }
+
+/// Begins a plan. `stopped` says whether the stop signal is there already.
+priv fn start(answer: g2ctl.gwc.Answer, permits: [Permit], stopped: bool) -> Turn {
+    if answer.candidates.len() == 0 { return .Over { end: .NoHost } }
+    let left: Vec<g2ctl.gwc.Candidate> = Vec.with_capacity(answer.candidates.len())
+    for one in answer.candidates { if is_permitted(permits, one) { left.push(one) } }
+    if left.len() == 0 { return .Over { end: .NoneAllowed } }
+    propose(move left, 0, stopped)
+}
+
+/// Takes the outcome of the attempt. `stopped` says whether the stop signal is there now. It
+/// counts only where another hub would be proposed.
+priv fn report(move attempt: Attempt, outcome: Outcome, stopped: bool) -> Turn {
+    let Attempt { hub: _, tries, left } = attempt
+    match outcome {
+        .TcpRefused | .TcpTimedOut => propose(move left, tries, stopped),
+        .Active => .Over { end: .Active },
+        .Stopped => .Over { end: .Stopped },
+        .LocalError => .Over { end: .LocalError },
+        .HubRefused => .Over { end: .HubRefused },
+        .ProtocolError => .Over { end: .ProtocolError },
+    }
+}
+
+priv fn is_permitted(permits: [Permit], one: g2ctl.gwc.Candidate) -> bool {
+    for permit in permits { if permit.ip == one.ip && permit.port == one.port { return true } }
+    false
+}
+
+/// Takes the lowest age out of the list, and of hubs with the same age the first.
+priv fn propose(move left: Vec<g2ctl.gwc.Candidate>, tries: u64, stopped: bool) -> Turn {
+    if left.len() > 0 && tries == MAX_TRIES { return .Over { end: .LimitReached } }
+    if left.len() > 0 && stopped { return .Over { end: .Stopped } }
+    let best: u64 = 0
+    for i in 1..left.len() { if left[i].age < left[best].age { best = i } }
+    // The others stay in the order of the answer. Only an empty list has nothing in this place.
+    let hub = left.remove(best) catch { std.NotFound { .. } => return .Over { end: .Exhausted } }
+    .Try { attempt: Attempt { hub, tries: tries + 1, left } }
+}
