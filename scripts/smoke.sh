@@ -11,13 +11,16 @@ dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
 failed=0
 
+# What the next invocations read from standard input.
+input=/dev/null
+
 # expect NAME EXIT_CODE STDOUT STDERR [ARGUMENT...]
 expect() {
   local name="$1" want_code="$2" code=0
   printf '%s' "$3" >"$dir/want_out"
   printf '%s' "$4" >"$dir/want_err"
   shift 4
-  "$bin" "$@" >"$dir/out" 2>"$dir/err" </dev/null || code=$?
+  "$bin" "$@" >"$dir/out" 2>"$dir/err" <"$input" || code=$?
   if [ "$code" -eq "$want_code" ] && cmp -s "$dir/want_out" "$dir/out" && cmp -s "$dir/want_err" "$dir/err"; then
     echo "ok    $name"
   else
@@ -37,6 +40,7 @@ Usage: g2ctl [--help | --version]
        g2ctl packet decode HEX
        g2ctl packet inspect HEX
        g2ctl packet tree HEX
+       g2ctl gwc inspect
 
 Commands:
   packet decode HEX   Read one empty ping (/PI) or pong (/PO), show how it is
@@ -45,6 +49,9 @@ Commands:
                       and rebuild its bytes. The body is not interpreted
   packet tree HEX     Read a whole packet and the packets inside it, show one
                       line for each and rebuild the bytes
+  gwc inspect         Read the body of one GWebCache answer for Gnutella2 from
+                      standard input and list its hosts, each address once.
+                      It contacts nobody
 
 HEX is one argument, with one space between the pairs: \"08 50 49\"
 
@@ -229,5 +236,84 @@ $hint" packet tree 04 41
 # V1 is not a packet for decode.
 expect "decode V1" 2 "" "g2ctl: outside this experiment: the hex text is longer than 11 characters
 " packet decode "40 02 41 01 02"
+
+# Answers of a web cache, from standard input. printf writes the line ends of the body.
+# gwc_ok NAME BODY STDOUT and gwc_error NAME BODY PROBLEM
+gwc_ok() {
+  input="$dir/body"
+  printf "$2" >"$input"
+  expect "gwc $1" 0 "$3
+" "" gwc inspect
+  input=/dev/null
+}
+gwc_error() {
+  input="$dir/body"
+  printf "$2" >"$input"
+  expect "gwc $1" 2 "" "g2ctl: $3
+" gwc inspect
+  input=/dev/null
+}
+
+answer='i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\nh|192.0.2.10:6346|12\nh|192.0.2.10:6347|30\nh|198.51.100.8:6346|7\nu|http://cache.invalid/|0\n'
+found="network=gnutella2 hosts=4 duplicates=1 candidates=3 caches=1 other=0
+candidate=192.0.2.10:6346 lowest_age=12
+candidate=192.0.2.10:6347 lowest_age=30
+candidate=198.51.100.8:6346 lowest_age=7"
+gwc_ok "main answer" "$answer" "$found"
+gwc_ok "main answer with CRLF" "${answer//'\n'/'\r\n'}" "$found"
+gwc_ok "no host" 'i|pong|lab|gnutella2\nu|http://cache.invalid/|0\n' \
+  "network=gnutella2 hosts=0 duplicates=0 candidates=0 caches=1 other=0"
+gwc_ok "no network in the pong" 'I|pong|lab\n' "network=unstated hosts=0 duplicates=0 candidates=0 caches=0 other=0"
+gwc_error "bad last line" "${answer}h|203.0.113.5:65536|1\n" "invalid GWC answer: the port in line 7 is not a number from 1 to 65535"
+gwc_error "another network" "${answer/gnutella2/gnutella}" "another network: line 1 says that the cache does not serve gnutella2"
+gwc_error "another network after the hosts" "${answer}i|nets|gnutella\n" "another network: line 7 says that the cache does not serve gnutella2"
+gwc_error "hosts without a pong" 'h|192.0.2.10:6346|12\n' "invalid GWC answer: it has no pong, and the request asks for one"
+gwc_error "error of the cache" 'ERROR private-text\n' "the cache reports an error in line 1"
+gwc_error "headers too" "HTTP/1.1 200 OK\r\nX-Text: private-text\r\n\r\n$answer" "invalid GWC answer: line 1 does not start with a letter or digit and a bar"
+gwc_error "no line end at the end" "${answer}h|203.0.113.5:6346|1" "invalid GWC answer: line 7 has no line end, so it may be cut short"
+gwc_error "NUL" 'i|pong|lab\0|gnutella2\n' "invalid GWC answer: line 1 has a control byte"
+gwc_error "nothing" "" "invalid GWC answer: it has no line with text"
+
+# The program reads 4096 bytes at a time. Here the CR of a line end is the last byte of the
+# first piece, and the next line is the last one that it must not lose.
+long="$(printf 'x%.0s' $(seq 1000))"
+gwc_ok "CRLF between two reads" "i|pong|lab|gnutella2\r\nx|$long\r\nx|$long\r\nx|$long\r\nx|$long\r\nx|${long:0:55}\r\nh|192.0.2.10:6346|5\r\n" \
+  "network=gnutella2 hosts=1 duplicates=0 candidates=1 caches=0 other=5
+candidate=192.0.2.10:6346 lowest_age=5"
+[ "$(head -c 4096 "$dir/body" | tail -c 1 | od -An -tx1 | tr -d ' ')" = 0d ] || { echo "FAIL  the CR is not byte 4096"; failed=1; }
+
+# A body that comes slowly through a pipe, cut inside a line, is still read to its end.
+input="$dir/pipe"
+mkfifo "$input"
+{ printf 'i|pong|lab|gnutella2\nh|192.0.2.1'; sleep 0.2; printf '0:6346|5\n'; } >"$input" &
+expect "gwc slow pipe" 0 "network=gnutella2 hosts=1 duplicates=0 candidates=1 caches=0 other=0
+candidate=192.0.2.10:6346 lowest_age=5
+" "" gwc inspect
+wait
+
+# The limits, with the last bytes in a later read, and input without an end.
+hosts="$(for i in $(seq 0 63); do printf 'h|203.0.113.%d:6346|50\\n' "$i"; done)"
+gwc_error "late error after many hosts" "i|pong|lab|gnutella2\n$hosts$hosts${hosts}h|203.0.113.5:0|1\n" "invalid GWC answer: the port in line 194 is not a number from 1 to 65535"
+gwc_error "65 candidates" "i|pong|lab|gnutella2\n${hosts}h|203.0.113.64:6346|50\n" \
+  "outside this experiment: there are more than 64 different hosts, from line 66 on"
+gwc_error "1025 bytes in a line" "i|pong|lab|gnutella2\nx|$long${long:0:23}" "outside this experiment: line 2 is longer than 1024 bytes"
+blank="$(printf '\\n%.0s' $(seq 255))"
+gwc_ok "256 lines" "i|pong|lab\n$blank" "network=unstated hosts=0 duplicates=0 candidates=0 caches=0 other=0"
+gwc_error "257 lines" "i|pong|lab\n$blank\n" "outside this experiment: there are more than 256 lines"
+# 11 bytes, then 65 lines of 1003 bytes and one of 330: 65536 in all.
+lines="$(printf "x|$long\\\\n%.0s" $(seq 65))"
+gwc_ok "65536 bytes" "i|pong|lab\n${lines}x|${long:0:327}\n" "network=unstated hosts=0 duplicates=0 candidates=0 caches=0 other=66"
+gwc_error "65537 bytes" "i|pong|lab\n${lines}x|${long:0:328}\n" "outside this experiment: the answer is longer than 65536 bytes"
+input=/dev/zero
+expect "gwc input without an end" 2 "" "g2ctl: invalid GWC answer: line 1 has a control byte
+" gwc inspect
+input=/
+expect "gwc input that cannot be read" 1 "" "g2ctl: cannot read standard input
+" gwc inspect
+input=/dev/null
+expect "gwc without a command" 2 "" "g2ctl: missing argument after 'gwc'
+$hint" gwc
+expect "gwc inspect with an address" 2 "" "g2ctl: unexpected extra argument: http://cache.invalid/
+$hint" gwc inspect http://cache.invalid/
 
 exit "$failed"

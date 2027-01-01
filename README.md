@@ -10,13 +10,13 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and fourteen experiments with their results.
+[Research](docs/research.md) has the two questions, and fifteen experiments with their results.
 
 ## What works today
 
 | State | Functions |
 |---|---|
-| Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `packet tree`, which also reads the packets inside it; `--help` and `--version` |
+| Available | `packet decode`, which reads one empty ping or pong and rebuilds its bytes; `packet inspect`, which does the same for the frame of any one packet; `packet tree`, which also reads the packets inside it; `gwc inspect`, which reads the answer of a web cache from standard input; `--help` and `--version` |
 | Tests only | A [simulated session](docs/research.md#fifth-experiment) of a leaf with a scripted hub: the handshake, pings and pongs, and deadlines. No command uses it |
 | Separate experiment | The same session [over TCP on this computer](docs/research.md#sixth-experiment), with a test hub that the experiment starts. It is another executable, and no command uses it |
 | Separate experiment | A leaf that [opens a TCP and a UDP socket first](docs/research.md#tenth-experiment), on `127.0.0.1` only, and tells a test hub where they are. The hub checks the address with the kernel and reaches both |
@@ -24,9 +24,9 @@ g2ctl is a command-line experiment with two aims:
 | Separate experiment | The same leaf [sends one packet in parts](docs/research.md#thirteenth-experiment) to its test hub, when it is started with one. It sends again only the parts without an acknowledgement, every 10 seconds, and gives up after 26. It can compress the packet first |
 | Observed by hand | The same leaf [with one real hub](docs/research.md#seventh-experiment), Shareaza 2.8.0.0, isolated on one computer. The leaf now answers [every empty ping that this hub sent](docs/research.md#eighth-experiment). The hub closed each session after three minutes, and kept it until the leaf stopped, after five to six, when the leaf sent one `/LNI`, a packet about itself, [with children in it](docs/research.md#ninth-experiment) |
 | Planned | Nothing yet. The [next milestone](#next-milestone) has no plan |
-| Out of scope for now | Connections to any other program or to another computer, GWebCache, compression on TCP, searches, transfers and any test on a public network |
+| Out of scope for now | Connections to any other program or to another computer, requests to a GWebCache, compression on TCP, searches, transfers and any test on a public network |
 
-The commands take the bytes as one argument, in hexadecimal pairs with one space between them:
+The `packet` commands take the bytes as one argument, in hexadecimal pairs with one space between them:
 
 ```console
 $ ./g2ctl packet decode "08 50 49"
@@ -59,7 +59,17 @@ reencoded=44 0E 58 44 06 42 40 01 43 05 00 06 40 02 41 01 02
 
 Each line is one packet, in the order of the input: its depth, the offset of its first byte, its name, the number of its direct children, whether a zero byte ends them, and the size of its payload. The command does not know what a name or a payload means. It has the limits of `packet inspect`, and it reads at most 1024 packets and 16 levels under the root.
 
-For input that a command does not read, it writes a short error to stderr and exits with code 2. The error names the first problem met, such as text that is not hexadecimal pairs, a packet that is not complete, or something outside the experiment. Exit code 1 means that g2ctl itself failed: it could not rebuild the bytes that it read, or it could not write its answer.
+`gwc inspect` reads the body of one answer of a GWebCache, a web page that gives addresses to start from. It takes version 2 of the format, for Gnutella2, from standard input:
+
+```console
+$ printf 'i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\nh|192.0.2.10:6346|12\nu|http://cache.invalid/|0\n' | ./g2ctl gwc inspect
+network=gnutella2 hosts=2 duplicates=1 candidates=1 caches=1 other=0
+candidate=192.0.2.10:6346 lowest_age=12
+```
+
+The first line counts what the answer has. Then comes one line for each different address and port, in the order of the answer, with the lowest age in seconds. `candidates=0` is a valid answer whose cause is not known. An answer with any problem gives no candidate at all. The command sends no request and contacts none of the addresses, and a candidate is not known to be reachable or a hub. The [rules and limits](docs/research.md#rules-of-this-reader) are in Research.
+
+For input that a command does not read, it writes a short error to stderr and exits with code 2. The error names the first problem met, such as text that is not hexadecimal pairs, a packet that is not complete, or something outside the experiment. Exit code 1 means that g2ctl itself failed: it could not rebuild the bytes that it read, could not read standard input, or could not write its answer.
 
 The command line cannot connect to anything, and cannot send or receive a packet. The simulated session passes bytes between the session code and a scripted hub in a test. The [experiments on this computer](#run-the-experiments-on-this-computer) do open connections, only on `127.0.0.1` and only between their own processes. The experiments use synthetic bytes, apart from fifteen isolated sessions with one release of one client. Those say what that release did there, and nothing about other clients or networks. Nothing has been released, and there are no binaries to download.
 
@@ -95,7 +105,7 @@ The script runs these steps with the pinned compiler and stops at the first fail
 |---|---|
 | `blood check` | Types, ownership and the permitted services |
 | `blood lint` | Blood's own lint rules |
-| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood), [`handshake_tests.blood`](handshake_tests.blood) and [`node_information_tests.blood`](node_information_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the header of a datagram and the parts of a packet, in [`gnd_tests.blood`](gnd_tests.blood); the parts that a leaf sends, in [`gnd_out_tests.blood`](gnd_out_tests.blood); compressed packets in both directions, in [`gnd_zlib_tests.blood`](gnd_zlib_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
+| `blood test` | The framing, in [`frame_tests.blood`](frame_tests.blood); the children, in [`tree_tests.blood`](tree_tests.blood); generated packets, in [`properties_tests.blood`](properties_tests.blood); the simulated session, in [`session_tests.blood`](session_tests.blood), [`stream_tests.blood`](stream_tests.blood), [`handshake_tests.blood`](handshake_tests.blood) and [`node_information_tests.blood`](node_information_tests.blood); the ping and pong, in [`packet_tests.blood`](packet_tests.blood); the header of a datagram and the parts of a packet, in [`gnd_tests.blood`](gnd_tests.blood); the parts that a leaf sends, in [`gnd_out_tests.blood`](gnd_out_tests.blood); compressed packets in both directions, in [`gnd_zlib_tests.blood`](gnd_zlib_tests.blood); the answers of a web cache, in [`gwc_tests.blood`](gwc_tests.blood); the hexadecimal text, in [`hex_tests.blood`](hex_tests.blood); and the command line, in [`main_tests.blood`](main_tests.blood) |
 | `blood build` | The program compiles to a native executable |
 | [`scripts/smoke.sh`](scripts/smoke.sh) | The executable's text, stream and exit code for each kind of invocation |
 
@@ -131,7 +141,7 @@ The alpha status above is that of g2ctl. The compiler has its own: Blood 0.0.26,
 
 ## Next milestone
 
-None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
+None is planned. The leaf can now say truly where it listens, but no other program has seen that leaf, it sends one packet at a time, and it takes no handshake on its listener. g2ctl can read the answer of a web cache, and cannot ask for one. What a node that does not listen writes as its address is an [open question](https://github.com/gnutella2-community/gnutella2-spec/blob/8fbcbfca6975d159c59f6192cf119e9348e8d1c6/specifications/neighbour-information.md#open-questions) of the reference. The other [deferred work](docs/research.md#deferred) is in Research.
 
 ## Related work
 

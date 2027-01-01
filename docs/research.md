@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Fourteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c) and the [compressed packets](#fourteenth-experiment) (M8d). The results of the first six and of the last five are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Fifteen experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d) and the [answers of a web cache](#fifteenth-experiment) (M9a). The results of the first six and of the last six are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -1741,6 +1741,163 @@ These hold for version 0.0.26:
 - The two implementations of zlib are independent. The leaf and the hub are not: they have one author and one reading of the reference. No other client took part, so this is no evidence of interoperability.
 - One computer, Linux x86-64 under WSL2.
 
+## Fifteenth experiment
+
+**Question.** Given the body of an answer that a GWebCache sends to a request for Gnutella2 hosts, can a reader tell an invalid answer, a valid answer without hosts and an ordered list of different candidates apart, however the bytes arrive?
+
+A GWebCache is a web page that gives a program addresses to start from. This experiment reads such an answer, offline, and never asks for one. `g2ctl gwc inspect` takes the body from standard input. It opens no connection, looks up no name and stores nothing.
+
+### Source (M9a)
+
+Each source was read at one revision:
+
+- **The documents.** Claims H1 to H10 of the reference, commit `098393236812213d526205c2ecefee76bc201837`, [*Finding hubs through a GWebCache*](https://github.com/gnutella2-community/gnutella2-spec/blob/098393236812213d526205c2ecefee76bc201837/specifications/gwebcache.md). They cite the developers' guide, GWC2, and a page of the Shareaza wiki. For details, the [copy of GWC2](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/docs/spec/gwc2-newgwc.html) in gwc-edge, steps 2 and 3.
+- **One cache.** [gwc-edge](https://github.com/gnutella2-community/gwc-edge) 0.8.3, commit `2538b8a0b571a3fbdf0996f2e29ff4505c91a45a`: `get_reply`, `render` and `HostEntry::render` in [`response.rs`](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/crates/gwc-core/src/response.rs), and `parse` in [`query.rs`](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/crates/gwc-core/src/query.rs).
+- **One client.** Shareaza, as gwc-edge's [protocol notes](https://github.com/gnutella2-community/gwc-edge/blob/2538b8a0b571a3fbdf0996f2e29ff4505c91a45a/docs/protocol.md) describe it at the same commit. They read an older Shareaza, commit `f24b0ce3753067e02fb6ee7dbf82d8c214c291d2` of ansani/Shareaza. Nothing was run.
+
+The answer is one to a request with `get=1`, `hostfile=1`, `net=gnutella2` and `ping=1`. A real request needs `client` too (H4). Without it, gwc-edge answers `i|error|client required`.
+
+### Rules of this reader
+
+The third and the last column are not the same thing. The last one holds the choices of [`gwc.blood`](../gwc.blood), which are no advice for another program.
+
+| Subject | Documents | gwc-edge writes | Shareaza, by those notes | This reader |
+|---|---|---|---|---|
+| Line end | CR, LF or CRLF | LF, also after the last line | CR or LF, and skips empty lines | All three. An LF after a CR belongs to it, also in another read. Empty lines are skipped |
+| Last line without an end | Nothing | Never | The notes name no rule | Refused. A number that is cut short is still a number |
+| Form of a line | One letter or digit, then a bar (H5) | `i`, `h` or `u` | Refuses the answer for most other text | The same form. Anything else refuses the answer |
+| Upper and lower case | `I`, `H`, `U` | Lower case for Gnutella2 | No difference | No difference, in letters, words and networks |
+| Pong | In the answer to a request with `ping=1` (H9) | First line, with `gnutella2` | The notes name no need for it | Needed, with a field for the name. Its place does not matter |
+| Networks in the pong | An extension of the wiki, joined by hyphens (H6) | `gnutella2` | If there, one must be `gnutella2` | The same. If absent, the answer is valid and the network `unstated` |
+| `i\|nets` and `i\|networks` | Extensions of the wiki, by gwc-edge's notes | Never | One must be `gnutella2` | The same, and all such lines must agree with the pong |
+| `i\|net-not-supported` | The cache does not serve the network (GWC2, *Extras*) | Never | Ignores it | Another network, refused |
+| `i\|error` | Nothing in GWC2 | For a request it cannot read | Ignores it | An error of the cache, refused |
+| Line that starts with `ERROR` | An answer that starts so is an error (H8) | Never | Refuses other lines that contain the word, with one exception | Refused in any line |
+| `i\|force\|remove` | Nothing in GWC2 | Never | Removes the cache from its list | Refused. Nothing is removed, as there is no list |
+| `i\|update\|WARNING\|bad url` | GWC2 has warnings in the answer to an update | Never | Removes the cache from its list | Counted as `other`: the request has no update that it could be about |
+| Other `i` lines | To be expected (H5) | `i\|support\|gnutella2` if asked | Uses the period in `i\|access\|period`, ignores the others | Counted as `other` |
+| Lines with another letter or a digit | To be expected (H5) | Never | Refuses the answer | Counted as `other` |
+| No host in the answer | A cache always sends at least one line (GWC2, step 2) | The pong and its own `u` line | A success only if it took a host or a cache | Valid, without candidates |
+| Host | Address, port and age. No leading zeros in the address | Those three, and up to five more fields | At least those three, and a bad value in some of the later ones refuses the answer | Four decimal numbers from 0 to 255, a port from 1 to 65535 and an age, without signs, spaces or leading zeros. Later fields are not read |
+| Age | Seconds, no highest value | At most a year | At most a year | Fits 32 bits. More than a year is reported as a year |
+| `u` line | `http://` address and age | Its own address last | Reads the address of a cache | `http://` is counted as a cache, others as `other`. Never a host, and not repeated |
+
+- **The same host twice** is the same address and the same port. It is one candidate, in the place of its first line and with the lowest age. Two ports of one address are two candidates.
+- **Hosts without a pong** are refused, because the request asks for one, the guide describes it and gwc-edge sends it. Nothing in those notes says that Shareaza needs one.
+- **A valid answer without hosts** has no known cause. gwc-edge writes the same lines when it has no host and when it limits how often one address may ask, so the reader does not guess.
+- **A candidate** is an address in the right form and nothing more. The addresses in these tests are reserved for documentation, and the reader takes them. Whether a program may contact an address is a separate decision, and has to come before any connection. IPv6 is outside this experiment and refuses the answer.
+- **Control bytes**, NUL and tab included, refuse the answer. Bytes above 127 can stand in text that is not used.
+
+**Limits.** 65,536 bytes, 1024 bytes in a line without its end, 256 lines with the empty ones, and 64 candidates. Those for bytes, for the length of a line and for candidates are checked before anything more is stored, and that for lines at the end of a line. Beyond a limit there is no answer, and never a shorter one. A repeated host in a full list can still lower its age.
+
+**One result, at the end.** `feed` takes bytes and says only whether more of them can matter. `finish` gives the answer or the first problem in the order of the bytes, so the pieces cannot change it. After a problem the reader lets its candidates go and looks at no later byte. `finish` uses the reader up: a second call, or more bytes after it, [do not compile](#what-blood-was-like-to-use-for-m9a).
+
+### The main answer
+
+```sh
+printf 'i|pong|lab|gnutella2\nh|192.0.2.10:6346|90\nh|192.0.2.10:6346|12\nh|192.0.2.10:6347|30\nh|198.51.100.8:6346|7\nu|http://cache.invalid/|0\n' | ./g2ctl gwc inspect
+```
+
+```text
+network=gnutella2 hosts=4 duplicates=1 candidates=3 caches=1 other=0
+candidate=192.0.2.10:6346 lowest_age=12
+candidate=192.0.2.10:6347 lowest_age=30
+candidate=198.51.100.8:6346 lowest_age=7
+```
+
+The expected results were written down before the reader. Each body was read whole, one byte at a time, and cut in two at every place:
+
+| Body | Expected | Observed |
+|---|---|---|
+| The main answer, with LF, CR and CRLF | 4 hosts, 1 duplicate, 3 candidates, 1 cache | The same |
+| Only the pong and the `u` line | Valid, no candidate | The same |
+| One more host at the end, with port 65536 | Refused at line 7, no candidate | The same |
+| `gnutella` in the pong | Another network, line 1 | The same |
+| The two ages of the repeated host swapped | The same answer | The same |
+| A line for another network after the hosts | Refused at line 7, no candidate | The same, for four such lines |
+| A host and no pong | Refused | The same |
+
+An error is one line on stderr with exit code 2, and nothing is on stdout. It gives the number of the line and never its text:
+
+```console
+$ printf 'i|pong|lab|gnutella2\nh|192.0.2.10:6346|12\nh|203.0.113.5:65536|1\n' | ./g2ctl gwc inspect
+g2ctl: invalid GWC answer: the port in line 3 is not a number from 1 to 65535
+```
+
+### Tests (M9a)
+
+[`gwc_tests.blood`](../gwc_tests.blood) checks the structured result, and [`scripts/smoke.sh`](../scripts/smoke.sh) the executable.
+
+- **Answers of a real cache program.** `get_reply` and `render` of gwc-edge were compiled and called with invented hosts, outside this repository. Three of the bodies that they wrote are tests here: one with three hosts, one without hosts and one with the support line. gwc-edge is no dependency of g2ctl.
+- **The edges of each limit:** one less, exact and one more in the tests, and one more in the executable too.
+- **A slow pipe.** The executable gets the first half of a host line, and the rest 0.2 seconds later.
+- **Generated answers.** Hosts, repeated hosts, other lines, line ends and cuts are drawn. The expected result comes from the draws and not from the text. A quarter of the bodies have one bad line, with a known reason and number.
+- **Damaged answers.** Up to three bytes of a generated body are changed, added or removed, or its end is cut off. The expected result comes from a second reader in the tests. It has the whole text, splits it into lines and fields, and checks a number by writing it again. Both readers have one author and one plan, so they can share a wrong decision.
+
+Both generated tests pass on the seeds 0 to 19,999, in under two seconds each, and CI runs the seeds 0 to 7. No draw is thrown away. Of the 20,000 generated bodies, 15,050 are valid and 4213 of those repeat a host. Of the damaged ones, 6176 are valid, and the others have 13 different problems.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gwc_tests.blood -k 'a generated answer' --engine native --seeds 0:20000
+BLOOD_NO_VERDICT_CACHE=1 mise exec -- blood test gwc_tests.blood -k 'a damaged answer' --engine native --seeds 0:20000
+```
+
+### Deliberate defects (M9a)
+
+The first eleven defects were chosen before any of them was run, and most before the reader was written. Each was put alone in a copy that still compiled. The numbers are failing tests, failing generated tests of the two, and failing invocations of the executable:
+
+| Defect | Fixed tests | Generated, 8 seeds | Generated, 2000 seeds | Executable |
+|---|---:|---:|---:|---:|
+| The same address with another port is a duplicate | 3 | 1 | 2 | 2 |
+| The highest age is kept | 4 | 2 | 2 | 2 |
+| A `u` line counts as a host | 5 | 2 | 2 | 3 |
+| `gnutella` is enough | 2 | 0 | 2 | 2 |
+| A late error still gives the candidates before it | 11 | 1 | 2 | 8 |
+| The command writes before the end of the input | 0 | 0 | 0 | 12 |
+| The line after a CRLF in two reads is lost | 2 | 1 | 2 | 1 |
+| 65,537 bytes are taken | 1 | 0 | 0 | 1 |
+| 1025 bytes in a line are taken | 2 | 0 | 0 | 1 |
+| 257 lines are taken | 1 | 0 | 0 | 1 |
+| 65 candidates are taken | 1 | 0 | 0 | 1 |
+| Added later: the command stops at the first read that is not full | 0 | 0 | 0 | 1 |
+
+- All are found by CI. The generated bodies are too small for the limits, as planned.
+- These are the numbers for the final tests. In the first run, the executable missed the defects with 65,537 bytes and 257 lines, because its one body over the limit was much too long. The exact cases were added after that. The last defect came from the review, and only the case with the slow pipe finds it, which was added for it.
+- The generated case that finds the lost line was reduced and replayed. It fails again with the defect, and passes without it.
+
+**One real defect was found,** by measuring and not by a test. The first version searched the networks of an `i|networks` line from its start for every field. 1500 readings, 300 each of five bodies, did not end in 30 seconds. Now the search goes through the line once. No test measures time, so none would notice its return.
+
+### Memory and time (M9a)
+
+- **Held.** A full reader holds 1792 bytes: a line of 1024 and 64 candidates of 12. That excludes the fixed size of the reader and the input. The command reads 4096 bytes at a time.
+- **Allocated on the way.** The sum is 3656 bytes for a full list and a full line, and 2120 for a body of 65,536 bytes. A million bytes without a line end stop at byte 1025.
+
+| Body | Bytes | One reading |
+|---|---:|---:|
+| The main answer | 132 | 7 µs |
+| 64 hosts | 1483 | 0.23 ms |
+| 65 lines, 64 of them long | 65,536 | 1.8 ms |
+| 60 long `i\|networks` lines | 61,260 | 3.7 ms |
+
+A temporary test, which is not in the repository, measured the times, as means of 300 readings on one computer. `scripts/verify.sh` took six to eight seconds, and seven before the change. The code of this experiment is commit `98f76e9870535e707c60315516bc7890f346c553`.
+
+### What Blood was like to use for M9a
+
+These hold for version 0.0.26:
+
+- A parameter that is moved makes the end final. `finish` takes the reader with `move`, and a small program that called it twice was refused with `use_after_move`.
+- The capabilities did not change. The manifest already had the standard streams, so reading standard input needed no new permission: one permission covers all three.
+- A failed comparison of two structures names the test, and not the two values.
+- The command line turns `cannot read standard input` into an error of its own. Without that, Blood writes `blood failure: std.sys.IoError`.
+- No confirmed compiler or library defect was found.
+
+### Limits (M9a)
+
+- No cache was asked, and no answer of a cache in use was read. gwc-edge wrote the lines of three tests from invented data, as a library and without HTTP.
+- The reader is stricter than those notes say of Shareaza in some points and looser in others. It may refuse an answer that Shareaza uses, and take one that it refuses.
+- It reads a body only. Status, headers and the length of a body belong to HTTP, which does not exist here. With a known length, the rule for the last line may change.
+- A candidate says nothing about a host: not that it exists, can be reached or is a hub.
+- One computer, Linux x86-64 under WSL2. The experiment changes no code that the experiments on sockets use, so they were not repeated.
+
 ## Three kinds of evidence
 
 Keep these apart in code, tests and reports:
@@ -1755,4 +1912,4 @@ A passing test of g2ctl is evidence of the first kind only. It says nothing abou
 
 ## Deferred
 
-What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, more than one packet on its way at a time, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.
+What a node that does not listen puts in `NA`, a handshake on the listener of the leaf, more than one packet on its way at a time, any use of UDP with another program, an `/LNI` that is sent again, a session longer than six minutes, the meaning of any other packet, a connection to any program other than that of the seventh, eighth and ninth experiments, a run of the leaf that listens with that program, the handshake of a hub, compression on TCP, a request to a GWebCache, searches, transfers and tests on a public network. Each needs a plan of its own.

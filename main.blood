@@ -10,6 +10,9 @@ const MAX_ECHO_BYTES: u64 = 40
 /// keeps the argument and the answer short. The limit of the codec is larger.
 const MAX_INPUT_BYTES: u64 = 4096
 
+/// How many bytes of standard input are read at a time.
+const PIECE_BYTES: u64 = 4096
+
 /// What one invocation asks for. It borrows its text from the arguments.
 pub enum Request {
     Help,
@@ -17,6 +20,8 @@ pub enum Request {
     Decode { text: view str },
     Inspect { text: view str },
     Tree { text: view str },
+    /// Read an answer of a web cache. Its bytes come from standard input, not from here.
+    Answer,
     Unknown { argument: view str },
     Missing { after: str },
     TooMany { argument: view str },
@@ -37,6 +42,9 @@ pub fn parse(args: Vec<str>) -> Request {
     }
     if args[0] == "packet" {
         return parse_packet(args)
+    }
+    if args[0] == "gwc" {
+        return parse_gwc(args)
     }
     if args[0] != "--help" && args[0] != "--version" {
         return .Unknown { argument: args[0] }
@@ -67,8 +75,18 @@ fn parse_packet(args: Vec<str>) -> Request {
     if args[1] == "tree" { .Tree { text: args[2] } } else { .Inspect { text: args[2] } }
 }
 
+fn parse_gwc(args: Vec<str>) -> Request {
+    if args.len() == 1 {
+        return .Missing { after: "gwc" }
+    }
+    if args[1] != "inspect" {
+        return .Unknown { argument: args[1] }
+    }
+    if args.len() > 2 { .TooMany { argument: args[2] } } else { .Answer }
+}
+
 fn help_text() -> str {
-    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n       g2ctl packet decode HEX\n       g2ctl packet inspect HEX\n       g2ctl packet tree HEX\n\nCommands:\n  packet decode HEX   Read one empty ping (/PI) or pong (/PO), show how it is\n                      encoded and rebuild its bytes\n  packet inspect HEX  Read the frame of any one whole packet, show its fields\n                      and rebuild its bytes. The body is not interpreted\n  packet tree HEX     Read a whole packet and the packets inside it, show one\n                      line for each and rebuild the bytes\n\nHEX is one argument, with one space between the pairs: \"08 50 49\"\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n"
+    "g2ctl - study Gnutella2 packet encoding and evaluate the Blood toolchain, offline\n\n$STATUS\nNot for production use. Do not connect it to public peers.\n\nUsage: g2ctl [--help | --version]\n       g2ctl packet decode HEX\n       g2ctl packet inspect HEX\n       g2ctl packet tree HEX\n       g2ctl gwc inspect\n\nCommands:\n  packet decode HEX   Read one empty ping (/PI) or pong (/PO), show how it is\n                      encoded and rebuild its bytes\n  packet inspect HEX  Read the frame of any one whole packet, show its fields\n                      and rebuild its bytes. The body is not interpreted\n  packet tree HEX     Read a whole packet and the packets inside it, show one\n                      line for each and rebuild the bytes\n  gwc inspect         Read the body of one GWebCache answer for Gnutella2 from\n                      standard input and list its hosts, each address once.\n                      It contacts nobody\n\nHEX is one argument, with one space between the pairs: \"08 50 49\"\n\nOptions:\n  --help     Show this help\n  --version  Show the name and the project status\n"
 }
 
 fn success(text: str) -> Reply {
@@ -91,7 +109,7 @@ fn echo(argument: view str) -> str {
     argument.clone()
 }
 
-/// Chooses the answer to a request.
+/// Chooses the answer to a request whose text is in its arguments.
 pub fn respond(request: Request) -> Reply {
     match request {
         .Help => success(help_text()),
@@ -99,6 +117,7 @@ pub fn respond(request: Request) -> Reply {
         .Decode { text } => decode(text),
         .Inspect { text } => inspect(text),
         .Tree { text } => tree(text),
+        .Answer => internal_error("this command reads standard input"),
         .Unknown { argument } => usage_error("unknown argument: ${echo(argument)}"),
         .Missing { after } => usage_error("missing argument after '$after'"),
         .TooMany { argument } => usage_error("unexpected extra argument: ${echo(argument)}"),
@@ -194,6 +213,57 @@ pub fn report_tree(nodes: [g2ctl.tree.Node], places: [g2ctl.tree.Place], input: 
     success(text)
 }
 
+/// Shows what a whole answer of a web cache says: one line of counts, then one for each
+/// candidate. It repeats no text of the cache.
+pub fn report_answer(answer: g2ctl.gwc.Answer) -> Reply {
+    let network = if answer.names_network { "gnutella2" } else { "unstated" }
+    let count = answer.candidates.len()
+    let text = "network=$network hosts=${answer.hosts} duplicates=${answer.hosts - count} candidates=$count caches=${answer.caches} other=${answer.others}\n"
+    for one in answer.candidates {
+        text.push("candidate=${one.ip[0]}.${one.ip[1]}.${one.ip[2]}.${one.ip[3]}:${one.port} lowest_age=${one.age}\n")
+    }
+    success(text)
+}
+
+/// Says why there is no answer, and in which line.
+pub fn refuse_answer(problem: g2ctl.gwc.Problem) -> Reply {
+    let line = problem.line
+    input_error(match problem.reason {
+        .Empty => "invalid GWC answer: it has no line with text",
+        .NotALine => "invalid GWC answer: line $line does not start with a letter or digit and a bar",
+        .ControlByte => "invalid GWC answer: line $line has a control byte",
+        .NoLineEnd => "invalid GWC answer: line $line has no line end, so it may be cut short",
+        .BadAddress => "invalid GWC answer: the host in line $line is not an IPv4 address in decimal with a port",
+        .BadPort => "invalid GWC answer: the port in line $line is not a number from 1 to 65535",
+        .BadAge => "invalid GWC answer: the age in line $line is not a number of seconds that fits 32 bits",
+        .NoUrl => "invalid GWC answer: the cache in line $line has no address",
+        .NoPongName => "invalid GWC answer: the pong in line $line has no name",
+        .NoPong => "invalid GWC answer: it has no pong, and the request asks for one",
+        .WrongNetwork => "another network: line $line says that the cache does not serve gnutella2",
+        .CacheError => "the cache reports an error in line $line",
+        .AsksRemoval => "the cache asks to be forgotten in line $line",
+        .BodyTooLong => "outside this experiment: the answer is longer than ${g2ctl.gwc.MAX_BODY_BYTES} bytes",
+        .LineTooLong => "outside this experiment: line $line is longer than ${g2ctl.gwc.MAX_LINE_BYTES} bytes",
+        .TooManyLines => "outside this experiment: there are more than ${g2ctl.gwc.MAX_LINES} lines",
+        .TooManyCandidates => "outside this experiment: there are more than ${g2ctl.gwc.MAX_CANDIDATES} different hosts, from line $line on",
+    })
+}
+
+/// Reads standard input to its end, or to the first problem, and answers only then.
+fn read_answer() -> Reply needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reader = g2ctl.gwc.Reader {}
+    let piece = std.bytes.Bytes.with_capacity(PIECE_BYTES)
+    while true {
+        piece.clear()
+        if std.sys.Stdio.read_in_max(mut piece, PIECE_BYTES)? == 0 { break }
+        if !g2ctl.gwc.feed(mut reader, piece.view_of()) { break }
+    }
+    match try g2ctl.gwc.finish(move reader) {
+        .Ok(answer) => report_answer(answer),
+        .Err(problem) => refuse_answer(problem),
+    }
+}
+
 fn name_hex(form: g2ctl.frame.Form) -> str {
     let text = ""
     std.enc.push_hex_in(mut text, form.name, form.name.len(), .Upper)
@@ -243,7 +313,15 @@ fn explain_scope(reason: g2ctl.packet.OutOfScope) -> str {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let reply = respond(parse(std.os.args()))
+    let request = parse(std.os.args())
+    let reply = if request is .Answer {
+        match try read_answer() {
+            .Ok(reply) => reply,
+            .Err(_) => Reply { text: "g2ctl: cannot read standard input\n", is_error: true, exit_code: 1 },
+        }
+    } else {
+        respond(request)
+    }
     if reply.is_error {
         std.sys.Stdio.write_err_bytes(reply.text)?
     } else {

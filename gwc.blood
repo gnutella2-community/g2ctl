@@ -1,0 +1,242 @@
+/// Reads the body of one answer of a GWebCache, version 2, to a request for Gnutella2 hosts.
+///
+/// The bytes come in pieces of any size, and the answer is there only after the end, or not at
+/// all. Nothing here sends a request, looks up a name or contacts an address, and a candidate
+/// is only an address in the right form. docs/research.md has the rules and the reasons.
+namespace g2ctl.gwc
+
+pub const MAX_BODY_BYTES: u64 = 65536
+/// The longest line, without its end.
+pub const MAX_LINE_BYTES: u64 = 1024
+/// The most lines, empty ones too.
+pub const MAX_LINES: u64 = 256
+/// The most different addresses.
+pub const MAX_CANDIDATES: u64 = 64
+/// A year, in seconds. A higher age is reported as this one.
+pub const MAX_AGE: u64 = 31536000
+
+const CR: u8 = 13
+const LF: u8 = 10
+const BAR: u8 = 124
+const COLON: u8 = 58
+const DOT: u8 = 46
+const HYPHEN: u8 = 45
+
+/// One address of the answer, with the lowest age that the answer gives for it.
+@derive(Copy, Eq, Show) pub struct Candidate { pub ip: [u8; 4], pub port: u16, pub age: u32 }
+
+/// What a whole, accepted answer says.
+@derive(Eq, Show) pub struct Answer {
+    /// The different addresses, in the order in which each came first.
+    pub candidates: Vec<Candidate> = [],
+    /// The lines with a host, repeated ones too.
+    pub hosts: u64 = 0,
+    /// The lines with the http:// address of a cache.
+    pub caches: u64 = 0,
+    /// The lines in the right form that this reader makes no use of.
+    pub others: u64 = 0,
+    /// Whether a line names gnutella2. If not, no line says which networks the cache has.
+    pub names_network: bool = false,
+}
+
+/// Why there is no answer.
+@derive(Copy, Eq, Show) pub enum Reason {
+    Empty,
+    NotALine,
+    ControlByte,
+    NoLineEnd,
+    BadAddress,
+    BadPort,
+    BadAge,
+    NoUrl,
+    NoPongName,
+    NoPong,
+    WrongNetwork,
+    CacheError,
+    AsksRemoval,
+    BodyTooLong,
+    LineTooLong,
+    TooManyLines,
+    TooManyCandidates,
+}
+
+/// The first problem in the body, and the number of its line. For `Empty` and `NoPong` it is
+/// the number of lines.
+@derive(Copy, Eq, Show) pub struct Problem { pub reason: Reason, pub line: u64 }
+
+/// A body on its way in. What it holds stays private until `finish`.
+pub struct Reader {
+    answer: Answer = Answer {},
+    line: Vec<u8> = [],
+    /// The bytes and the whole lines so far.
+    bytes: u64 = 0,
+    lines: u64 = 0,
+    /// The last byte was a CR, so an LF now belongs to the same line end.
+    after_cr: bool = false,
+    has_text: bool = false,
+    has_pong: bool = false,
+    problem: Option<Problem> = .None,
+}
+
+/// Takes the next bytes of the body. It returns false when no later byte can change the
+/// result, because there is a problem already, and then it does not look at them.
+pub fn feed(mut r: Reader, bytes: [u8]) -> bool {
+    for byte in bytes {
+        if r.problem.is_some() { break }
+        let line = r.lines + 1
+        take_byte(mut r, byte) catch { reason => {
+            r.problem = .Some(Problem { reason, line })
+            r.answer = Answer {}
+            r.line = []
+        } }
+    }
+    r.problem.is_none()
+}
+
+/// Says that the body is over, and gives the answer or the first problem. It uses the reader
+/// up, so a second call, or more bytes after this one, do not compile.
+pub fn finish(move r: Reader) -> Answer fails { Problem } {
+    if r.problem is .Some(problem) { fail problem }
+    if r.line.len() > 0 { fail Problem { reason: .NoLineEnd, line: r.lines + 1 } }
+    if !r.has_text { fail Problem { reason: .Empty, line: r.lines } }
+    if !r.has_pong { fail Problem { reason: .NoPong, line: r.lines } }
+    r.answer
+}
+
+fn take_byte(mut r: Reader, byte: u8) fails { Reason } {
+    if r.bytes == MAX_BODY_BYTES { fail .BodyTooLong }
+    r.bytes += 1
+    let ends_cr = r.after_cr && byte == LF
+    r.after_cr = byte == CR
+    if ends_cr { return }
+    if byte == CR || byte == LF { return end_line(mut r)? }
+    if byte < 32 || byte == 127 { fail .ControlByte }
+    if r.line.len() == MAX_LINE_BYTES { fail .LineTooLong }
+    r.line.push(byte)
+}
+
+fn end_line(mut r: Reader) fails { Reason } {
+    if r.lines == MAX_LINES { fail .TooManyLines }
+    r.lines += 1
+    if r.line.len() == 0 { return }
+    r.has_text = true
+    let line = std.mem.take(mut r.line)
+    read_line(mut r, line)?
+    line.clear()
+    r.line = line
+}
+
+fn read_line(mut r: Reader, line: [u8]) fails { Reason } {
+    if line.len() >= 5 && is_word(line[0..5], "ERROR") { fail .CacheError }
+    if line.len() < 2 || line[1] != BAR || !std.text.is_ascii_alnum(line[0]) { fail .NotALine }
+    if is_word(line[0..1], "h") { return read_host(mut r.answer, line)? }
+    if is_word(line[0..1], "u") { return read_url(mut r.answer, line)? }
+    if is_word(line[0..1], "i") { return read_information(mut r, line)? }
+    r.answer.others += 1
+}
+
+/// `h|address:port|age`, and more fields that are not looked at.
+fn read_host(mut answer: Answer, line: [u8]) fails { Reason } {
+    let place = part(line, BAR, 1) ?? ""
+    let colon = std.bytes.find_byte(place, 0, place.len(), COLON)
+    if colon == place.len() { fail .BadAddress }
+    let ip = read_ip(place[0..colon])?
+    let port = decimal(place[colon + 1..place.len()]) ?? 0
+    if port == 0 || port > 65535 { fail .BadPort }
+    let age = decimal(part(line, BAR, 2) ?? "") ?? std.u64.MAX
+    if age > 4294967295 { fail .BadAge }
+    answer.hosts += 1
+    let found = Candidate { ip, port: port.to_u16(), age: std.num.min(age, MAX_AGE).to_u32() }
+    for known in mut answer.candidates {
+        if known.ip == found.ip && known.port == found.port {
+            known.age = std.num.min(known.age, found.age)
+            return
+        }
+    }
+    if answer.candidates.len() == MAX_CANDIDATES { fail .TooManyCandidates }
+    answer.candidates.push(found)
+}
+
+/// Four decimal numbers from 0 to 255 with dots between them, and nothing else. Whether the
+/// address is one that a program may contact is not decided here.
+fn read_ip(text: [u8]) -> [u8; 4] fails { Reason } {
+    let ip = [0u8; 4]
+    for i in 0..4u64 {
+        let number = decimal(part(text, DOT, i) ?? "") ?? 256
+        if number > 255 { fail .BadAddress }
+        ip[i] = number.to_u8()
+    }
+    if part(text, DOT, 4).is_some() { fail .BadAddress }
+    ip
+}
+
+/// `u|address of a cache|age`. The address is not kept, and its age is not read.
+fn read_url(mut answer: Answer, line: [u8]) fails { Reason } {
+    let url = part(line, BAR, 1) ?? ""
+    if url.len() == 0 { fail .NoUrl }
+    if url.len() > 7 && is_word(url[0..7], "http://") { answer.caches += 1 } else { answer.others += 1 }
+}
+
+/// `i|word|...`, what the cache says of itself.
+fn read_information(mut r: Reader, line: [u8]) fails { Reason } {
+    let word = part(line, BAR, 1) ?? ""
+    let value = part(line, BAR, 2) ?? ""
+    if is_word(word, "net-not-supported") { fail .WrongNetwork }
+    if is_word(word, "error") { fail .CacheError }
+    if is_word(word, "force") && is_word(value, "remove") { fail .AsksRemoval }
+    if is_word(word, "pong") {
+        if part(line, BAR, 2).is_none() { fail .NoPongName }
+        r.has_pong = true
+        return read_networks(mut r.answer, part(line, BAR, 3) ?? "", HYPHEN)?
+    }
+    if is_word(word, "nets") { return read_networks(mut r.answer, value, HYPHEN)? }
+    if is_word(word, "networks") {
+        // One network in each field from here on.
+        let first = std.num.min("i|networks|".len(), line.len())
+        return read_networks(mut r.answer, line[first..line.len()], BAR)?
+    }
+    r.answer.others += 1
+}
+
+/// The networks of a cache. An empty text names none. Any other must name gnutella2, as a
+/// whole part: gnutella is another network.
+fn read_networks(mut answer: Answer, text: [u8], separator: u8) fails { Reason } {
+    if text.len() == 0 { return }
+    let start: u64 = 0
+    while start <= text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), separator)
+        if is_word(text[start..end], "gnutella2") {
+            answer.names_network = true
+            return
+        }
+        start = end + 1
+    }
+    fail .WrongNetwork
+}
+
+/// The part with this index, from 0, of a text with a separator between its parts.
+fn part(text: [u8], separator: u8, index: u64) -> Option<[u8]> {
+    let start: u64 = 0
+    for _ in 0..index {
+        let end = std.bytes.find_byte(text, start, text.len(), separator)
+        if end == text.len() { return .None }
+        start = end + 1
+    }
+    .Some(text[start..std.bytes.find_byte(text, start, text.len(), separator)])
+}
+
+/// A whole number of one to ten decimal digits, without a sign, a space or a leading zero.
+fn decimal(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 10 || (text[0] == 48 && text.len() > 1) { return .None }
+    let number: u64 = 0
+    for digit in text {
+        if digit < 48 || digit > 57 { return .None }
+        number = number * 10 + (digit - 48).to_u64()
+    }
+    .Some(number)
+}
+
+/// Whether the text is this word, in any case.
+fn is_word(text: [u8], word: str) -> bool {
+    text.len() == word.len() && std.bytes.eq_ignore_ascii_case(text, 0, text.len(), word)
+}
