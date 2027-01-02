@@ -23,10 +23,16 @@ pub linear struct Attempt { priv hub: g2ctl.gwc.Candidate, priv tries: u64, priv
     Active,
     TcpRefused,
     TcpTimedOut,
+    /// The hub refused with the code 503. Whether that is about the hub or this leaf is not known.
+    Said503,
+    /// The node accepts, and does not agree on Gnutella2.
+    NoGnutella2,
+    /// The node accepts, and does not say that it is a hub.
+    NoHub,
     /// The stop signal came during the attempt.
     Stopped,
     LocalError,
-    /// The hub answered, and does not take this leaf.
+    /// The hub refused with another code.
     HubRefused,
     ProtocolError,
 }
@@ -62,18 +68,24 @@ priv fn start(answer: g2ctl.gwc.Answer, permits: [Permit], stopped: bool) -> Tur
     propose(move left, 0, stopped)
 }
 
+/// The end of the plan that comes with this outcome. Without one, another hub may follow. That is
+/// always the first one left in the order of the plan: a hub that a refusal names changes nothing.
+priv fn end_with(outcome: Outcome) -> Option<End> {
+    match outcome {
+        .TcpRefused | .TcpTimedOut | .Said503 | .NoGnutella2 | .NoHub => .None,
+        .Active => .Some(.Active),
+        .Stopped => .Some(.Stopped),
+        .LocalError => .Some(.LocalError),
+        .HubRefused => .Some(.HubRefused),
+        .ProtocolError => .Some(.ProtocolError),
+    }
+}
+
 /// Takes the outcome of the attempt. `stopped` says whether the stop signal is there now. It
 /// counts only where another hub would be proposed.
 priv fn report(move attempt: Attempt, outcome: Outcome, stopped: bool) -> Turn {
     let Attempt { hub: _, tries, left } = attempt
-    match outcome {
-        .TcpRefused | .TcpTimedOut => propose(move left, tries, stopped),
-        .Active => .Over { end: .Active },
-        .Stopped => .Over { end: .Stopped },
-        .LocalError => .Over { end: .LocalError },
-        .HubRefused => .Over { end: .HubRefused },
-        .ProtocolError => .Over { end: .ProtocolError },
-    }
+    if end_with(outcome) is .Some(end) { .Over { end } } else { propose(move left, tries, stopped) }
 }
 
 priv fn is_permitted(permits: [Permit], one: g2ctl.gwc.Candidate) -> bool {

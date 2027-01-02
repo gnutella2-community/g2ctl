@@ -39,6 +39,17 @@ pub struct Identity {
     Role,
 }
 
+/// How a whole second block says, without a doubt, that this node does not take this leaf
+/// into a Gnutella2 session. It does not say why: a 503 can be about the node or the leaf.
+@derive(Copy, Eq, Show) pub enum Declined {
+    /// It refuses, with the code 503.
+    Code503,
+    /// It accepts, and Gnutella2 is not agreed in both directions.
+    NoGnutella2,
+    /// It accepts Gnutella2, and does not say that it is a hub.
+    NoHub,
+}
+
 /// The third block.
 priv const CONFIRMATION: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
 
@@ -91,40 +102,98 @@ priv fn check_answer(block: [u8]) -> () fails { Reason } {
     if code != 200 {
         fail .Refused { code }
     }
-    let hub = Role { said: .None, conflict: false }
-    let hub_needed = hub
-    let encoded = false
-    let offers = false
-    let confirms: Option<bool> = .None
-    let at = status_end + 2
+    if problem_of(read_headers(block, status_end + 2)?) is .Some(problem) {
+        fail .BadAnswer { problem }
+    }
+}
+
+/// Reads the code of a whole second block, if its status line has one.
+priv fn code_of(block: [u8]) -> Option<u64> {
+    match try read_code(block[0..std.bytes.find(block, 0, block.len(), "\r\n")]) {
+        .Ok(code) => .Some(code),
+        .Err(_) => .None,
+    }
+}
+
+/// Says whether a whole second block declines without a doubt, and how. Nothing is said of a
+/// block with a control character in its status line, with a line that is no header, or with
+/// two headers that contradict each other, not even if its code is 503. A 503 needs none of
+/// the headers that an acceptance has.
+priv fn declined(block: [u8]) -> Option<Declined> {
+    let status_end = std.bytes.find(block, 0, block.len(), "\r\n")
+    let .Ok(headers) = try read_headers(block, status_end + 2) else { return .None }
+    if !is_line(block[0..status_end]) || headers.contradict() {
+        return .None
+    }
+    let code = code_of(block) ?? 0
+    if code == 503 {
+        return .Some(.Code503)
+    }
+    if code != 200 {
+        return .None
+    }
+    match problem_of(headers) {
+        .Some(.Protocol) => .Some(.NoGnutella2),
+        .Some(.Role) => .Some(.NoHub),
+        _ => .None,
+    }
+}
+
+/// What the headers of a second block say, as far as this leaf reads them.
+@derive(Copy) struct Headers {
+    hub: Role = Role { said: .None, conflict: false },
+    hub_needed: Role = Role { said: .None, conflict: false },
+    encoded: bool = false,
+    offers: bool = false,
+    confirms: Option<bool> = .None,
+    /// One content type is Gnutella2 and another one is not.
+    two_types: bool = false,
+}
+
+priv fn Headers.contradict(headers: Headers) -> bool {
+    headers.hub.conflict || headers.hub_needed.conflict || headers.two_types
+}
+
+/// Reads the headers, which begin at `start` and end with the empty line of the block.
+priv fn read_headers(block: [u8], start: u64) -> Headers fails { Reason } {
+    let h = Headers {}
+    let at = start
     while at < block.len() - 2 {
         let end = std.bytes.find(block, at, block.len(), "\r\n")
         let header = split_header(block[at..end])?
         at = end + 2
         if is_text(header.name, "Accept") {
-            offers = offers || lists(header.value, GNUTELLA2)
+            h.offers = h.offers || lists(header.value, GNUTELLA2)
         } else if is_text(header.name, "Content-Type") {
-            confirms = .Some((confirms ?? true) && is_text(header.value, GNUTELLA2))
+            let is_gnutella2 = is_text(header.value, GNUTELLA2)
+            h.two_types = h.two_types || (h.confirms ?? is_gnutella2) != is_gnutella2
+            h.confirms = .Some((h.confirms ?? true) && is_gnutella2)
         } else if is_text(header.name, "Content-Encoding") {
-            encoded = true
+            h.encoded = true
         } else if is_text(header.name, "X-Hub") || is_text(header.name, "X-Ultrapeer") {
-            hub.add(header.value)?
+            h.hub.add(header.value)?
         } else if is_text(header.name, "X-Hub-Needed") || is_text(header.name, "X-Ultrapeer-Needed") {
-            hub_needed.add(header.value)?
+            h.hub_needed.add(header.value)?
         }
     }
-    if hub.conflict || hub_needed.conflict {
-        fail .BadAnswer { problem: .RoleConflict }
+    h
+}
+
+/// Why this leaf does not go on after an acceptance with these headers.
+priv fn problem_of(headers: Headers) -> Option<Problem> {
+    if headers.hub.conflict || headers.hub_needed.conflict {
+        return .Some(.RoleConflict)
     }
-    if encoded {
-        fail .BadAnswer { problem: .Encoding }
+    if headers.encoded {
+        return .Some(.Encoding)
     }
-    if !offers || !(confirms ?? false) {
-        fail .BadAnswer { problem: .Protocol }
+    if !headers.offers || !(headers.confirms ?? false) {
+        return .Some(.Protocol)
     }
-    if !(hub.said ?? false) {
-        fail .BadAnswer { problem: .Role }
+    if !(headers.hub.said ?? false) {
+        return .Some(.Role)
     }
+    .None
 }
 
 /// Reads the three digits of the code. The text after them is for people.

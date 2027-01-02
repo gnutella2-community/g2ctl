@@ -59,16 +59,23 @@ fn calls_of(ports: [u16]) -> Vec<str> {
     calls
 }
 
-/// What the report says of one attempt, the first with leaf port 40001.
-fn part(port: u16, outcome: str, leaf: u64, pings: u64, ended: str) -> str {
-    " hub=127.0.0.1:$port age=${(port - 41000).to_u64() * 10} attempt=Outcome.$outcome leaf=127.0.0.1:$leaf tries=1 pings=$pings pongs=0 others=0 held=0 outcome=Outcome.$ended"
+/// The place of this port in `PORTS`, which is not its place in the plan.
+fn permit_of(port: u16) -> u64 { if port == B { 1 } else if port == C { 2 } else { 3 } }
+
+/// What the report says of one attempt, the first with leaf port 40001. `came` is how far it came,
+/// and the code of the answer.
+fn part(port: u16, came: str, why: str, leaf: u64, pings: u64, ended: str) -> str {
+    " try=${leaf - 40000} permit=${permit_of(port)} age=${(port - 41000).to_u64() * 10} phase=Phase.$came why=Outcome.$why tries=1 pings=$pings pongs=0 others=0 held=0 outcome=Outcome.$ended"
 }
 
+const NO_CONNECTION: str = "Connect code=none"
+const NO_ANSWER: str = "Handshake code=none"
+const IN_SESSION: str = "Session code=200"
 const REFUSED: str = "NotConnected { reason: Connection refused }"
 
 fn over_as(reason: str) -> str { "Over { end: End { reason: Reason.$reason, unread: 0, unsent: 0 } }" }
 
-fn no_to(port: u16, leaf: u64) -> str { part(port, "TcpRefused", leaf, 0, REFUSED) }
+fn no_to(port: u16, leaf: u64) -> str { part(port, NO_CONNECTION, "TcpRefused", leaf, 0, REFUSED) }
 
 fn check_went(name: str, went: Went, calls: Vec<str>, line: str, code: u8) needs { std.test.Asserts } {
     std.test.assert_eq("$name, calls", went.seen.calls, calls)
@@ -80,7 +87,7 @@ fn check_went(name: str, went: Went, calls: Vec<str>, line: str, code: u8) needs
 
 /// The session with B after A, with a whole exchange.
 fn good_b(pings: u64, exchange: str) -> str {
-    " hub=127.0.0.1:41002 age=20 attempt=Outcome.Active exchange=$exchange leaf=127.0.0.1:40002 tries=1 pings=$pings pongs=0 others=0 held=0 outcome=Outcome.${over_as("Closed")} plan=End.Active"
+    "${part(B, IN_SESSION, "Active exchange=$exchange", 40002, pings, over_as("Closed"))} plan=End.Active"
 }
 
 test "A refuses the connection, B gets the session, and nobody asks C" {
@@ -112,7 +119,7 @@ test "a connection that does not open in time leads to B, which has its whole ti
     slow.opens_at = .Some(7910)
     slow.cues[0].delay = 9900
     let went = go(to([silent(), move slow]))
-    check_went("B", went, calls_of([A, B]), "$HEARD${part(A, "TcpTimedOut", 40001, 0, "ConnectTimedOut")}${good_b(1, "answered")}", 0)
+    check_went("B", went, calls_of([A, B]), "$HEARD${part(A, NO_CONNECTION, "TcpTimedOut", 40001, 0, "ConnectTimedOut")}${good_b(1, "answered")}", 0)
     std.test.assert_eq("time", went.seen.now, 17810)
 }
 
@@ -121,22 +128,17 @@ test "a late event of A is not taken for one of B, which has the same descriptor
     slow.opens_at = .Some(6000)
     let trip = to([silent(), move slow])
     trip.late_at = .Some(5000)
-    check_went("B", go(move trip), calls_of([A, B]), "$HEARD${part(A, "TcpTimedOut", 40001, 0, "ConnectTimedOut")}${good_b(1, "answered")}", 0)
+    check_went("B", go(move trip), calls_of([A, B]), "$HEARD${part(A, NO_CONNECTION, "TcpTimedOut", 40001, 0, "ConnectTimedOut")}${good_b(1, "answered")}", 0)
 }
 
-test "once A has opened the connection, nobody else is tried" {
-    check_went("503 that names B and C", go(to([busy(), good_hub(), good_hub()])), calls_of([A]), "$HEARD${part(A, "HubRefused", 40001, 0, over_as("Refused { code: 503 }"))} plan=End.HubRefused", 1)
+test "when A opens the connection and gives no whole answer, nobody else is tried" {
     let quiet = go(to([World {}, good_hub(), good_hub()]))
-    check_went("silence", quiet, calls_of([A]), "$HEARD${part(A, "ProtocolError", 40001, 0, over_as("TimedOut { on: Timeout.Answer }"))} plan=End.ProtocolError", 1)
+    check_went("silence", quiet, calls_of([A]), "$HEARD${part(A, NO_ANSWER, "ProtocolError", 40001, 0, over_as("TimedOut { on: Timeout.Answer }"))} plan=End.ProtocolError", 1)
     std.test.assert_eq("time", quiet.seen.now, 10010)
     let ended = World { cues: [Cue { after: HELLO.len(), delay: 0, act: .Close }] }
-    check_went("end", go(to([move ended, good_hub()])), calls_of([A]), "$HEARD${part(A, "ProtocolError", 40001, 0, over_as("CutShort"))} plan=End.ProtocolError", 1)
+    check_went("end", go(to([move ended, good_hub()])), calls_of([A]), "$HEARD${part(A, NO_ANSWER, "ProtocolError", 40001, 0, over_as("CutShort"))} plan=End.ProtocolError", 1)
     let reset = World { cues: [Cue { after: HELLO.len(), delay: 0, act: .Reset }] }
-    check_went("reset", go(to([move reset, good_hub()])), calls_of([A]), "$HEARD${part(A, "ProtocolError", 40001, 0, over_as("Failed"))} plan=End.ProtocolError", 1)
-    let other = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of("GNUTELLA/0.6 200 OK\r\nX-Hub: True\r\n\r\n") }] }
-    let went = go(to([move other, good_hub()]))
-    std.test.assert_eq("no Gnutella2, calls", went.seen.calls, calls_of([A]))
-    assert went.line.contains("attempt=Outcome.ProtocolError") && went.line.ends_with(" plan=End.ProtocolError\n")
+    check_went("reset", go(to([move reset, good_hub()])), calls_of([A]), "$HEARD${part(A, NO_ANSWER, "ProtocolError", 40001, 0, over_as("Failed"))} plan=End.ProtocolError", 1)
 }
 
 test "a stop counts at every place" {
@@ -149,21 +151,21 @@ test "a stop counts at every place" {
     check_went("between A and B", go(to([refusing(), move between])), calls_of([A]), "$HEARD${no_to(A, 40001)} plan=End.Stopped", 1)
     let connecting = silent()
     connecting.stop_at = .Some(500)
-    check_went("while B connects", go(to([refusing(), move connecting, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${part(B, "Stopped", 40002, 0, "ConnectCancelled")} plan=End.Stopped", 1)
+    check_went("while B connects", go(to([refusing(), move connecting, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${part(B, NO_CONNECTION, "Stopped", 40002, 0, "ConnectCancelled")} plan=End.Stopped", 1)
     let greeted = World { stop_at: .Some(500) }
-    check_went("in the handshake with B", go(to([refusing(), move greeted, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${part(B, "Stopped", 40002, 0, over_as("Cancelled"))} plan=End.Stopped", 1)
+    check_went("in the handshake with B", go(to([refusing(), move greeted, good_hub()])), calls_of([A, B]), "$HEARD${no_to(A, 40001)}${part(B, NO_ANSWER, "Stopped", 40002, 0, over_as("Cancelled"))} plan=End.Stopped", 1)
 }
 
 test "an error on this side ends the plan" {
     let full = World { listen_errors: [std.os.EMFILE] }
-    check_went("no listener", go(to([move full, good_hub()])), ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:0"], "$HEARD hub=127.0.0.1:41001 age=10 attempt=Outcome.LocalError unbound=Transport.Tcp tries=1 error=Too many open files plan=End.LocalError", 1)
+    check_went("no listener", go(to([move full, good_hub()])), ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:0"], "$HEARD try=1 permit=3 age=10 phase=Phase.Setup code=none why=Outcome.LocalError unbound=Transport.Tcp tries=1 error=Too many open files plan=End.LocalError", 1)
     let calls = calls_of([A])
     calls.push("listen 127.0.0.1:0")
     let later = World { listen_errors: [0, std.os.EMFILE] }
-    check_went("no second listener", go(to([refusing(), move later])), calls, "$HEARD${no_to(A, 40001)} hub=127.0.0.1:41002 age=20 attempt=Outcome.LocalError unbound=Transport.Tcp tries=1 error=Too many open files plan=End.LocalError", 1)
+    check_went("no second listener", go(to([refusing(), move later])), calls, "$HEARD${no_to(A, 40001)} try=2 permit=1 age=20 phase=Phase.Setup code=none why=Outcome.LocalError unbound=Transport.Tcp tries=1 error=Too many open files plan=End.LocalError", 1)
     // There is no socket to close when the system refuses to begin a connection.
     let lost: Vec<str> = ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:0", "bind 127.0.0.1:40001", "connect 127.0.0.1:41001", "close datagrams", "close listener"]
-    check_went("no route", go(to([World { dial: .Fails }, good_hub()])), lost, "$HEARD${part(A, "LocalError", 40001, 0, "NotConnected { reason: Network is unreachable }")} plan=End.LocalError", 1)
+    check_went("no route", go(to([World { dial: .Fails }, good_hub()])), lost, "$HEARD${part(A, NO_CONNECTION, "LocalError", 40001, 0, "NotConnected { reason: Network is unreachable }")} plan=End.LocalError", 1)
 }
 
 test "after three refusals the list is exhausted" {
@@ -204,7 +206,7 @@ test "whichever wait fails, all is closed, and no other hub is tried" {
             // From the last byte of the confirmation on, the success stays.
             let active = hubs.len() == 3 && went.seen.got.len() >= confirmed()
             let end = if active { "Active" } else { "LocalError" }
-            assert went.line.ends_with(" plan=End.$end\n") && went.line.contains("attempt=Outcome.Active") == active
+            assert went.line.ends_with(" plan=End.$end\n") && went.line.contains("why=Outcome.Active") == active
         }
         if hubs.len() > 2 { std.test.assert_eq("the last one", hubs[2], "connect 127.0.0.1:41002") }
     }
@@ -233,10 +235,10 @@ test "a generated row of hubs is tried up to the first that does not lead on" (s
         calls.push(port)
         match kind {
             0 | 1 | 2 => line.push(no_to(port, leaf)),
-            3 | 4 => line.push(part(port, "TcpTimedOut", leaf, 0, "ConnectTimedOut")),
-            5 => { line.push(part(port, "HubRefused", leaf, 0, over_as("Refused { code: 503 }"))); end = "HubRefused"; over = true }
-            6 => { line.push(part(port, "ProtocolError", leaf, 0, over_as("CutShort"))); end = "ProtocolError"; over = true }
-            _ => { line.push(part(port, "Active exchange=answered", leaf, 1, over_as("Closed"))); end = "Active"; over = true; code = 0 }
+            3 | 4 => line.push(part(port, NO_CONNECTION, "TcpTimedOut", leaf, 0, "ConnectTimedOut")),
+            5 => line.push(part(port, "Handshake code=503", "Said503", leaf, 0, over_as("Refused { code: 503 }"))),
+            6 => { line.push(part(port, NO_ANSWER, "ProtocolError", leaf, 0, over_as("CutShort"))); end = "ProtocolError"; over = true }
+            _ => { line.push(part(port, IN_SESSION, "Active exchange=answered", leaf, 1, over_as("Closed"))); end = "Active"; over = true; code = 0 }
         }
     }
     hubs.push(World {})

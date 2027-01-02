@@ -105,7 +105,9 @@ layer WireOfTrip(move trip: Trip): Wire {
     fn seen() -> Seen {
         std.sync.Shared.with_mutex<Trip, Seen>(state, |mut t: Trip| -> Seen {
             let w = t.worlds[t.at].clone()
-            Seen { got: w.got, now: world_ms(t.worlds[t.at]), waits: t.waits, left_when_full: 0, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: "", calls: w.calls, letters: w.letters }
+            let earlier: Vec<Vec<u8>> = []
+            for i in 0..t.at { earlier.push(t.worlds[i].got.clone()) }
+            Seen { got: w.got, now: world_ms(t.worlds[t.at]), waits: t.waits, left_when_full: 0, sockets_closed: w.sockets_closed, queues_closed: w.queues_closed, address: "", calls: w.calls, letters: w.letters, earlier }
         })
     }
 }

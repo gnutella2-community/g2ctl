@@ -121,6 +121,8 @@ struct Seen {
     address: str,
     calls: Vec<str>,
     letters: Vec<Letter>,
+    /// What each other end got, of those before the last one. Only a script of several has them.
+    earlier: Vec<Vec<u8>> = [],
 }
 
 fn world_ms(w: World) -> u64 { w.now_ns / 1000000 }

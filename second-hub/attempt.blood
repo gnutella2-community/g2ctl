@@ -28,6 +28,39 @@ const HERE: [u8; 4] = [127, 0, 0, 1]
 /// `ending` has the packets and the end that came after.
 @derive(Eq) pub struct Tried { pub port: u16, pub age: u32, pub outcome: Outcome, pub ending: Ending }
 
+/// How far an attempt came.
+@derive(Copy, Eq, Show) pub enum Phase {
+    /// The leaf did not connect.
+    Setup,
+    Connect,
+    /// The connection was open, and the session did not become active.
+    Handshake,
+    Session,
+    /// The system did not let the leaf wait.
+    Unknown,
+}
+
+pub fn phase_of(one: Tried) -> Phase {
+    if one.outcome == .Active { return .Session }
+    match one.ending {
+        .Ran { bound } => if bound.report.outcome is .Over { .. } { .Handshake } else { .Connect },
+        .NotBound { .. } | .NoIdentity => .Setup,
+        .Broken { .. } => .Unknown,
+    }
+}
+
+/// The code of the whole block with which the hub answered, if one came.
+pub fn code_of(one: Tried) -> Option<u64> {
+    if one.outcome == .Active { return .Some(200) }
+    if one.ending is .Ran { bound } { bound.report.code } else { .None }
+}
+
+/// The place of this port among the permits, counted from one. Zero is none.
+pub fn place_of(three: Three, port: u16) -> u64 {
+    for i in 0..3u64 { if three.permits[i].port == port { return i + 1 } }
+    0
+}
+
 /// Permits these three ports. There is none for zero or for a port that is there twice.
 pub fn three(ports: [u16; 3]) -> Option<Three> {
     for i in 0..3 { if ports[i] == 0 || ports[i] == ports[(i + 1) % 3] { return .None } }
@@ -66,7 +99,7 @@ pub fn carry_out(move attempt: Attempt, stop: i32, move about: g2ctl.session.Ide
     }
     let outcome = outcome_of(ending)
     let tried = Tried { port: to.port, age: to.age, outcome, ending }
-    if outcome != .TcpRefused && outcome != .TcpTimedOut { return .Done { tried, next: report(move attempt, outcome, false) } }
+    if end_with(outcome).is_some() { return .Done { tried, next: report(move attempt, outcome, false) } }
     // Just before the next proposal, and not before the next connection: a signal that comes in
     // between reaches the session, which then ends at its first wait.
     match try g2ctl.loopback.is_stopped(stop) {
@@ -83,9 +116,10 @@ pub fn see_out(move live: Live) -> Tried needs { std.sys.Net, std.sys.Poll, std.
     Tried { port, age, outcome: .Active, ending }
 }
 
-/// Only an error that the system gives for a connection that the other end refused, and the time
-/// limit of this leaf for a connection, say that this leaf used no connection to the hub and
-/// that nothing is wrong here. Every other error is taken for a local one.
+/// Without a connection, only the error that the system gives when the other end refuses, and the time
+/// limit of this leaf, say that nothing is wrong here. Every other error is taken for a local one.
+/// With a connection, the reader of the handshake says whether the whole answer declines without a
+/// doubt. A 503 that leaves one is a protocol error.
 priv fn outcome_of(ending: Ending) -> Outcome {
     let .Ran { bound } = ending else { return .LocalError }
     if bound.report.connected > 0 { return .Active }
@@ -93,10 +127,15 @@ priv fn outcome_of(ending: Ending) -> Outcome {
         .NotConnected { reason } => if reason == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) { .TcpRefused } else { .LocalError },
         .ConnectTimedOut => .TcpTimedOut,
         .ConnectCancelled => .Stopped,
-        .Over { end } => match end.reason {
-            .Cancelled => .Stopped,
-            .Refused { .. } => .HubRefused,
-            _ => .ProtocolError,
+        .Over { end } => match bound.report.declined {
+            .Some(.Code503) => .Said503,
+            .Some(.NoGnutella2) => .NoGnutella2,
+            .Some(.NoHub) => .NoHub,
+            .None => match end.reason {
+                .Cancelled => .Stopped,
+                .Refused { code } if code != 503 => .HubRefused,
+                _ => .ProtocolError,
+            },
         },
     }
 }

@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Twenty-one experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a) and the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b). The results of the first six and of the last twelve are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Twenty-two experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a), the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b) and the [way on after a refusal in the handshake](#twenty-second-experiment) (M10d). The results of the first six and of the last thirteen are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -2593,7 +2593,7 @@ Yes, for the rules below. [`hub_plan.blood`](../hub_plan.blood) opens no connect
 ### Source (M10a)
 
 - The answer is that of the reader of the [fifteenth experiment](#rules-of-this-reader), which did not change. An `H` line without an age makes it refuse the whole answer, so no host without an age can come this far. A repeated address keeps its first place and gets its lowest age.
-- The reference says that an age is the number of seconds since the address was submitted, and that a line does not show that the node can be reached: H5 and B2 in [`specifications/gwebcache.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/5be0084c79f6afa17bf401021ccd65fe8b0c7f67/specifications/gwebcache.md). It has no rule for repeated addresses or for an order by age. Its worked example takes the candidates in the order of the answer, goes on to the next one also when a node is no hub or does not agree on Gnutella2, and then to the hubs that refusals name. This plan differs on purpose: it sorts by age, a refusal by the hub ends it, and it does not read such names.
+- The reference says that an age is the number of seconds since the address was submitted, and that a line does not show that the node can be reached: H5 and B2 in [`specifications/gwebcache.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/5be0084c79f6afa17bf401021ccd65fe8b0c7f67/specifications/gwebcache.md). It has no rule for repeated addresses or for an order by age. Its worked example takes the candidates in the order of the answer, goes on to the next one also when a node is no hub or does not agree on Gnutella2, and then to the hubs that refusals name. This plan differs on purpose: it sorts by age, some refusals end it, and it does not read such names.
 
 **The rules are of this laboratory,** and not of Gnutella2 or of web caches.
 
@@ -2602,7 +2602,7 @@ Yes, for the rules below. [`hub_plan.blood`](../hub_plan.blood) opens no connect
 1. **Only a valid answer begins one.** A body that the reader refuses, or an HTTP answer without its end, gives no answer, and so no plan.
 2. **A permit is one IPv4 address with one port,** and comes from the caller. No permits means that nothing is allowed. A line of the cache is never a permit. Repeating a permit or changing the order of the permits changes nothing.
 3. **The lowest age comes first,** and of two with the same age the one that the answer names first. Each permitted hub is proposed once at most.
-4. **Three proposals at most,** one after another. Only a refused or an unfinished TCP connection leads to the next one. An active session, a stop, a local error, a refusal by the hub and a protocol error end the plan.
+4. **Three proposals at most,** one after another. A refused or an unfinished TCP connection leads to the next one, and since the [twenty-second experiment](#twenty-second-experiment) three answers of a hub do too. An active session, a stop, a local error, any other refusal and a protocol error end the plan.
 5. **A stop that is there already comes before the next proposal.** It does not hide that there is none: without a host, without a permitted one, at the end of the list and at the limit the plan says so.
 6. **The ends are different:** no host, none allowed, the list is exhausted, or the limit is reached. The last one needs a permitted hub that was not tried. No end has an address in it.
 
@@ -2643,7 +2643,7 @@ Left to the tests and to the caller: that the outcome is what really happened, t
 
 The eight tests in [`hub_plan_tests.blood`](../hub_plan_tests.blood) run in `scripts/verify.sh`, and so in the ordinary CI. Those that play a plan compare the whole list of proposals and its end.
 
-- **Generated plans.** The draws have 0 to 12 lines with few hosts and ages, any permits, outcomes and stops. The expected plan sorts the drawn lines, while the code searches its list each time. 20,000 seeds pass in about a second, and nothing is thrown away. 18,407 of them are different, 13,849 repeat a host, and 9654 have two permitted hosts of the same age. Every end occurs at least 633 times.
+- **Generated plans.** The draws have 0 to 12 lines with few hosts and ages, any permits, outcomes and stops. The expected plan sorts the drawn lines, while the code searches its list each time. 20,000 seeds pass in about a second, and nothing is thrown away. 18,489 of them are different, 13,849 repeat a host, and 9654 have two permitted hosts of the same age. Every end occurs at least 633 times.
 - **The same first hub as before.** The generated test of the seventeenth experiment now also asks a plan with the same two permits for its first proposal. It is the same in 20,000 seeds.
 - **An HTTP answer without its end.** The exchange of the [eighteenth experiment](#eighteenth-experiment) has both host lines and not the last empty line. It has no outcome, and then `ChunksCutShort`. With the line, the plan begins.
 
@@ -2697,7 +2697,7 @@ These hold for version 0.0.26:
 - Every outcome is simulated. Nothing here shows how a connection fails, or how long three attempts take.
 - The age is only what the cache says. A low age does not show that the hub can be reached.
 - No pause between attempts, no memory between plans, and no reading of the hubs that a refusal names.
-- Which of these rules to keep is discussed in [Which hub next](bootstrap-policy.md), a proposal that is not implemented.
+- Which of these rules to keep is discussed in [Which hub next](bootstrap-policy.md).
 - The stop signal has a gap: it can come after the look at it and before the next connection, as in the seventeenth experiment.
 
 ## Twenty-first experiment
@@ -2705,6 +2705,8 @@ These hold for version 0.0.26:
 **Question (M10b).** When the first of three permitted test hubs refuses the TCP connection, does the leaf go on to the second one and end a whole session there, without a word to the third?
 
 Yes, in ten runs of ten. A new client, [`second-hub/`](../second-hub/client.blood), carries out the plan of the [twentieth experiment](#twentieth-experiment), whose code did not change. The client of the [seventeenth experiment](#seventeenth-experiment) still makes one attempt.
+
+**Two of its rules changed later.** This client stopped at each answer that did not take the leaf. Since the [twenty-second experiment](#twenty-second-experiment) it goes on after three kinds of them, and its report has no address. This section describes it as it was.
 
 ### Sources (M10b)
 
@@ -2877,13 +2879,141 @@ It ends with an error if it cannot make a network namespace, before it opens a s
 
 ### Limits (M10b)
 
-- One real scenario. A connection that times out, a stop and a refusal by the hub are only simulated.
+- One real scenario. A connection that times out and a stop are only simulated, and a refusal by the hub was until the next experiment.
 - `ECONNREFUSED` says that the system reports a refusal, and not who refused. A firewall can cause the same.
 - If the system fails while an active session waits, the report has the error and not what the session had done by then.
 - The report is printed at the end of the session, so nobody outside sees the activation before.
 - Three ports of one computer are no list of hubs. How many permits a plan may have is not decided.
 - The trace knows Linux on x86-64 only.
 - All hubs and the cache are programs of this project. This shows no interoperability.
+
+## Twenty-second experiment
+
+**Question (M10d).** When the first hub opens the connection and refuses the leaf with a whole `503` that names the third one, does the leaf go on to the second, and only to that?
+
+Yes, in ten runs of ten. This is decision 2 of [Which hub next](bootstrap-policy.md#decision-2-going-on), in the client of the [twenty-first experiment](#twenty-first-experiment) only. It is a rule of this laboratory and not of Gnutella2. It does not say that hubs are found more often.
+
+### What an answer leads to
+
+The reader of the handshake sees the block, so it says what a block means. The first row that fits counts:
+
+| What the leaf has | Report | For the plan |
+|---|---|---|
+| A stop, an error on this side | `Stopped`, `LocalError` | The end |
+| TCP refused, or not open in 4 seconds | `TcpRefused`, `TcpTimedOut` | The next hub, as before |
+| No whole block: the end of the stream, a reset, silence for 10 seconds, more than 4096 bytes | `ProtocolError`, no code | The end |
+| A first line without a code that can be read | `ProtocolError`, no code | The end |
+| A code other than 200 and 503 | `HubRefused` | The end |
+| A 503 or a 200 *in doubt* | `ProtocolError`, with the code | The end |
+| **A 503** | `Said503` | **The next hub** |
+| A 200 that says that the hub will compress | `ProtocolError` | The end |
+| **A 200 without Gnutella2 in both directions** | `NoGnutella2` | **The next hub** |
+| **A 200 with Gnutella2, whose role is `False` or not there** | `NoHub` | **The next hub** |
+| A 200 that is right, and then bytes, an end or silence too early | `ProtocolError` | The end |
+| The last byte of the confirmation is out | `Active` | The end, whatever the session does later |
+
+- **In doubt** is a block with a line that is no header, a role that is neither `True` nor `False`, two roles that contradict each other, or one content type that is Gnutella2 and one that is not. A control character in the first line leaves a doubt about a refusal only: no other hub follows then. An acceptance that is right apart from that is still taken, as in all experiments before.
+- **A 503 needs no other header.** Its text is not read, and that of a header such as `X-Try-Hubs` neither.
+- **No role is not the same as no end.** Only a block with its empty line can be without a role.
+- **What comes after a whole refusal does not count.** Whether it is there in the same read is chance. The report has the number of bytes.
+- **The leaf sends no third block** in any of these cases but the last, as before, and no `/LNI`. The wiki says that two nodes that cannot agree on their roles end the connection with an error, at the third block at the latest (H4 in [`specifications/tcp-connection.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/5be0084c79f6afa17bf401021ccd65fe8b0c7f67/specifications/tcp-connection.md)). This leaf closes instead, and that is still open.
+
+**Two different things had one name before.** The reason `Refused { code: 503 }` was also given for a 503 with unreadable headers, and `Protocol` also for two content types. `declined` in [`handshake.blood`](../handshake.blood) now tells them apart. The reasons stay as they were, so the client of the [seventeenth experiment](#seventeenth-experiment) says and does the same as before.
+
+### What a refusal cannot change
+
+The next hub is the first one left in the order of the plan. Each comes from the one answer of the cache and has a permit, and the plan, the three permits and the three attempts are the same. A hub that a refusal names gets no permit, no place and no other turn. If it has its turn already, it keeps it.
+
+The stop is looked at before each proposal, and the leaf has closed its sockets, its queue and its clock by then. The report numbers the attempts, and gives the hub as its place among the three hub ports in the arguments:
+
+```text
+cache=answer network=gnutella2 hosts=3 candidates=3 try=1 permit=3 age=10 phase=Phase.Handshake code=503 why=Outcome.Said503 … try=2 permit=1 age=20 phase=Phase.Session code=200 why=Outcome.Active exchange=answered … plan=End.Active
+```
+
+It has no address, no port, nothing of `X-Try-Hubs` and no text of the hub. `why` does not say that a hub is full, because a code does not say that.
+
+Each misuse of the [client before](#what-the-compiler-holds-and-what-it-does-not-m10b) is still refused by the compiler, and so is a hub that is put into an attempt. Two plans at once are still allowed.
+
+### The scenario (M10d)
+
+The network is that of the experiment before. The cache names C, A and B with the ages 30, 10 and 20, and the permits are B, C and A. A now listens. It reads the first block, sends the `503` without its last two bytes, waits for 0.15 seconds, and sends them:
+
+| | Client before, 503 | 503, ten runs | 503 without its end, one run | TCP refused, ten runs |
+|---|---|---|---|---|
+| Hubs asked | A | A, B | A | A, B |
+| Connections started, taken, failed, with the cache | 2, 2, 0 | 3, 3, 0 | 2, 2, 0 | 3, 2, 1 |
+| A gets after the first block | nothing | nothing | nothing | no connection |
+| B gets | nobody | three blocks, `/LNI`, ping and pong, the end | nobody | the same as with the 503 |
+| C, and a second request at the cache | nobody, none | nobody, none | nobody, none | nobody, none |
+| The plan | refused by the hub | active, and the report keeps the 503 | protocol error | active |
+
+All is as expected before the code. The check for the 503 was run on the client before the change first, and failed because B saw nobody. The check of the experiment before, with the refused connection, still passed on that client. An open connection to A is counted by the kernel as taken, and only the blocks say that A did not accept the leaf.
+
+No run of the changed client failed, in these 21 or in any other round, and the kernel sent no segment again in these. From the last byte of the cache to the report, four rounds had medians of 15 to 17 ms with TCP refused and 172 to 210 ms with the 503, 150 of them the pause of A. The trace is in both. The client had at most 2444 KiB.
+
+### Tests (M10d)
+
+Eight tests in [`second-hub/refusal_tests.blood`](../second-hub/refusal_tests.blood) run the real client with scripted sockets, and compare every call. CI runs them in `scripts/verify-gwc.sh offline`:
+
+| Event | Hubs tried | End |
+|---|---|---|
+| A gives a 503 and names C | A, B | active |
+| A and B give a 503 | A, B, C | active |
+| A is no hub, or does not say so | A, B | active |
+| A does not offer Gnutella2, does not confirm it, or both | A, B | active |
+| Three that decline | A, B, C | exhausted, with three codes and no second request |
+| A names D, which has no permit, also when the cache names it first | A, B | active |
+| A names C, which the cache does not name, and B gives a 503 | A, B | exhausted |
+| The web cache gives an HTTP 503 | none | no plan |
+| 15 other whole answers and one that is too long | A | refused, or protocol error |
+| A declines in one of the three ways, and the stop comes | A | stopped |
+| B is active and ends before its ping | A, B | active, exchange unfinished |
+
+- **Every cut.** The 503 is cut in two at each place, with a second between the parts, and sent byte by byte. B is asked only after the last byte. With an end at each place instead, nobody else is asked. A last byte after 9.999 seconds still counts, and one after 10.001 does not.
+- **Every row of up to three answers.** Five of eleven kinds of hubs lead on. All 311 rows that can happen are played, and compared with a table that takes nothing from the code.
+- **The plan alone.** The generated plans of the [twentieth experiment](#tests-m10a) now draw the three new outcomes too. 20,000 seeds pass, and so do the 20,000 of its first proposal. The [cost](#cost-m10a) is the same.
+- **The reader alone.** One more test in `handshake_tests.blood` has 18 blocks.
+
+**What changed in older tests.** A 503 from A, and a 200 without Gnutella2, were expected to end the plan at A, and a 503 did so in the generated rows too. These follow the decision now. In the tests of the plan, five outcomes lead on and not two. All others changed only because the report has another form. No expectation of the seventeenth experiment changed, and its script of sockets now also keeps what each other end got.
+
+### Deliberate defects (M10d)
+
+The first eleven were chosen before the code, and the last one later. Each was put alone into a temporary copy. The numbers are failing tests, and each case of the scenario ran once:
+
+| Defect | `verify.sh`, of 289 | Older tests, of 18 | New tests, of 8 | Scenario |
+|---|---:|---:|---:|---|
+| Stops at the 503 | 2 | 1 | 6 | found |
+| C comes before B | 2 | 1 | 6 | found |
+| D is put in | 2 | 1 | 6 | not run |
+| C is dropped also at its turn | 2 | 1 | 2 | **passes** |
+| Goes on before the end of the block | 0 | 0 | 2 | found |
+| Goes on after every error | 2 | 6 | 3 | found |
+| The stop is lost | 0 | 1 | 1 | **passes** |
+| The code of A is lost | 0 | 1 | 6 | found |
+| Success when the leaf returns | 0 | 6 | 1 | **passes** |
+| Tries again after the activation | 3 | 12 | 5 | found |
+| A 503 in doubt leads on | 1 | 0 | 2 | **passes** |
+| A third block after a refusal | 9 | 0 | 1 | found |
+
+- CI finds all twelve. The 12 tests of the seventeenth experiment find none, because its client has no second hub.
+- The one that puts D in weakens the limit to permitted hubs, so it ran with scripted sockets only.
+- The four that the scenario lets pass need a stop, a third hub, a doubtful 503 or a look at the plan from inside. It has none of these.
+
+### Run it (M10d)
+
+`scripts/gwc-second-hub.sh` runs both experiments. To repeat one case, build the client and name the case:
+
+```sh
+scripts/gwc-second-hub.sh --build /tmp/g2ctl-second-hub
+scripts/alone.sh python3 -I second-hub/network.py /tmp/g2ctl-second-hub 10 tcp
+```
+
+### Limits (M10d)
+
+- All hubs are programs of this project, and only the 503 was real. A node that is no hub and one without Gnutella2 are only simulated, as are a stop between two attempts and a connection that does not open in time.
+- The leaf does not know why a hub says 503. If all three do, the first block of this leaf can be the reason.
+- The client reads no hubs from a refusal. That holds as long as it asks a cache only once.
+- If the system fails while the leaf waits, the report has no code, also if one had come.
 
 ## Three kinds of evidence
 

@@ -4,7 +4,7 @@ namespace g2ctl.second_hub
 /// Runs the client with these arguments. Returns its line and exit code.
 pub fn ran(args: str, stop: i32) -> (str, u8) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(ports) = parse_ports(std.text.split(args, " ")) else { return ("usage", 2) }
-    told(run(ports, stop)?)
+    told(run(ports, stop)?, ports.hubs)
 }
 
 test "four different ports, and neither a fourth hub nor another address" {

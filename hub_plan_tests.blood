@@ -113,13 +113,14 @@ test "the last line decides the whole order, and the outcomes how far it goes" {
     }
 }
 
-test "only a failed connection leads to another hub, and a stop comes before it" {
+test "five outcomes lead to another hub, and a stop comes before it" {
     let answer = read(body([(A, 1), (B, 2), (C, 3), (D, 4)]))?
     let all = permits([A, B, C, D])
     for (outcome, end) in [(Outcome.Active, End.Active), (.Stopped, .Stopped), (.LocalError, .LocalError), (.HubRefused, .HubRefused), (.ProtocolError, .ProtocolError)] {
         for stop in [false, true] { std.test.assert_eq("$outcome, $stop", play(answer, all, false, [(outcome, stop)]), Played { tried: [A], end }) }
     }
-    for outcome in [Outcome.TcpRefused, .TcpTimedOut] {
+    for outcome in [Outcome.TcpRefused, .TcpTimedOut, .Said503, .NoGnutella2, .NoHub] {
+        std.test.assert_eq("$outcome", play(answer, all, false, [(outcome, false), ACTIVE]), Played { tried: [A, B], end: .Active })
         std.test.assert_eq("$outcome, stop", play(answer, all, false, [REFUSED, (outcome, true)]), Played { tried: [A, B], end: .Stopped })
     }
     std.test.assert_eq("stop at the start", play(answer, all, true, []), Played { tried: [], end: .Stopped })
@@ -220,14 +221,14 @@ fn model(lines: [(u64, u32)], allowed: [bool], stopped: bool, steps: [(Outcome, 
             .LocalError => .Some(.LocalError),
             .HubRefused => .Some(.HubRefused),
             .ProtocolError => .Some(.ProtocolError),
-            .TcpRefused | .TcpTimedOut => if tried.len() == order.len() { .Some(.Exhausted) } else if tried.len() == 3 { .Some(.LimitReached) } else if stop { .Some(.Stopped) } else { .None },
+            .TcpRefused | .TcpTimedOut | .Said503 | .NoGnutella2 | .NoHub => if tried.len() == order.len() { .Some(.Exhausted) } else if tried.len() == 3 { .Some(.LimitReached) } else if stop { .Some(.Stopped) } else { .None },
         }
         if over is .Some(end) { return Played { tried, end } }
     }
     Played { tried, end: .Exhausted }
 }
 
-const OUTCOMES: [Outcome; 7] = [.Active, .Stopped, .LocalError, .HubRefused, .ProtocolError, .TcpRefused, .TcpTimedOut]
+const OUTCOMES: [Outcome; 10] = [.Active, .Stopped, .LocalError, .HubRefused, .ProtocolError, .TcpRefused, .TcpTimedOut, .Said503, .NoGnutella2, .NoHub]
 
 /// One generated plan, as it was drawn.
 struct Drawn { lines: Vec<(u64, u32)>, allowed: Vec<bool>, permits: Vec<u64>, stopped: bool, steps: Vec<(Outcome, bool)>, size: u64 }
@@ -245,8 +246,8 @@ fn draw(mut t: std.Tape) -> Drawn {
     }
     for i in 0..permits.len() { permits.swap(i, t.pick(permits.len())) }
     let steps: Vec<(Outcome, bool)> = []
-    // Failed connections are more frequent, or most plans would be over after one attempt.
-    for _ in 0..PLACES.len() { steps.push((OUTCOMES[if t.pick(4) > 0 { 5 + t.pick(2) } else { t.pick(7) }], t.pick(8) == 0)) }
+    // Outcomes that lead on are more frequent, or most plans would be over after one attempt.
+    for _ in 0..PLACES.len() { steps.push((OUTCOMES[if t.pick(4) > 0 { 5 + t.pick(5) } else { t.pick(OUTCOMES.len()) }], t.pick(8) == 0)) }
     Drawn { lines, allowed, permits, stopped: t.pick(16) == 0, steps, size: 1 + t.pick(40) }
 }
 
