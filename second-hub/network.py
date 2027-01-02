@@ -156,14 +156,19 @@ def bind_error(one, address):
 
 
 class Traced:
-    """A process that does nothing before its tracer is ready."""
+    """A process that does nothing before its tracer is ready. With a port, the tracer holds it once
+    when it has closed its connection to that port: trace.py says how. `channel` is for that."""
 
-    def __init__(self, command):
+    def __init__(self, command, hold=None):
         pipe = subprocess.PIPE
         gate, self.gate = os.pipe()
         self.process = subprocess.Popen([sys.executable, "-I", "-c", LAUNCHER, str(gate), *command], stdin=pipe, stdout=pipe, stderr=pipe, pass_fds=[gate])
         os.close(gate)
-        self.tracer = subprocess.Popen([sys.executable, "-I", str(ROOT / "second-hub" / "trace.py"), str(self.process.pid)], stdout=pipe, stderr=pipe, text=True)
+        self.channel, theirs = socket.socketpair() if hold else (None, None)
+        more = [str(hold), str(theirs.fileno())] if hold else []
+        self.tracer = subprocess.Popen([sys.executable, "-I", str(ROOT / "second-hub" / "trace.py"), str(self.process.pid), *more], stdout=pipe, stderr=pipe, text=True, pass_fds=[theirs.fileno()] if hold else [])
+        if hold:
+            theirs.close()
         ready = select.select([self.tracer.stdout], [], [], 10)[0]
         line = self.tracer.stdout.readline() if ready else ""
         if '"ready"' not in line:
@@ -257,11 +262,11 @@ class Run(first.Run):
     """One client. Of the experiment before this one it takes the exchange with the cache, which is
     called C there, and the checks of a session."""
 
-    def __init__(self, client, net):
+    def __init__(self, client, net, hold=None):
         self.all, self.peer, self.port, self.output, self.cache = net, None, None, b"", None
         self.net = types.SimpleNamespace(sockets={"C": net.sockets["cache"]}, ports={"C": net.ports["cache"]}, waiting=net.waiting)
         self.deadline = time.monotonic() + first.WATCHDOG
-        self.traced = Traced([client, *(str(net.ports[name]) for name in ("cache", "B", "C", "A"))])
+        self.traced = Traced([client, *(str(net.ports[name]) for name in ("cache", "B", "C", "A"))], hold)
         self.leaf = self.traced.process
         self.before, self.tcp_before, self.marks = first.counts(), tcp_counts(), {}
         self.mark("start")
@@ -277,7 +282,7 @@ class Run(first.Run):
         listens."""
         self.at("A")
         peer = self.connected()
-        text = ANSWERS.get(case) or b"GNUTELLA/0.6 503 Busy\r\nX-Try-Hubs: %s:%d 2027-01-01T00:00Z\r\n\r\n" % (HERE.encode(), self.all.ports["C"])
+        text = ANSWERS.get(case) or busy(self.all)
         peer.send(text[:-2])
         time.sleep(first.QUIET)
         expect("connections that wait before the last bytes of A", self.all.waiting(), [])
@@ -318,6 +323,27 @@ def line(net, name, age):
     return b"h|%s:%d|%d\n" % (HERE.encode(), net.ports[name], age)
 
 
+def whole_answer(net):
+    """What the cache says: C, A and B, where A comes first in the plan and B second."""
+    return web.whole(first.PONG_LINE + line(net, "C", 30) + line(net, "A", 10) + line(net, "B", 20))
+
+
+def busy(net):
+    """The 503 of A, which names C."""
+    return b"GNUTELLA/0.6 503 Busy\r\nX-Try-Hubs: %s:%d 2027-01-01T00:00Z\r\n\r\n" % (HERE.encode(), net.ports["C"])
+
+
+def check_left(net, bound, listens):
+    """Each attempt had a port of its own, and no socket is left that a process has or that is not
+    closed on both sides. Returns how many the system still remembers, in TIME_WAIT."""
+    expect("ports of the leaf", bound[-len(listens):], listens)
+    expect("another port for each attempt", len({*bound, *net.ports.values()}), 4 + len(bound))
+    ports = {*bound, *net.ports.values()}
+    rows = [row for row in leaf.table("tcp") + leaf.table("udp") if ports & {row["local"][1], row["remote"][1]} and row["state"] != leaf.LISTEN]
+    expect("sockets that are left and not in TIME_WAIT", [row for row in rows if row["state"] != leaf.TIME_WAIT or row["inode"] != "0"], [])
+    return len(rows)
+
+
 def told(number, permit, age, phase, code, why, outcome, pings=0):
     """What the report says of one attempt. It has no address and no port."""
     exchange = " exchange=answered" if pings else ""
@@ -333,8 +359,7 @@ def scenario(client, case):
     that belong to no process."""
     with Net("A" if case == "tcp" else "") as net:
         net.check_a()
-        body = first.PONG_LINE + line(net, "C", 30) + line(net, "A", 10) + line(net, "B", 20)
-        answer = web.whole(body)
+        answer = whole_answer(net)
         listens = []
         with Run(client, net) as run:
             run.asked()
@@ -368,8 +393,6 @@ def scenario(client, case):
         expect("calls of the client", words, wanted_calls(case))
         if case == "leaf":
             expect("size of the refusal", [size for name, size in sent if name == "A"][1:], [len(REFUSAL)])
-        expect("ports of the leaf", bound[-len(listens):], listens)
-        expect("another port for each attempt", len({*bound, *net.ports.values()}), 4 + len(bound))
         to_a = next(one["at"] for one in calls if one["call"] == "connect" and one["to"][1] == net.ports["A"])
         expect("A is asked after the last byte of the cache", to_a > run.marks["last byte"], True)
         # The permits are B, C and A, in this order.
@@ -390,11 +413,9 @@ def scenario(client, case):
             "leaf-control": unreadable,
         }[case]
         expect("report", report, want + "\n")
-        ports = {*bound, *net.ports.values()}
-        rows = [row for row in leaf.table("tcp") + leaf.table("udp") if ports & {row["local"][1], row["remote"][1]} and row["state"] != leaf.LISTEN]
-        expect("sockets that are left and not in TIME_WAIT", [row for row in rows if row["state"] != leaf.TIME_WAIT or row["inode"] != "0"], [])
+        remembered = check_left(net, bound, listens)
         net.check_a()
-        return run.marks, memory, (len(rows), requests_again, others_again), frozenset(net.ports.values())
+        return run.marks, memory, (remembered, requests_again, others_again), frozenset(net.ports.values())
 
 
 TO_B = "then B with 2 blocks from the leaf and 1 from B, ping and pong, closed by B, C never asked"

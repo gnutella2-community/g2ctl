@@ -1,0 +1,42 @@
+/// Tests of a stop that comes after the 503 of A, at four places between the end of A and the first
+/// wait for B, with the scripted sockets of ../discovery/trip_tests.blood. The client looks for a stop
+/// once between two hubs. stop.py does the same with real sockets for the first of these places.
+namespace g2ctl.session
+
+/// The client with A, which answers with a 503, and with B and C, which would take the leaf. The stop
+/// is there once the client has made this call.
+fn stopped_after(call: Option<str>) -> Went {
+    let (b, c) = (good_hub(), good_hub())
+    b.stop_after = call.clone()
+    c.stop_after = call.clone()
+    go(to([saying(answer_503(TO_C)), move b, move c]))
+}
+
+const A_STOPPED: str = " plan=End.Stopped"
+
+test "a stop that is there when the client looks for one keeps it from connecting to B" {
+    // The first closes the connection to A, and the other is the last call before the client looks.
+    for call in ["close session", "close listener"] {
+        let went = stopped_after(.Some(call.clone()))
+        check_went(call, went, calls_of([A]), "$HEARD${a_503()}$A_STOPPED", 1)
+        // One queue for the cache, one for the look before A, one for A, and one for the only look after it.
+        std.test.assert_eq("$call, queues", went.seen.queues_closed, 4)
+        std.test.assert_eq("$call, ends of the plan", went.line.split("plan=").len(), 2)
+        std.test.assert_eq("$call, bytes at A", went.seen.earlier[1], std.bytes.of_str(HELLO))
+    }
+}
+
+test "without a stop the same client goes on to B" {
+    let went = stopped_after(.None)
+    check_went("control", went, calls_of([A, B]), "$HEARD${a_503()}${good_b(1, "answered")}", 0)
+    std.test.assert_eq("queues", went.seen.queues_closed, 5)
+}
+
+test "a stop after the last look lets the connection to B begin, and nothing more" {
+    // This is what the client gives, and no more: looking and connecting are two steps.
+    for call in ["bind 127.0.0.1:40002", "connect 127.0.0.1:41002"] {
+        let went = stopped_after(.Some(call.clone()))
+        check_went(call, went, calls_of([A, B]), "$HEARD${a_503()}${part(B, NO_CONNECTION, "Stopped", 40002, 0, "ConnectCancelled")}$A_STOPPED", 1)
+        std.test.assert_eq("$call, bytes at B", went.seen.earlier[2].len(), 0)
+    }
+}
