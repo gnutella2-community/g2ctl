@@ -2697,6 +2697,7 @@ These hold for version 0.0.26:
 - Every outcome is simulated. Nothing here shows how a connection fails, or how long three attempts take.
 - The age is only what the cache says. A low age does not show that the hub can be reached.
 - No pause between attempts, no memory between plans, and no reading of the hubs that a refusal names.
+- Which of these rules to keep is discussed in [Which hub next](bootstrap-policy.md), a proposal that is not implemented.
 - The stop signal has a gap: it can come after the look at it and before the next connection, as in the seventeenth experiment.
 
 ## Twenty-first experiment

@@ -10,7 +10,7 @@ g2ctl is a command-line experiment with two aims:
 - **Study Gnutella2 (G2).** Look at how G2 packets are encoded and what that means for interoperability, offline and with synthetic bytes.
 - **Evaluate Blood.** Find out how [Blood](https://github.com/anomalyco/blood), a young programming language, holds up on a small protocol tool that people and coding agents both change.
 
-[Research](docs/research.md) has the two questions, and nineteen experiments with their results.
+[Research](docs/research.md) has the two questions, and twenty-one experiments with their results. [Which hub next](docs/bootstrap-policy.md) is a proposal for the next ones.
 
 ## What works today
 
