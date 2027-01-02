@@ -1,6 +1,6 @@
 # Which hub next
 
-**Status.** Decided, and in part implemented (M10d). g2ctl is alpha research software, and these are rules of its laboratory client, not of Gnutella2. The comparison with other clients comes from reading, and none of them was run.
+**Status.** Decided, and in part implemented (M10d, M10e). g2ctl is alpha research software, and these are rules of its laboratory client, not of Gnutella2. The comparison with other clients comes from reading, and none of them was run.
 
 A leaf has the answer of a web cache and a list of hubs that it may contact. This page compares what the sources say about the next hub with what the client in [`second-hub/`](../second-hub/client.blood) does, and gives the reasons for three decisions:
 
@@ -102,7 +102,7 @@ The selector itself takes a list of permits of any length. Its function is priva
 | The hub | Before | Now | Why |
 |---|---|---|---|
 | Answers `503` | Stop | **Next** | The code does not say whether the cause is the hub or this leaf. Going on costs at most two more connections, to hubs that are permitted |
-| Accepts, and does not say that it is a hub | Stop | **Next** | The example goes on when the node is no hub. An answer without the role counts as the same: this leaf cannot use it, and that is about one node |
+| Accepts, and does not say that it is a hub | Stop | **Next** | The example goes on when the node is no hub. An answer without the role counts as the same: this leaf cannot use it, and that is about one node. A node that *says* it is no hub gets a [refusal](research.md#twenty-third-experiment) first |
 | Accepts, and does not agree on Gnutella2 | Stop | **Next** | The example goes on, and the answer is about one node |
 | Refuses with another code | Stop | Stop | Quazaa has `403` for a client that it does not want. Each other hub could say the same |
 | Sends a malformed answer, contradicts itself, compresses without an offer, ends early or is not ready in time | Stop | Stop | One of the two sides may be wrong, or the experiment. That should be seen, and not hidden behind the next attempt |
@@ -145,8 +145,8 @@ This was the choice before the [twenty-second experiment](research.md#twenty-sec
 ## Open questions
 
 - **Asking a cache again.** A client that does must first use the hubs that refusals named, or go against H7. So decision 2 has to be looked at again when the client asks more than once.
-- **The third block.** This leaf closes the connection when it does not accept a hub. The wiki says that two nodes that cannot agree on their roles end with an error.
-- **The other two experiments.** A stop between A and B and a connection that does not open in time are simulated only.
+- **The third block, in two cases.** A node that says it is no hub gets a refusal since the [twenty-third experiment](research.md#who-says-what-and-who-owes-it), as the wiki asks. To one that does not say its role, or does not agree on Gnutella2, this client says nothing and closes. The alternatives for the role are the same 503, or the 403 of gtk-gnutella. Those for the network are the 503 of GnucDNA, or the 406 of gtk-gnutella. No specification of Gnutella2 that was read says which, and for the network the wiki asks only for the end.
+- **The other two experiments.** A stop between A and B, which is proposed as the next one, and a connection that does not open in time are simulated only.
 - **A limit in the selector.** It waits for a second caller.
 - **Codes.** Which ones hubs give for which reason was looked at in Quazaa only, and not in a run.
 - **Two hubs.** A leaf that wants two needs another rule for the end of the search.
