@@ -157,6 +157,24 @@ test "when the chosen hub fails, nobody else is asked" {
     check_ran("no ping", travel(0, false, to_a(move quiet))?, calls_to(A, 0), session_text("open", 1, 0, over_text("Closed", 0)), 1)
 }
 
+test "a hub that this leaf does not take gets no third block, and a control character decides first" {
+    let malformed = over_text("BadAnswer { problem: Problem.Malformed }", 0)
+    let g2 = "Accept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\n"
+    let rows: Vec<(str, str)> = [
+        ("200 OK\r\n${g2}X-Hub: False\r\n\r\n", over_text("BadAnswer { problem: Problem.Role }", 0)),
+        ("200 OK\r\n$g2\r\n", over_text("BadAnswer { problem: Problem.Role }", 0)),
+        ("200 OK\u{1}\r\n${g2}X-Hub: True\r\n\r\n", malformed.clone()),
+        ("200 OK\u{1}\r\n${g2}X-Hub: False\r\n\r\n", malformed.clone()),
+        ("503 Busy\t\r\n\r\n", malformed),
+    ]
+    for (text, ended) in rows {
+        let hub = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of("GNUTELLA/0.6 $text") }] }
+        let ran = travel(0, false, to_a(move hub))?
+        std.test.assert_eq("$text, bytes at the hub", ran.seen.got, std.bytes.of_str(HELLO))
+        check_ran(text, ran, calls_to(A, 0), session_text("open", 0, 0, ended), 1)
+    }
+}
+
 test "a port in use closes the other socket, and nothing connects" {
     let tcp = travel(41004, false, to_a(World { listen_errors: [std.os.EADDRINUSE] }))?
     check_ran("TCP", tcp, ["connect 127.0.0.1:41000", "close session", "listen 127.0.0.1:41004"], "$CHOSEN tcp=none reason=unbound on=Transport.Tcp tries=1 error=Address already in use", 1)

@@ -116,13 +116,13 @@ priv fn code_of(block: [u8]) -> Option<u64> {
 }
 
 /// Says whether a whole second block declines without a doubt, and how. Nothing is said of a
-/// block with a control character in its status line, with a line that is no header, or with
-/// two headers that contradict each other, not even if its code is 503. A 503 needs none of
-/// the headers that an acceptance has.
+/// block whose status line cannot be read, with a line that is no header, or with two headers
+/// that contradict each other, not even if its code is 503. A 503 needs none of the headers
+/// that an acceptance has.
 priv fn declined(block: [u8]) -> Option<Declined> {
     let status_end = std.bytes.find(block, 0, block.len(), "\r\n")
     let .Ok(headers) = try read_headers(block, status_end + 2) else { return .None }
-    if !is_line(block[0..status_end]) || headers.contradict() {
+    if headers.contradict() {
         return .None
     }
     let code = code_of(block) ?? 0
@@ -196,13 +196,14 @@ priv fn problem_of(headers: Headers) -> Option<Problem> {
     .None
 }
 
-/// Reads the three digits of the code. The text after them is for people.
+/// Reads the three digits of the code. The text after them is for people, and can have any
+/// byte but a control character. A tab is one here, and so are a lone CR and LF.
 priv fn read_code(line: [u8]) -> u64 fails { Reason } {
     let at = STATUS.len()
     let is_status = std.bytes.starts_with(line, STATUS)
         && line.len() >= at + 3
         && (line.len() == at + 3 || line[at + 3] == ' ')
-    if !is_status {
+    if !is_status || has_control(line) {
         fail .BadAnswer { problem: .Malformed }
     }
     let code: u64 = 0
@@ -227,7 +228,16 @@ priv fn split_header(line: [u8]) -> HeaderLine fails { Reason } {
     HeaderLine { name, value: std.bytes.trim_ascii(line[colon + 1..line.len()]) }
 }
 
-/// Whether a line has no control character but tabs. A lone CR or LF is one.
+priv fn has_control(line: [u8]) -> bool {
+    for byte in line {
+        if byte < ' ' || byte == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the line of a header has no control character but tabs. A lone CR or LF is one.
 priv fn is_line(line: [u8]) -> bool {
     for byte in line {
         if byte < ' ' && byte != '\t' || byte == 0x7F {
