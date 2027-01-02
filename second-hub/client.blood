@@ -1,8 +1,8 @@
-/// The executable of the experiment that goes on to another hub when one refuses the connection. It
-/// is not part of the command line of g2ctl.
+/// The executable of the experiments that go on to another hub when one does not take the leaf. It is
+/// not part of the command line of g2ctl.
 namespace g2ctl.second_hub
 
-const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-second-hub CACHE_PORT HUB_PORT HUB_PORT HUB_PORT\n\nAsks the test cache at 127.0.0.1:CACHE_PORT for Gnutella2 hosts, once. If its whole answer\nnames any of the three hubs at 127.0.0.1:HUB_PORT, tries them one after another, the lowest\nage first, and runs one leaf session with the first that opens a connection. Only a refused\nor an unfinished connection leads to the next hub. The order of the three ports has no\nmeaning, and all ports are different. The leaf listens on a port that the system picks, a new\none for each attempt. Use it only for the experiment in docs/research.md. Input on stdin, or\nits end, stops it.\n"
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-second-hub CACHE_PORT HUB_PORT HUB_PORT HUB_PORT\n\nAsks the test cache at 127.0.0.1:CACHE_PORT for Gnutella2 hosts, once. If its whole answer\nnames any of the three hubs at 127.0.0.1:HUB_PORT, tries them one after another, the lowest\nage first, and runs one leaf session with the first that takes the leaf. The next hub follows\nwhen a connection is refused or does not open in time, and after a whole answer that has the\ncode 503, does not agree on Gnutella2, or does not say that the node is a hub. Anything else\nends the run. Hubs that an answer names are not read. The report gives a hub as its place\namong the three hub ports, which has no other meaning. All ports are different. The leaf\nlistens on a port that the system picks, a new one for each attempt. Use it only for the\nexperiments in docs/research.md. Input on stdin, or its end, stops it.\n"
 
 const STDIN: i32 = 0
 
@@ -57,23 +57,25 @@ priv fn run(ports: Ports, stop: i32) -> Ending needs { std.sys.Net, std.sys.Poll
 
 /// One line on how far the run came, with the exit code: 0 only if a session became active, the
 /// leaf answered a ping, and the hub then ended the session. That the hub received the pong is for
-/// the hub to say.
-priv fn told(ending: Ending) -> (str, u8) {
+/// the hub to say. Each attempt has its number and the place of its permit, and no address.
+priv fn told(ending: Ending, permits: g2ctl.hub_plan.Three) -> (str, u8) {
     let .Planned { names_network, hosts, candidates, tried, end } = ending else {
         let .NoAnswer { outcome } = ending else { return ("", 1) }
         return ("cache=$outcome\n", 1)
     }
     let text = "cache=answer network=${if names_network { "gnutella2" } else { "unstated" }} hosts=$hosts candidates=$candidates"
     let code: u8 = 1
-    for one in tried {
-        text.push(" hub=127.0.0.1:${one.port} age=${one.age} attempt=${one.outcome}")
+    for i in 0..tried.len() {
+        let one = tried[i]
+        let answered_with = if g2ctl.hub_plan.code_of(one) is .Some(number) { "$number" } else { "none" }
+        text.push(" try=${i + 1} permit=${g2ctl.hub_plan.place_of(permits, one.port)} age=${one.age} phase=${g2ctl.hub_plan.phase_of(one)} code=$answered_with why=${one.outcome}")
         match one.ending {
             .Ran { bound } => {
                 let now = bound.report
                 let answered = now.pings > 0 && now.outcome is .Over { end } && end.unsent == 0
                 if one.outcome == .Active { text.push(" exchange=${if answered { "answered" } else { "unfinished" }}") }
                 if answered && now.outcome is .Over { end } && end.reason == .Closed { code = 0 }
-                text.push(" leaf=127.0.0.1:${bound.endpoint.port} tries=${bound.tries} pings=${now.pings} pongs=${now.pongs} others=${now.others} held=${now.held} outcome=${now.outcome}")
+                text.push(" tries=${bound.tries} pings=${now.pings} pongs=${now.pongs} others=${now.others} held=${now.held} outcome=${now.outcome}")
             }
             .NotBound { problem } => text.push(" unbound=${problem.on} tries=${problem.tries} error=${problem.reason}"),
             .Broken { reason } => text.push(" broken=$reason"),
@@ -95,7 +97,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.En
             return 1
         }
     }
-    let (text, code) = told(ending)
+    let (text, code) = told(ending, ports.hubs)
     std.sys.Stdio.write_out(text)?
     g2ctl.loopback.stay()?
     code

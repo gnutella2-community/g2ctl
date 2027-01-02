@@ -101,6 +101,9 @@ pub struct Session {
     priv greeting: Vec<u8>,
     priv read_timer: Option<Timer>,
     priv write_timer: Option<Timer>,
+    /// The code of the second block and how it declines, once the whole block is there.
+    priv code: Option<u64>,
+    priv declined: Option<Declined>,
 }
 
 /// Starts a session on a connection that is already open. `request` makes the
@@ -117,6 +120,8 @@ priv fn open(first: str, greeting: [u8], now: u64) -> Session {
         greeting: std.slice.to_vec(greeting),
         read_timer: .None,
         write_timer: .None,
+        code: .None,
+        declined: .None,
     }
     queue(mut s, first, Timer { on: .Request, at: now + SEND_BLOCK_MS })
     s
@@ -247,6 +252,8 @@ priv fn read_answer(mut s: Session) -> Step {
         return finish(mut s, .AnswerTooLong)
     }
     let checked = try check_answer(unread(s)[0..size])
+    s.code = code_of(unread(s)[0..size])
+    s.declined = declined(unread(s)[0..size])
     s.used += size
     if checked is .Err(reason) {
         return finish(mut s, reason)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the experiment that goes on to a second hub when the first one refuses the connection, and
-# runs it: one client, and one program that plays the web cache and the hubs. Both run in a network
+# Builds the experiments that go on to a second hub when the first one does not take the leaf, and
+# runs them: one client, and one program that plays the web cache and the hubs. Both run in a network
 # namespace of their own, which has only the loopback interface. With --offline it ends before that,
 # after the tests without a connection. scripts/verify.sh does not run it, and scripts/verify-gwc.sh
 # does.

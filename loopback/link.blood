@@ -41,6 +41,9 @@ const DATAGRAMS: std.sys.Token = std.sys.Token { raw: 5 }
     pub held: u64,
     /// How often the adapter waited for an event.
     pub waits: u64,
+    /// The code of the second block, if the whole block came, and how it declines.
+    pub code: Option<u64> = .None,
+    pub declined: Option<Declined> = .None,
 }
 
 struct Link {
@@ -170,6 +173,8 @@ priv fn go_on(mut link: Link, mut w: Waiter, fd: std.os.Fd, mut interest: std.sy
         stop_sending(mut door.mail.outbox, .Cancelled)
         link.report.held = link.chunk.len()
         link.report.waits = w.waits
+        link.report.code = link.session.code
+        link.report.declined = link.session.declined
         return .Some(link.report.clone())
     }
     // The greeting is the first thing that an active session writes.

@@ -48,6 +48,7 @@ test "a code other than 200 is a refusal, whatever the text after it says" {
 test "the text after the code 200 does not matter" {
     assert is_taken(with("200 OK", "200 Welcome"))
     assert is_taken(with("200 OK", "200"))
+    assert is_taken(with("200 OK", "200 \t\u{1}"))
 }
 
 test "a status line of another kind is malformed" {
@@ -104,4 +105,32 @@ test "a header line that is not a name, a colon and a value is malformed" {
 
 test "an unknown header is passed over" {
     assert is_taken(with("X-Hub: True", "X-Example: anything: at all\r\nX-Hub: True"))
+}
+
+test "only a whole answer without a contradiction declines, and the code says nothing about why" {
+    let g2 = "Accept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\n"
+    let rows: Vec<(str, Option<u64>, Option<Declined>)> = [
+        ("503 Too many connections\r\n\r\n", .Some(503), .Some(.Code503)),
+        ("503\r\nX-Try-Hubs: 192.0.2.10:6346 2027-01-01T00:00Z\r\n\r\n", .Some(503), .Some(.Code503)),
+        ("503 Busy\r\nno colon\r\n\r\n", .Some(503), .None),
+        ("503 Busy\r\nX-Hub: maybe\r\n\r\n", .Some(503), .None),
+        ("503 Busy\r\nX-Hub-Needed: True\r\nX-Ultrapeer-Needed: False\r\n\r\n", .Some(503), .None),
+        ("503 Busy\nX: y\r\n\r\n", .Some(503), .None),
+        ("404 Busy\r\n\r\n", .Some(404), .None),
+        ("50 Busy\r\n\r\n", .None, .None),
+        ("200 OK\r\n${g2}X-Hub: True\r\n\r\n", .Some(200), .None),
+        ("200 OK\r\n${g2}X-Hub: False\r\n\r\n", .Some(200), .Some(.NoHub)),
+        ("200 OK\r\n$g2\r\n", .Some(200), .Some(.NoHub)),
+        ("200 OK\u{1}\r\n${g2}X-Hub: False\r\n\r\n", .Some(200), .None),
+        ("200 OK\nX: y\r\nX-Hub: True\r\n\r\n", .Some(200), .None),
+        ("200 OK\r\nX-Hub: True\r\n\r\n", .Some(200), .Some(.NoGnutella2)),
+        ("200 OK\r\n\r\n", .Some(200), .Some(.NoGnutella2)),
+        ("200 OK\r\n${g2}Content-Type: text/plain\r\nX-Hub: True\r\n\r\n", .Some(200), .None),
+        ("200 OK\r\n${g2}X-Hub: False\r\nX-Ultrapeer: True\r\n\r\n", .Some(200), .None),
+        ("200 OK\r\n${g2}Content-Encoding: deflate\r\nX-Hub: False\r\n\r\n", .Some(200), .None),
+    ]
+    for (text, code, want) in rows {
+        let block = "GNUTELLA/0.6 $text"
+        std.test.assert_eq(text, (code_of(block), declined(block)), (code, want))
+    }
 }
