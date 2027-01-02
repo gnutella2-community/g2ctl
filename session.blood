@@ -18,11 +18,11 @@ const MAX_ANSWER_BYTES: u64 = 4096
 /// keeps. The limits of the codec and of the command line are others.
 const MAX_PACKET_BYTES: u64 = 8192
 
-/// The most bytes that wait for the transport. Each of the two blocks of the leaf
-/// and 170 pongs fit.
+/// The most bytes that wait for the transport. Each block of the leaf and 170
+/// pongs fit.
 const MAX_PENDING_BYTES: u64 = 512
 
-/// The time to send the first or the third block, in milliseconds.
+/// The time to send the first or the third block, in milliseconds, also if that refuses.
 const SEND_BLOCK_MS: u64 = 4000
 /// The time to get the whole second block.
 const ANSWER_MS: u64 = 10000
@@ -60,7 +60,22 @@ const WRITE_MS: u64 = 5000
 }
 
 /// What did not happen in time.
-@derive(Copy, Eq, Show) pub enum Timeout { Request, Answer, Confirmation, Packet, Write }
+@derive(Copy, Eq, Show) pub enum Timeout { Request, Answer, Confirmation, Refusal, Packet, Write }
+
+/// What became of the block with which this leaf refuses a node. The reason of the session says
+/// why it refused, and stays the same.
+@derive(Copy, Eq, Show) pub enum Refusal {
+    /// The transport took all of it. Whether the node has read it is not known.
+    Sent,
+    /// The transport did not take all of it in time.
+    TimedOut,
+    /// The node had ended the connection before.
+    Gone,
+    /// The transport failed in another way.
+    Failed,
+    /// The caller stopped the session before.
+    Stopped,
+}
 
 /// How a session ended, with the bytes that arrived and were not used, and the
 /// bytes that the transport had not taken.
@@ -104,6 +119,11 @@ pub struct Session {
     /// The code of the second block and how it declines, once the whole block is there.
     priv code: Option<u64>,
     priv declined: Option<Declined>,
+    /// Whether this leaf refuses with a block, as its `Identity` says.
+    priv refuses: bool = false,
+    /// A refusal was queued, and what became of it, once the session is over.
+    priv refusing: bool = false,
+    priv refusal: Option<Refusal> = .None,
 }
 
 /// Starts a session on a connection that is already open. `request` makes the
@@ -161,7 +181,8 @@ priv fn wrote(mut s: Session, now: u64, count: u64) {
     s.output.consume(count)
     if s.output.len() == 0 {
         s.write_timer = .None
-    } else if s.phase is .Active | .Draining { .. } {
+    } else if s.write_timer is .Some(timer) && timer.on is .Write {
+        // The time for a block is for all of it, and does not start again.
         s.write_timer = .Some(Timer { on: .Write, at: s.now + WRITE_MS })
     }
 }
@@ -256,6 +277,11 @@ priv fn read_answer(mut s: Session) -> Step {
     s.declined = declined(unread(s)[0..size])
     s.used += size
     if checked is .Err(reason) {
+        if s.refuses && s.declined is .Some(.SaysNoHub) {
+            s.refusing = true
+            queue(mut s, HUB_NEEDED, Timer { on: .Refusal, at: s.now + SEND_BLOCK_MS })
+            return drain(mut s, reason)
+        }
         return finish(mut s, reason)
     }
     if arrived > size {
@@ -359,6 +385,15 @@ priv fn finish(mut s: Session, reason: Reason) -> Step {
         .Ended { end } => return .Ended { end },
         .Draining { reason: first } if first != .Closed => first,
         _ => reason,
+    }
+    if s.refusing {
+        s.refusal = .Some(if s.output.len() == 0 { .Sent } else {
+            match reason {
+                .TimedOut { .. } => .TimedOut,
+                .Cancelled => .Stopped,
+                _ => .Failed,
+            }
+        })
     }
     let end = End { reason: first, unread: unread(s).len(), unsent: s.output.len() }
     s.phase = .Ended { end }

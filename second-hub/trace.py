@@ -4,7 +4,8 @@ usage: python3 -I second-hub/trace.py PID
 
 It follows the system calls of a process that runs already, with ptrace, and prints one line of
 JSON for each of these, when it returns: `bind` and `connect` with the address, a `getsockopt` that
-asks for the error of a socket, and a `close` of a socket that one of the others had. It prints
+asks for the error of a socket, and for a socket that one of the others had, how much a call to send
+gave to the system, and its `close`. It prints
 `ready` first, so the process can be kept waiting until then. It reads no other data of the process,
 and above all no byte that the process sends or receives. It ends with the process.
 
@@ -32,6 +33,8 @@ SEIZE, INTERRUPT, SYSCALL, GET_SYSCALL_INFO = 0x4206, 0x4207, 24, 0x420E
 OPTIONS = 0x1 | 0x2 | 0x4 | 0x8 | 0x100000
 WALL = 0x40000000
 CLOSE, CONNECT, BIND, GETSOCKOPT, IO_URING_SETUP = 3, 42, 49, 55, 425
+# write, writev, sendto and sendmsg.
+SENDS = 1, 20, 44, 46
 SOL_SOCKET, SO_ERROR = 1, 4
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -82,6 +85,8 @@ def returned(pid, number, arguments, result, known):
         say(call="bind" if number == BIND else "connect", fd=fd, to=address_of(pid, arguments[1], arguments[2]), result=result)
     elif number == GETSOCKOPT and arguments[1:3] == [SOL_SOCKET, SO_ERROR]:
         say(call="error", fd=fd, result=result, error=struct.unpack("=i", memory(pid, arguments[3], 4))[0] if result == 0 else None)
+    elif number in SENDS and fd in known:
+        say(call="send", fd=fd, result=result)
     elif number == CLOSE and fd in known:
         known.discard(fd)
         say(call="close", fd=fd, result=result)

@@ -40,7 +40,6 @@ test "a code other than 200 is a refusal, whatever the text after it says" {
     assert refusal("GNUTELLA/0.6 503 Too many connections\r\n\r\n") == .Some(.Refused { code: 503 })
     assert refusal("GNUTELLA/0.6 503 OK\r\nX-Hub: True\r\n\r\n") == .Some(.Refused { code: 503 })
     assert refusal("GNUTELLA/0.6 503\r\n\r\n") == .Some(.Refused { code: 503 })
-    assert refusal("GNUTELLA/0.6 503 \t\u{1}\r\n\r\n") == .Some(.Refused { code: 503 })
     assert refusal(with("200 OK", "503 Full")) == .Some(.Refused { code: 503 })
     assert refusal(with("200 OK", "404 OK")) == .Some(.Refused { code: 404 })
 }
@@ -48,7 +47,33 @@ test "a code other than 200 is a refusal, whatever the text after it says" {
 test "the text after the code 200 does not matter" {
     assert is_taken(with("200 OK", "200 Welcome"))
     assert is_taken(with("200 OK", "200"))
-    assert is_taken(with("200 OK", "200 \t\u{1}"))
+    assert is_taken(with("200 OK", "200 "))
+    assert is_taken(with("200 OK", "200  ~ caf\u{e9}: 503 "))
+}
+
+test "a control character in the first line makes the block malformed, whatever it says" {
+    for number in 0..256u64 {
+        let byte = number.to_u8()
+        let is_control = number < 0x20 || number == 0x7F
+        for code in ["200", "503", "404"] {
+            // At the start of the text, inside it, and at its end.
+            for (before, after) in [(" ", "OK"), (" O", "K"), (" OK", "")] {
+                let block = std.bytes.of_str("GNUTELLA/0.6 $code$before")
+                block.push(byte)
+                block.push_bytes("$after\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\nX-Hub: True\r\n\r\n")
+                let run = simulate([.Await { total: REQUEST.len() }, .Send { bytes: block }, .Await { total: OPENED }, .Close], whole())
+                let want: Reason = if is_control { .BadAnswer { problem: .Malformed } } else if code == "200" { .Closed } else { .Refused { code: if code == "503" { 503 } else { 404 } } }
+                let end = run.end ?? End { reason: .Failed, unread: 0, unsent: 0 }
+                std.test.assert_eq("$code, byte $number after \"$before\"", (end.reason, run.connected_at.len()), (want, if want == .Closed { 1 } else { 0 }))
+            }
+        }
+    }
+}
+
+test "only CR and LF together end the first line, and a control character is not a separator" {
+    for line in ["200 OK\n", "200 OK\r", "200\tOK", "200\t", "\t200 OK", "200 OK\r\r", "200 OK\u{b}X-Hub: False"] {
+        std.test.assert_eq(line, problem(with("200 OK", line)), .Some(.Malformed))
+    }
 }
 
 test "a status line of another kind is malformed" {
@@ -115,14 +140,15 @@ test "only a whole answer without a contradiction declines, and the code says no
         ("503 Busy\r\nno colon\r\n\r\n", .Some(503), .None),
         ("503 Busy\r\nX-Hub: maybe\r\n\r\n", .Some(503), .None),
         ("503 Busy\r\nX-Hub-Needed: True\r\nX-Ultrapeer-Needed: False\r\n\r\n", .Some(503), .None),
-        ("503 Busy\nX: y\r\n\r\n", .Some(503), .None),
+        ("503 Busy\nX: y\r\n\r\n", .None, .None),
+        ("503 Busy\t\r\n\r\n", .None, .None),
         ("404 Busy\r\n\r\n", .Some(404), .None),
         ("50 Busy\r\n\r\n", .None, .None),
         ("200 OK\r\n${g2}X-Hub: True\r\n\r\n", .Some(200), .None),
-        ("200 OK\r\n${g2}X-Hub: False\r\n\r\n", .Some(200), .Some(.NoHub)),
-        ("200 OK\r\n$g2\r\n", .Some(200), .Some(.NoHub)),
-        ("200 OK\u{1}\r\n${g2}X-Hub: False\r\n\r\n", .Some(200), .None),
-        ("200 OK\nX: y\r\nX-Hub: True\r\n\r\n", .Some(200), .None),
+        ("200 OK\r\n${g2}X-Hub: False\r\n\r\n", .Some(200), .Some(.SaysNoHub)),
+        ("200 OK\r\n$g2\r\n", .Some(200), .Some(.NoRole)),
+        ("200 OK\u{1}\r\n${g2}X-Hub: False\r\n\r\n", .None, .None),
+        ("200 OK\nX: y\r\nX-Hub: True\r\n\r\n", .None, .None),
         ("200 OK\r\nX-Hub: True\r\n\r\n", .Some(200), .Some(.NoGnutella2)),
         ("200 OK\r\n\r\n", .Some(200), .Some(.NoGnutella2)),
         ("200 OK\r\n${g2}Content-Type: text/plain\r\nX-Hub: True\r\n\r\n", .Some(200), .None),

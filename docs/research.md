@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Twenty-two experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a), the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b) and the [way on after a refusal in the handshake](#twenty-second-experiment) (M10d). The results of the first six and of the last thirteen are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Twenty-three experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a), the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b), the [way on after a refusal in the handshake](#twenty-second-experiment) (M10d) and the [refusal that the leaf sends](#twenty-third-experiment) (M10e). The results of the first six and of the last fourteen are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -437,12 +437,12 @@ These are local choices.
 - **End of the input.** Between two packets it is a clean end. Before the session is active, or inside a packet, it is not.
 - **Pending pongs.** An end that comes from the input, clean or not, waits for the pongs to earlier pings. An error, a cancellation or a deadline does not wait. The result has the number of bytes that did not go out. If the session was already ending because of a problem in the input, that problem stays the reason.
 - **Nothing is lost in silence.** The result also has the number of bytes that the session took and did not use. After a problem, this number depends on how much had arrived.
-- **A refusal by this leaf sends nothing.** The reference lets a node refuse in the third block. This leaf only ends the session.
+- **A refusal by this leaf sends nothing.** The reference lets a node refuse in the third block. This leaf only ends the session. Since the [twenty-third experiment](#twenty-third-experiment) one client sends a refusal in one case.
 
 **The answer that this leaf takes.** The reader covers the headers of the example and is no general header parser:
 
 - Lines end with CR LF. Other control characters except a tab, a continued line, and a line without a name and a colon are malformed. Names and known values are read in any case.
-- The first line is `GNUTELLA/0.6` and a code of three digits. Any code but 200 is a refusal, and the text after it is not read.
+- The first line is `GNUTELLA/0.6` and a code of three digits. Any code but 200 is a refusal, and the text after it is not read. Since the [twenty-third experiment](#twenty-third-experiment) a control character in this line, also a tab, makes the block malformed.
 - `Accept` must list `application/x-gnutella2`, and `Content-Type` must be it.
 - `X-Hub`, or its other name `X-Ultrapeer`, must say `True`. Both names may be there, and must agree. The same holds for the two names of `X-Hub-Needed`, which otherwise changes nothing: a hub that asks for a hub gets a leaf.
 - `Accept-Encoding` is passed over, because it only says what the hub can receive. Any `Content-Encoding` is refused, because it says that the hub will send encoded data.
@@ -581,7 +581,7 @@ One turn of the adapter is one wait and what it found, reported in the order of 
 | Case | Choice |
 |---|---|
 | A quiet active session | No deadline. The hub ends a scenario after 30 s, which is a failure of the test and not a rule |
-| The leaf refuses the answer | It closes and sends no third block. The reference allows a refusal there, and this leaf does not send one |
+| The leaf refuses the answer | It closes and sends no third block. The reference allows a refusal there, and this leaf does not send one. The client of the [twenty-third experiment](#twenty-third-experiment) does, in one case |
 | Packets before the confirmation is out | Refused as early data, by the order that the leaf sees. TCP does not tell when the hub sent them |
 
 ### Results (M6a)
@@ -667,7 +667,7 @@ These hold for version 0.0.26:
 
 ### Before another program
 
-This section listed what a run with another program needed: agreement, isolation, other header values and a decision on compression. The [seventh experiment](#seventh-experiment) has them. A refusal in the third block and a limit for a quiet session are still open.
+This section listed what a run with another program needed: agreement, isolation, other header values and a decision on compression. The [seventh experiment](#seventh-experiment) has them. A refusal in the third block, which one client has since the [twenty-third experiment](#twenty-third-experiment), and a limit for a quiet session were still open.
 
 ## Seventh experiment
 
@@ -2895,6 +2895,8 @@ Yes, in ten runs of ten. This is decision 2 of [Which hub next](bootstrap-policy
 
 ### What an answer leads to
 
+**Two rules here changed later,** in the [twenty-third experiment](#twenty-third-experiment): a control character in the first line makes any block malformed, and a node that says it is no hub gets a third block. This section describes the client as it was.
+
 The reader of the handshake sees the block, so it says what a block means. The first row that fits counts:
 
 | What the leaf has | Report | For the plan |
@@ -3010,10 +3012,144 @@ scripts/alone.sh python3 -I second-hub/network.py /tmp/g2ctl-second-hub 10 tcp
 
 ### Limits (M10d)
 
-- All hubs are programs of this project, and only the 503 was real. A node that is no hub and one without Gnutella2 are only simulated, as are a stop between two attempts and a connection that does not open in time.
+- All hubs are programs of this project, and only the 503 was real. A node that is no hub and one without Gnutella2 were only simulated until the [next experiment](#twenty-third-experiment). A stop between two attempts and a connection that does not open in time still are.
 - The leaf does not know why a hub says 503. If all three do, the first block of this leaf can be the reason.
 - The client reads no hubs from a refusal. That holds as long as it asks a cache only once.
 - If the system fails while the leaf waits, the report has no code, also if one had come.
+
+## Twenty-third experiment
+
+**Question (M10e).** How does the leaf tell a whole `200` that it cannot use from a malformed block? And which bytes does it owe to a node that says it is no hub, before it goes on to the next one?
+
+- **The first line decides first.** A control character in it makes the whole block malformed, whatever else the block says, and the plan ends. Before, a `200` with one could open a session.
+- **A node that says it is no hub gets a refusal,** a third block of 45 bytes with the code 503, and then the leaf asks the next hub. The client of the [twenty-first experiment](#twenty-first-experiment) did so in ten runs of ten.
+- **Nobody else gets one.** For a node that does not say its role, and for one that does not agree on Gnutella2, no specification of Gnutella2 that was read says which block to send, and the clients differ.
+
+### Who says what, and who owes it
+
+The source is the page on the handshake of the Gnutella2 wiki, *TCP Stream Connection and Handshaking*, revision 2883. H1 to H8 in [`specifications/tcp-connection.md`](https://github.com/gnutella2-community/gnutella2-spec/blob/5be0084c79f6afa17bf401021ccd65fe8b0c7f67/specifications/tcp-connection.md) sum it up. The next sentences are about the page itself, which says more than H4. Its section *Node State Negotiation* says that nodes that do not agree on their roles end the connection "at or prior to the third header block with an appropriate message". It then gives four first lines as examples, all with the code 503. The section on `Content-Type` says that a connection without Gnutella2 in both directions should end, and names no message. The draft of Gnutella 0.6 (`rfc-0_6-draft.html`, section 2.1, step 6) asks a node that does not want the connection for an error code in the third block, but it describes another network.
+
+Two clients of different origin were read at the place where their leaf gets the second block. None was run. gtk-gnutella (commit `7a50b389416949221e149a7b481eb03dec4c9a9c`, `src/core/nodes.c`, `node_process_handshake_header`) answers with 403 when the role is `False` or not there, and with 406 when `Accept` does not offer Gnutella2 (`node_send_protocol_not_acceptable`). GnucDNA (commit `75633f57984e8dd43740a1e3f0438f084db383b7`, `G2Node.cpp`, `CG2Node::ParseOutboundHandshake`) answers with 503 when it is a leaf and the other node is one, and when Gnutella2 is not agreed.
+
+| The second block, from A | The third block, from the leaf | Then | For the plan | The choice comes from |
+|---|---|---|---|---|
+| A whole `503` | None: the error of A is the last block | The leaf closes | The next hub | H1. Going on is a local rule |
+| `200`, Gnutella2, role `False` | **`503` and the role of the leaf** | The leaf closes | The next hub | The wiki, for the need, the place and the role, and its examples, for the code. Going on is a local rule |
+| `200`, Gnutella2, no role | None | The leaf closes | The next hub | Local. No specification that was read has this case, and the 403 is the habit of one client |
+| `200`, no Gnutella2 in one direction or in both | None | The leaf closes | The next hub | H3 for the end. That it is silent is local |
+| `200`, Gnutella2, role `True` | `200`, as before | Packets | The end, as a success | H1, H3 and H4 |
+| Cut, contradictory, or malformed | None | The leaf closes | The end | Local |
+
+The two 503 go in opposite directions. The one that A sends says that A does not take the leaf. The one that the leaf sends says that A took it and is of no use to it. All of the refusal is:
+
+```text
+GNUTELLA/0.6 503 Hub needed
+X-Hub: False
+```
+
+Each line ends with CR LF, and an empty line follows. The examples of the wiki give the kind of first line, and the wiki asks for `X-Hub` in all three blocks. The text after the code is for people and is made up here. There is no `Content-Type`, because the leaf will send no packets, and no list of hubs, because it knows none from a session of its own.
+
+Only this client refuses so. The other leaves, and the client of the [seventeenth experiment](#seventeenth-experiment) too, still close without a word.
+
+### The first line
+
+`read_code` in [`handshake.blood`](../handshake.blood) reads the line for all leaves. It asks for `GNUTELLA/0.6`, a space and three digits, and then for the end of the line or a space and a text. The first CR LF ends the line.
+
+| In the first line | Before | Now |
+|---|---|---|
+| A byte from `00` to `1F`, or `7F`, and all else right, code 200 | Taken: a session could follow | `Malformed`, no code |
+| The same with another code | A refusal with that code. This client saw a `503` with one as in doubt, but not if it was a tab | `Malformed`, no code |
+| A lone CR or a lone LF | As any other control character | `Malformed`, no code |
+| A tab in place of the space after the code | `Malformed` | The same |
+| A byte from `80` up, more spaces, no text | Taken | The same |
+
+A tab stays allowed in the *value* of a header. The check comes before the code, the role and the network, so nothing else in such a block counts. A report has the reason and never the text.
+
+**For the other leaves** only the answers with such a byte change. A `200` with one is no longer taken, and another code with one is no longer given as the code of a refusal. If such a `200` also had another problem, the reason is now `Malformed` and not that one. The rest of their tests passes as it was.
+
+### Sending the refusal
+
+- **The plan waits for it.** The next hub is asked when the transport has the last byte and the sockets of A are closed. "Sent" means that the system took the bytes, and not that A has read them.
+- **It has 4 seconds in all,** like the first and the third block. A byte that goes out does not start them again.
+- **The leaf reads nothing more** from A, and no answer of A can make it active.
+
+| While it goes out | In the report | For the plan |
+|---|---|---|
+| All of it is taken | `refusal=Refusal.Sent` | The next hub |
+| A takes no bytes until the 4 seconds are over | `Refusal.TimedOut` | The next hub |
+| A has reset or ended the connection | `Refusal.Gone` | The next hub |
+| Another error of the system, or a write that takes nothing | `Refusal.Failed`, `why=Outcome.LocalError` | The end |
+| A stop | `Refusal.Stopped`, `why=Outcome.Stopped` | The end |
+
+A had declined before all of this, so its silence or its end changes nothing. The report keeps three things apart: what A said (`code=200 role=leaf`), why the attempt ended, and what became of the refusal. `role=unstated` is a node that did not say its role. Both still are `NoHub` for the plan, which did not change.
+
+### The scenario (M10e)
+
+The network is that of the [twenty-first experiment](#twenty-first-experiment). Each case changes one thing in the same answer of A, which waits for 0.15 seconds before its last two bytes. The blocks at A are those from A and those from the leaf:
+
+| Answer of A | Runs | Asked | From A | From the leaf | Result |
+|---|---:|---|---:|---|---|
+| Takes the leaf | 1 | A | 1 | 2: the offer and a `200`. Then `/LNI` and a pong | Active with A |
+| Role `False` | 10 | A, B | 1 | 2: the offer and the refusal, byte for byte | Active with B |
+| No role | 1 | A, B | 1 | 1 | Active with B |
+| No `Content-Type` | 1 | A, B | 1 | 1, and no packet | Active with B |
+| A control character in the first line | 1 | A | 1 | 1 | Protocol error |
+| Role `False` and the same character | 1 | A | 1 | 1 | Protocol error |
+| The `503` of the experiment before | 10 | A, B | 1 | 1 | Active with B |
+| The same without its end | 1 | A | 0 whole | 1 | Protocol error |
+| The port refuses | 10 | B, after a try at A | none | none | Active with B |
+
+In all of them the cache gets one request and C none, no datagram goes out, and nothing stays open. All 36 runs passed in the first round. The client before the change failed the three cases that should change: it sent no refusal, it took the `200` with the control character, and it gave the code of the other one. Its run without a role did the same as now, and only its report had another form.
+
+**The order comes from the client.** [`second-hub/trace.py`](../second-hub/trace.py) now also writes down the size of each thing that the client sends. It shows the refusal of 45 bytes in one call, then the three sockets closing, and only then the sockets for B. The clocks of the hubs are not used for that.
+
+From the last byte of the cache to the report, the median of that round was 174 ms with the refusal and 192 ms with the 503, each with the pause of 150 ms and the trace. Ten runs on a busy computer do not show that one is faster. The client had at most 2384 KiB.
+
+### Tests (M10e)
+
+The eight tests in [`second-hub/third_block_tests.blood`](../second-hub/third_block_tests.blood) compare all bytes at A. Seven use the real client with scripted sockets, and the one on the 4 seconds drives the session alone. CI runs them:
+
+- **The answer.** It is cut in two at each place, ends at each place, and comes byte by byte. No byte of the refusal goes out before the last byte of the answer. A last byte after 9.999 seconds counts, and one after 10.001 does not.
+- **The refusal.** It is cut at each place and goes out byte by byte. The socket is full after each number of bytes, for 3.999 seconds or for good. Interruptions, a reset, a connection that A has ended, two other errors, a write of nothing and a stop come before or during it. B is asked only in the cases of the table above. What A sends while the socket is full changes nothing.
+- **The others.** A node without a role, one without Gnutella2, a `503`, another code, contradictory and malformed blocks get nothing after the first block.
+- **The first line.** Each of the 256 bytes is put at the start, inside and at the end of the text, with the codes 200, 503 and 404.
+- **Every row of up to three answers.** Six of fourteen kinds of hubs lead on now. All 560 rows that can happen are played.
+
+20,000 seeds of the [generated session](#fourth-experiment) pass. The plan is the same, so its long runs were not repeated.
+
+**What changed in older tests.** A `200` with a control character was taken, and is refused now. A `503` with a tab or a lone LF had a code, and has none now. A node that says it is a leaf got nothing, and gets the refusal. All others changed only because the report says more.
+
+### Deliberate defects (M10e)
+
+The first thirteen were chosen before the code, and the last three later. The ninth was written again after a review, because its first form ended the plan at A. That form is the last row. Each was put alone into a temporary copy. The numbers are failing tests, and each case of the scenario ran once:
+
+| Defect | `verify.sh` | Other tests of this client | Its tests of the refusal | One attempt (M9c) | Scenario |
+|---|---:|---:|---:|---:|---|
+| A control character is taken in a `200` | 3 | 2 | 1 | 1 | found |
+| It is refused only in a `200` | 2 | 1 | 0 | 1 | **passes** |
+| It is looked at after the role | 2 | 2 | 1 | 1 | found |
+| Success without Gnutella2 | 2 | 4 | 1 | 0 | found |
+| The plan ends at the role | 0 | 4 | 7 | 0 | found |
+| Goes on after a block without its end | 0 | 2 | 0 | 0 | found |
+| A third block after the 503 of A | 0 | 6 | 1 | 0 | found |
+| Active after its own refusal | 0 | 3 | 7 | 0 | found |
+| B is asked after a part of the refusal | 0 | 0 | 4 | 0 | **passes** |
+| A refusal also without a role | 0 | 4 | 1 | 0 | found |
+| All leaves refuse | 0 | 0 | 0 | 1 | **passes** |
+| Each byte starts the 4 seconds again | 0 | 0 | 2 | 0 | **passes** |
+| A fault on this side leads on | 0 | 1 | 1 | 0 | **passes** |
+| A stop during the refusal is reported as no hub | 0 | 0 | 1 | 0 | **passes** |
+| The end of A counts as a fault here | 0 | 0 | 1 | 0 | **passes** |
+| The refusal is queued and then dropped | 0 | 3 | 7 | 0 | found |
+
+CI finds all sixteen. The seven that the scenario lets pass need a code, a leaf, a full socket, an error or a stop that it does not have. The ninth drops the rest of the refusal and closes the sockets of A first: the client has no way to hold both hubs at once.
+
+### Limits (M10e)
+
+- All hubs are programs of this project. No other client has read this refusal, and nothing shows that one needs it.
+- With real sockets the refusal always went out in one call. A full socket, an error, the 4 seconds and a stop are simulated only.
+- If A sends more after its answer, the system can reset the connection when the leaf closes it, and A may then not get the refusal.
+- What a leaf should say to a node without a role or without Gnutella2 is [open](bootstrap-policy.md#open-questions).
 
 ## Three kinds of evidence
 

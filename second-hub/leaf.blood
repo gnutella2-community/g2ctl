@@ -9,6 +9,7 @@ pub enum Started { Active { running: Running }, Over { bound: Bound } }
 
 /// Opens the two sockets and connects to the hub at 127.0.0.1:`hub`, as `run_bound` does with a port
 /// that the system picks, without a sender and without a message: this leaf sends no datagram. It
+/// is the only leaf that refuses a node with a third block, if that says that it is no hub. It
 /// returns when the session is active, before it waits for anything else, or when it is over.
 pub fn start_leaf(hub: u16, stop: i32, move about: Identity) -> Started needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotBound, std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
     let pair = open_pair(0)?
@@ -16,7 +17,7 @@ pub fn start_leaf(hub: u16, stop: i32, move about: Identity) -> Started needs { 
     let tries = pair.tries
     let door = door_of(.Some(move pair))
     errdefer close_door(move door)
-    match run_to_active(hub, stop, Identity { listen: .Some(endpoint), ..about }, mut door)? {
+    match run_to_active(hub, stop, Identity { listen: .Some(endpoint), refuses: true, ..about }, mut door)? {
         .Active { live } => .Active { running: Running { live, door, endpoint, tries } },
         .Over { report } => .Over { bound: shut(move door, endpoint, tries, move report) },
     }

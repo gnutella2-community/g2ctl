@@ -9,6 +9,9 @@ const TO_D: str = "X-Try-Hubs: 127.0.0.1:41004 2027-01-01T00:00Z,192.0.2.10:6346
 const AS_G2: str = "Accept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\n"
 const SAID_503: str = "Handshake code=503"
 const SAID_200: str = "Handshake code=200"
+/// How the report says that a node is no hub, and that it does not say what it is.
+const IS_LEAF: str = "NoHub role=leaf refusal=Refusal.Sent"
+const UNSTATED: str = "NoHub role=unstated"
 
 /// A hub that answers the first block with this text and keeps the connection open.
 fn saying(text: str) -> World { World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(text) }] } }
@@ -30,8 +33,8 @@ test "a whole answer that declines leads to B, and no other word of it matters" 
         ("nothing but the code", "GNUTELLA/0.6 503\r\n\r\n", SAID_503, "Said503", after_503(0)),
         ("all headers of an acceptance", answer_503("${AS_G2}X-Hub: True\r\n"), SAID_503, "Said503", after_503(0)),
         ("bytes after the block", "${answer_503(TO_C)}xyz", SAID_503, "Said503", after_503(3)),
-        ("no hub", answer_200("${AS_G2}X-Hub: False\r\n"), SAID_200, "NoHub", no_role()),
-        ("no role", answer_200(AS_G2), SAID_200, "NoHub", no_role()),
+        ("no hub", answer_200("${AS_G2}X-Hub: False\r\n"), SAID_200, IS_LEAF.clone(), no_role()),
+        ("no role", answer_200(AS_G2), SAID_200, UNSTATED.clone(), no_role()),
         ("no content type", answer_200("Accept: application/x-gnutella2\r\nX-Hub: True\r\n"), SAID_200, "NoGnutella2", no_protocol()),
         ("no offer", answer_200("Content-Type: application/x-gnutella2\r\nX-Hub: True\r\n"), SAID_200, "NoGnutella2", no_protocol()),
         ("another network", answer_200("Accept: application/x-example\r\nContent-Type: application/x-example\r\nX-Hub: True\r\n"), SAID_200, "NoGnutella2", no_protocol()),
@@ -40,8 +43,8 @@ test "a whole answer that declines leads to B, and no other word of it matters" 
     for (name, text, came, why, ended) in rows {
         let went = go(to([saying(text), good_hub(), good_hub()]))
         check_went(name, went, calls_of([A, B]), "$HEARD${part(A, came, why, 40001, 0, ended)}${good_b(1, "answered")}", 0)
-        // A gets neither a third block nor the /LNI, and B gets all of its own.
-        std.test.assert_eq("$name, bytes at A", went.seen.earlier[1], std.bytes.of_str(HELLO))
+        // A gets a third block only if it says that it is a leaf, and never the /LNI. B gets all of its own.
+        std.test.assert_eq("$name, bytes at A", went.seen.earlier[1], std.bytes.of_str(if why == IS_LEAF { "$HELLO$REFUSAL" } else { HELLO }))
         let sent = std.bytes.of_str("$HELLO_AGAIN$AGREED")
         sent.push_bytes(ABOUT_AGAIN)
         sent.push_bytes(EMPTY_PONG)
@@ -63,7 +66,10 @@ test "any other answer ends the plan at A" {
         ("503 and two roles", answer_503("X-Hub: True\r\nX-Ultrapeer: False\r\n"), SAID_503, "ProtocolError", "Refused { code: 503 }"),
         ("503 and two types", answer_503("Content-Type: application/x-gnutella2\r\nContent-Type: text/plain\r\n"), SAID_503, "ProtocolError", "Refused { code: 503 }"),
         ("503 and a second status line", answer_503("GNUTELLA/0.6 200 OK\r\n"), SAID_503, "ProtocolError", "Refused { code: 503 }"),
-        ("503 and a control character", "GNUTELLA/0.6 503 Busy\n$TO_C\r\n", SAID_503, "ProtocolError", "Refused { code: 503 }"),
+        ("503 and a control character", "GNUTELLA/0.6 503 Busy\n$TO_C\r\n", NO_ANSWER, "ProtocolError", "$bad"),
+        ("a hub and a control character", "GNUTELLA/0.6 200 O\u{1}K\r\n${AS_G2}X-Hub: True\r\n\r\n", NO_ANSWER, "ProtocolError", "$bad"),
+        ("no hub and a control character", "GNUTELLA/0.6 200 O\u{1}K\r\n${AS_G2}X-Hub: False\r\n\r\n", NO_ANSWER, "ProtocolError", "$bad"),
+        ("no network and a control character", "GNUTELLA/0.6 200 OK\t\r\nX-Hub: True\r\n\r\n", NO_ANSWER, "ProtocolError", "$bad"),
         ("200 and two types", answer_200("${AS_G2}Content-Type: text/plain\r\nX-Hub: True\r\n"), SAID_200, "ProtocolError", "BadAnswer { problem: Problem.Protocol }"),
         ("200 and two roles", answer_200("${AS_G2}X-Hub: False\r\nX-Ultrapeer: True\r\n"), SAID_200, "ProtocolError", "$role"),
         ("200 and a strange role", answer_200("${AS_G2}X-Hub: no\r\n"), SAID_200, "ProtocolError", "$bad"),
@@ -117,7 +123,7 @@ test "C keeps its turn, and nobody gets one from a refusal" {
     let b_503 = part(B, SAID_503, "Said503", 40002, 0, after_503(0))
     let c_active = part(C, IN_SESSION, "Active exchange=answered", 40003, 1, over_as("Closed"))
     check_went("C after B", go(to([saying(answer_503(TO_C)), saying(answer_503(TO_D)), good_hub()])), calls_of([A, B, C]), "$HEARD${a_503()}$b_503$c_active plan=End.Active", 0)
-    let c_says = part(C, SAID_200, "NoHub", 40003, 0, no_role())
+    let c_says = part(C, SAID_200, UNSTATED, 40003, 0, no_role())
     let no_hub = saying(answer_200(AS_G2))
     check_went("three that decline", go(to([saying(answer_503(TO_C)), saying(answer_503(TO_D)), move no_hub, World {}])), calls_of([A, B, C]), "$HEARD${a_503()}$b_503$c_says plan=End.Exhausted", 1)
     // C has a permit, and the cache does not name it.
@@ -133,7 +139,7 @@ test "a 503 of the web cache is no refusal of a hub" {
 }
 
 test "a stop after A declines keeps B from being asked" {
-    for (text, came, why, ended) in [(answer_503(TO_C), SAID_503, "Said503", after_503(0)), (answer_200(AS_G2), SAID_200, "NoHub", no_role()), (answer_200("X-Hub: True\r\n"), SAID_200, "NoGnutella2", no_protocol())] {
+    for (text, came, why, ended) in [(answer_503(TO_C), SAID_503, "Said503", after_503(0)), (answer_200(AS_G2), SAID_200, UNSTATED.clone(), no_role()), (answer_200("${AS_G2}X-Hub: False\r\n"), SAID_200, IS_LEAF.clone(), no_role()), (answer_200("X-Hub: True\r\n"), SAID_200, "NoGnutella2", no_protocol())] {
         let next = good_hub()
         next.stop_at = .Some(10)
         check_went(why, go(to([saying(text), move next])), calls_of([A]), "$HEARD${part(A, came, why, 40001, 0, ended)} plan=End.Stopped", 1)
@@ -156,15 +162,21 @@ struct Kind { world: World, leads: bool, came: str, why: str, pings: u64 = 0, en
 fn kinds() -> Vec<Kind> {
     let cut = saying("GNUTELLA/0.6 503 Busy\r\n")
     cut.cues.push(Cue { after: HELLO.len(), delay: 0, act: .Close })
+    let stuck = saying(answer_200("${AS_G2}X-Hub: False\r\n"))
+    stuck.write_errors = [0, std.os.ENOBUFS]
     [
         Kind { world: refusing(), leads: true, came: NO_CONNECTION, why: "TcpRefused", ended: REFUSED },
         Kind { world: silent(), leads: true, came: NO_CONNECTION, why: "TcpTimedOut", ended: "ConnectTimedOut" },
         Kind { world: saying(answer_503(TO_C)), leads: true, came: SAID_503, why: "Said503", ended: after_503(0) },
-        Kind { world: saying(answer_200("${AS_G2}X-Hub: False\r\n")), leads: true, came: SAID_200, why: "NoHub", ended: no_role() },
+        Kind { world: saying(answer_200("${AS_G2}X-Hub: False\r\n")), leads: true, came: SAID_200, why: IS_LEAF, ended: no_role() },
+        Kind { world: saying(answer_200(AS_G2)), leads: true, came: SAID_200, why: UNSTATED, ended: no_role() },
         Kind { world: saying(answer_200("X-Hub: True\r\n")), leads: true, came: SAID_200, why: "NoGnutella2", ended: no_protocol() },
         Kind { world: good_hub(), leads: false, came: IN_SESSION, why: "Active exchange=answered", pings: 1, ended: over_as("Closed"), end: "Active" },
         Kind { world: saying("GNUTELLA/0.6 404 No\r\n$TO_C\r\n"), leads: false, came: "Handshake code=404", why: "HubRefused", ended: over_as("Refused { code: 404 }"), end: "HubRefused" },
         Kind { world: saying(answer_503("no colon\r\n")), leads: false, came: SAID_503, why: "ProtocolError", ended: after_503(0), end: "ProtocolError" },
+        Kind { world: saying("GNUTELLA/0.6 200 O\u{1}K\r\n${AS_G2}X-Hub: False\r\n\r\n"), leads: false, came: NO_ANSWER, why: "ProtocolError", ended: over_as("BadAnswer { problem: Problem.Malformed }"), end: "ProtocolError" },
+        // This side cannot send its refusal.
+        Kind { world: move stuck, leads: false, came: SAID_200, why: "LocalError role=leaf refusal=Refusal.Failed", ended: "Over { end: End { reason: Reason.BadAnswer { problem: Problem.Role }, unread: 0, unsent: ${REFUSAL.len()} } }", end: "LocalError" },
         Kind { world: move cut, leads: false, came: NO_ANSWER, why: "ProtocolError", ended: "Over { end: End { reason: Reason.CutShort, unread: 23, unsent: 0 } }", end: "ProtocolError" },
         Kind { world: World {}, leads: false, came: NO_ANSWER, why: "ProtocolError", ended: over_as("TimedOut { on: Timeout.Answer }"), end: "ProtocolError" },
         Kind { world: World { dial: .Fails }, leads: false, came: NO_CONNECTION, why: "LocalError", ended: "NotConnected { reason: Network is unreachable }", end: "LocalError" },
@@ -195,7 +207,7 @@ test "every row of up to three answers goes as far as the table says" {
             let went = go(to(move hubs))
             let calls = calls_of(ports)
             // There is no socket to close when the system refuses to begin a connection.
-            if end == "LocalError" { let _ = calls.remove(calls.len() - 3)? }
+            if line.contains("is unreachable") { let _ = calls.remove(calls.len() - 3)? }
             check_went("$row", went, calls, "$line plan=End.$end", if end == "Active" { 0 } else { 1 })
             continue
         }
@@ -205,6 +217,6 @@ test "every row of up to three answers goes as far as the table says" {
             rows.push(move longer)
         }
     }
-    // Six ways to stop after none, one or two of the five that lead on, and the rows of three of those.
-    std.test.assert_eq("rows", played, 6 + 5 * 6 + 25 * 6 + 125)
+    // Eight ways to stop after none, one or two of the six that lead on, and the rows of three of those.
+    std.test.assert_eq("rows", played, 8 + 6 * 8 + 36 * 8 + 216)
 }

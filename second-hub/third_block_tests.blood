@@ -1,0 +1,194 @@
+/// Tests of the block with which the leaf refuses a node that says it is no hub, with the scripted
+/// sockets of ../discovery/trip_tests.blood. Nobody else may be asked while it is on its way.
+namespace g2ctl.session
+
+/// All that the leaf says to such a node after its first block.
+const REFUSAL: str = "GNUTELLA/0.6 503 Hub needed\r\nX-Hub: False\r\n\r\n"
+
+/// The whole answer of a node that takes the leaf and says that it is a leaf itself.
+const LEAF_TOO: str = "GNUTELLA/0.6 200 OK\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+
+const NO_ROLE: str = "GNUTELLA/0.6 200 OK\r\nAccept: application/x-gnutella2\r\nContent-Type: application/x-gnutella2\r\n\r\n"
+
+/// The same as `saying`, for a hub whose socket is not always ready.
+fn leaf_too(move world: World) -> World { World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(LEAF_TOO) }], ..world } }
+
+/// The report of an attempt at this hub that ended with a refusal by the leaf.
+fn refused_by_leaf(port: u16, why: str, how: str, leaf: u64, unsent: u64) -> str {
+    part(port, SAID_200, "$why role=leaf refusal=Refusal.$how", leaf, 0, "Over { end: End { reason: Reason.BadAnswer { problem: Problem.Role }, unread: 0, unsent: $unsent } }")
+}
+
+/// What A got after the first block.
+fn to_a_after_hello(went: Went) -> str { went.seen.earlier[1].slice(HELLO.len(), went.seen.earlier[1].len()).to_str() catch { std.Malformed { .. } => "no text" } }
+
+test "a node that says it is no hub gets one whole refusal, and then B is asked" {
+    for (name, world) in [
+        ("at once", saying(LEAF_TOO)),
+        ("under the older name", saying(LEAF_TOO.replace("X-Hub", "X-Ultrapeer"))),
+        ("under both names", saying(LEAF_TOO.replace("X-Hub: False", "X-Hub: False\r\nX-Ultrapeer: false"))),
+        ("names C", saying(LEAF_TOO.replace("X-Hub: False", "X-Hub: False\r\nX-Try-Hubs: 127.0.0.1:41003 2027-01-01T00:00Z"))),
+        ("and ends its side", World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(LEAF_TOO) }, Cue { after: HELLO.len(), delay: 0, act: .Close }] }),
+    ] {
+        let went = go(to([world.clone(), good_hub(), good_hub()]))
+        check_went(name, went, calls_of([A, B]), "$HEARD${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)}${good_b(1, "answered")}", 0)
+        std.test.assert_eq("$name, bytes at A", went.seen.earlier[1], std.bytes.of_str("$HELLO$REFUSAL"))
+        std.test.assert_eq("$name, bytes at C", went.seen.got.len(), 0)
+        std.test.assert_eq("$name, time", went.seen.now, 10)
+    }
+    let more = go(to([saying("${LEAF_TOO}xyz"), good_hub()]))
+    std.test.assert_eq("bytes after the answer", (to_a_after_hello(more), more.seen.calls), (REFUSAL.clone(), calls_of([A, B])))
+}
+
+test "nobody else gets a third block that refuses" {
+    let rows: Vec<(str, str, str, Vec<str>)> = [
+        ("no role", NO_ROLE, "Handshake code=200 why=Outcome.NoHub role=unstated tries=1", calls_of([A, B])),
+        ("no Gnutella2", "GNUTELLA/0.6 200 OK\r\nX-Hub: False\r\n\r\n", "Handshake code=200 why=Outcome.NoGnutella2 tries=1", calls_of([A, B])),
+        ("a 503 of a leaf", LEAF_TOO.replace("200 OK", "503 Busy"), "Handshake code=503 why=Outcome.Said503 tries=1", calls_of([A, B])),
+        ("another code", LEAF_TOO.replace("200 OK", "403 No"), "Handshake code=403 why=Outcome.HubRefused tries=1", calls_of([A])),
+        ("two roles", LEAF_TOO.replace("X-Hub: False", "X-Hub: False\r\nX-Ultrapeer: True"), "Handshake code=200 why=Outcome.ProtocolError tries=1", calls_of([A])),
+        ("a strange role", LEAF_TOO.replace("False", "No"), "Handshake code=200 why=Outcome.ProtocolError tries=1", calls_of([A])),
+        ("encoded data", LEAF_TOO.replace("X-Hub", "Content-Encoding: deflate\r\nX-Hub"), "Handshake code=200 why=Outcome.ProtocolError tries=1", calls_of([A])),
+        ("a control character", LEAF_TOO.replace("OK", "O\u{7f}K"), "Handshake code=none why=Outcome.ProtocolError tries=1", calls_of([A])),
+    ]
+    for (name, text, line, calls) in rows {
+        // After A, a hub that nobody asks still shows what A got.
+        let went = go(to([saying(text), good_hub(), good_hub()]))
+        std.test.assert_eq("$name, calls", went.seen.calls, calls.clone())
+        std.test.assert_eq("$name, bytes at A", went.seen.earlier[1], std.bytes.of_str(HELLO))
+        if !went.line.contains(line) { std.test.fail_msg("$name: ${went.line}") }
+    }
+}
+
+test "the refusal is sent whole in any pieces, and B waits for its last byte" {
+    for cut in 1..REFUSAL.len() {
+        // The second write takes this much, and the third nothing for now.
+        let went = go(to([leaf_too(World { writes: [HELLO.len(), cut, 0] }), good_hub()]))
+        check_went("cut at $cut", went, calls_of([A, B]), "$HEARD${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)}${good_b(1, "answered")}", 0)
+        std.test.assert_eq("cut at $cut, bytes at A", to_a_after_hello(went), REFUSAL)
+    }
+    let drops: Vec<u64> = [HELLO.len()]
+    for _ in 0..REFUSAL.len() { drops.push(1) }
+    std.test.assert_eq("byte by byte", to_a_after_hello(go(to([leaf_too(World { writes: drops }), good_hub()]))), REFUSAL)
+    for taken in 0..REFUSAL.len() {
+        // The socket is full after this much, until 3999 ms after the answer, or for good.
+        let room = HELLO.len() + taken
+        let slow = go(to([leaf_too(World { room, drains_at: .Some(4009) }), good_hub()]))
+        check_went("full at $taken", slow, calls_of([A, B]), "$HEARD${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)}${good_b(1, "answered")}", 0)
+        std.test.assert_eq("full at $taken, bytes at A and time", (to_a_after_hello(slow), slow.seen.now), (REFUSAL.clone(), 4009))
+        let never = go(to([leaf_too(World { room }), good_hub()]))
+        check_went("full for good at $taken", never, calls_of([A, B]), "$HEARD${refused_by_leaf(A, "NoHub", "TimedOut", 40001, REFUSAL.len() - taken)}${good_b(1, "answered")}", 0)
+        std.test.assert_eq("full for good at $taken, bytes at A and time", (to_a_after_hello(never), never.seen.now), (REFUSAL[0..taken].clone(), 4010))
+    }
+}
+
+/// A node that is no hub, whose socket takes 10 bytes of the refusal and the rest 3 seconds later.
+fn slow_leaf(more: Vec<Cue>) -> World {
+    let cues: Vec<Cue> = [Cue { after: HELLO.len(), delay: 0, act: text_of(LEAF_TOO) }]
+    for cue in more { cues.push(cue.clone()) }
+    World { room: HELLO.len() + 10, drains_at: .Some(3009), cues }
+}
+
+test "what A does while the refusal waits changes nothing, and the leaf does not spin" {
+    let full = HELLO.len() + 10
+    let alone = go(to([slow_leaf([]), good_hub()]))
+    let rows: Vec<(str, Vec<Cue>)> = [
+        ("more bytes", [Cue { after: full, delay: 500, act: text_of(TAKEN) }]),
+        ("the end", [Cue { after: full, delay: 500, act: .Close }]),
+        ("both", [Cue { after: full, delay: 500, act: text_of(TAKEN) }, Cue { after: full, delay: 500, act: .Close }]),
+    ]
+    for (name, more) in rows {
+        let went = go(to([slow_leaf(more), good_hub()]))
+        std.test.assert_eq("$name, bytes at A, time, calls", (to_a_after_hello(went), went.seen.now, went.seen.calls), (REFUSAL.clone(), 3009, calls_of([A, B])))
+        if went.seen.waits > alone.seen.waits + 2 { std.test.fail_msg("$name: ${went.seen.waits} waits, and ${alone.seen.waits} without it") }
+    }
+}
+
+test "the time for the refusal does not start again with each byte, and it never makes a session active" {
+    let s = open("x", "greeting", 0)
+    s.refuses = true
+    wrote(mut s, 0, 1)
+    assert step(mut s) is .Waiting
+    std.test.assert_eq("taken", receive(mut s, 100, LEAF_TOO), LEAF_TOO.len())
+    assert step(mut s) is .Waiting
+    std.test.assert_eq("pending", std.slice.to_vec(pending(s)), std.bytes.of_str(REFUSAL))
+    std.test.assert_eq("deadline", deadline(s), .Some(4100))
+    for at in 1..4u64 {
+        wrote(mut s, at * 1000, 1)
+        assert step(mut s) is .Waiting
+        std.test.assert_eq("deadline after $at bytes", deadline(s), .Some(4100))
+    }
+    // Nothing that A says now is read.
+    std.test.assert_eq("more of A", receive(mut s, 3500, TAKEN), 0)
+    tick(mut s, 4100)
+    let over = Step.Ended { end: End { reason: .BadAnswer { problem: .Role }, unread: 0, unsent: REFUSAL.len() - 3 } }
+    std.test.assert_eq("end", (step(mut s), s.refusal), (over, .Some(.TimedOut)))
+    std.test.assert_eq("later", step(mut s), over)
+}
+
+test "when A is gone B is asked, and a fault on this side or a stop ends the plan" {
+    let full = HELLO.len() + 10
+    let left = REFUSAL.len() - 10
+    let b = good_b(1, "answered")
+    let reset = World { room: full, cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(LEAF_TOO) }, Cue { after: full, delay: 500, act: .Reset }] }
+    let first_reset = World { cues: [Cue { after: HELLO.len(), delay: 0, act: text_of(LEAF_TOO) }], write_errors: [0, std.os.EPIPE] }
+    let broken = leaf_too(World { write_errors: [0, std.os.ENOBUFS] })
+    let broken_later = leaf_too(World { writes: [HELLO.len(), 10], write_errors: [0, 0, std.os.EIO] })
+    let nothing = leaf_too(World { write_errors: [0, TAKES_NOTHING] })
+    let interrupted = leaf_too(World { write_errors: [0, std.os.EINTR, std.os.EAGAIN] })
+    let rows: Vec<(str, World, Vec<str>, str)> = [
+        ("reset", move reset, calls_of([A, B]), "${refused_by_leaf(A, "NoHub", "Gone", 40001, left)}$b"),
+        ("gone before", move first_reset, calls_of([A, B]), "${refused_by_leaf(A, "NoHub", "Gone", 40001, REFUSAL.len())}$b"),
+        ("interrupted", move interrupted, calls_of([A, B]), "${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)}$b"),
+        ("no memory", move broken, calls_of([A]), "${refused_by_leaf(A, "LocalError", "Failed", 40001, REFUSAL.len())} plan=End.LocalError"),
+        ("an error after a part", move broken_later, calls_of([A]), "${refused_by_leaf(A, "LocalError", "Failed", 40001, left)} plan=End.LocalError"),
+        ("nothing taken and no error", move nothing, calls_of([A]), "${refused_by_leaf(A, "LocalError", "Failed", 40001, REFUSAL.len())} plan=End.LocalError"),
+        ("stop", leaf_too(World { room: full, stop_at: .Some(1000) }), calls_of([A]), "${refused_by_leaf(A, "Stopped", "Stopped", 40001, left)} plan=End.Stopped"),
+        ("stop before the first byte", leaf_too(World { room: HELLO.len(), stop_at: .Some(1000) }), calls_of([A]), "${refused_by_leaf(A, "Stopped", "Stopped", 40001, REFUSAL.len())} plan=End.Stopped"),
+    ]
+    for (name, world, calls, line) in rows {
+        check_went(name, go(to([world.clone(), good_hub(), good_hub()])), calls.clone(), "$HEARD$line", if calls == calls_of([A]) { 1 } else { 0 })
+    }
+    // The stop comes when the whole refusal is out, and before anybody else is asked.
+    let next = good_hub()
+    next.stop_at = .Some(10)
+    check_went("stop after it", go(to([saying(LEAF_TOO), move next])), calls_of([A]), "$HEARD${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)} plan=End.Stopped", 1)
+}
+
+test "no byte of a refusal goes out before the last byte of the answer" {
+    let bytes = std.bytes.of_str(LEAF_TOO)
+    for cut in 1..bytes.len() {
+        let halves = World { cues: [
+            Cue { after: HELLO.len(), delay: 0, act: .Send { bytes: bytes.slice(0, cut) } },
+            Cue { after: HELLO.len(), delay: 1000, act: .Send { bytes: bytes.slice(cut, bytes.len()) } },
+        ] }
+        let went = go(to([move halves, good_hub()]))
+        check_went("cut at $cut", went, calls_of([A, B]), "$HEARD${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)}${good_b(1, "answered")}", 0)
+        std.test.assert_eq("cut at $cut, bytes at A and time", (to_a_after_hello(went), went.seen.now), (REFUSAL.clone(), 1010))
+        // A refusal that goes out too early makes the script end the connection, and is seen too.
+        let short = World { cues: [Cue { after: HELLO.len(), delay: 0, act: .Send { bytes: bytes.slice(0, cut) } }, Cue { after: HELLO.len(), delay: 1000, act: .Close }] }
+        let ended = go(to([move short, good_hub()]))
+        check_went("end at $cut", ended, calls_of([A]), "$HEARD${part(A, NO_ANSWER, "ProtocolError", 40001, 0, "Over { end: End { reason: Reason.CutShort, unread: $cut, unsent: 0 } }")} plan=End.ProtocolError", 1)
+        std.test.assert_eq("end at $cut, bytes at A", ended.seen.earlier[1].len(), HELLO.len())
+    }
+    let drops: Vec<Cue> = []
+    for byte in bytes { drops.push(Cue { after: HELLO.len(), delay: 10, act: .Send { bytes: [byte] } }) }
+    let slow = go(to([World { cues: drops }, good_hub()]))
+    std.test.assert_eq("byte by byte", (to_a_after_hello(slow), slow.seen.calls, slow.seen.now), (REFUSAL.clone(), calls_of([A, B]), 10 + 10 * bytes.len()))
+    for (pause, got, calls) in [(9999u64, REFUSAL.clone(), calls_of([A, B])), (10001, "", calls_of([A]))] {
+        let late = World { cues: [
+            Cue { after: HELLO.len(), delay: 0, act: .Send { bytes: bytes.slice(0, bytes.len() - 1) } },
+            Cue { after: HELLO.len(), delay: pause, act: .Send { bytes: bytes.slice(bytes.len() - 1, bytes.len()) } },
+        ] }
+        let went = go(to([move late, good_hub()]))
+        std.test.assert_eq("last byte after $pause", (to_a_after_hello(went), went.seen.calls), (got.clone(), calls.clone()))
+    }
+}
+
+test "after a refusal by the leaf the success of B is used up at its activation" {
+    let both = watched(saying(LEAF_TOO), taking([Cue { after: introduced(), delay: 0, act: .Close }]))?
+    std.test.assert_eq("calls at the activation", both.at.calls, calls_to_active())
+    std.test.assert_eq("bytes at the activation", both.at.got, std.bytes.of_str("$HELLO_AGAIN$AGREED"))
+    assert both.tried.outcome == .Active && both.tried.port == B
+    let all = go(to([saying(LEAF_TOO), saying(LEAF_TOO), saying(LEAF_TOO), good_hub()]))
+    check_went("three that are no hubs", all, calls_of([A, B, C]), "$HEARD${refused_by_leaf(A, "NoHub", "Sent", 40001, 0)}${refused_by_leaf(B, "NoHub", "Sent", 40002, 0)}${refused_by_leaf(C, "NoHub", "Sent", 40003, 0)} plan=End.Exhausted", 1)
+}

@@ -2,7 +2,7 @@
 /// not part of the command line of g2ctl.
 namespace g2ctl.second_hub
 
-const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-second-hub CACHE_PORT HUB_PORT HUB_PORT HUB_PORT\n\nAsks the test cache at 127.0.0.1:CACHE_PORT for Gnutella2 hosts, once. If its whole answer\nnames any of the three hubs at 127.0.0.1:HUB_PORT, tries them one after another, the lowest\nage first, and runs one leaf session with the first that takes the leaf. The next hub follows\nwhen a connection is refused or does not open in time, and after a whole answer that has the\ncode 503, does not agree on Gnutella2, or does not say that the node is a hub. Anything else\nends the run. Hubs that an answer names are not read. The report gives a hub as its place\namong the three hub ports, which has no other meaning. All ports are different. The leaf\nlistens on a port that the system picks, a new one for each attempt. Use it only for the\nexperiments in docs/research.md. Input on stdin, or its end, stops it.\n"
+const USAGE: str = "ALPHA · EXPERIMENTAL RESEARCH SOFTWARE\n\nusage: g2ctl-second-hub CACHE_PORT HUB_PORT HUB_PORT HUB_PORT\n\nAsks the test cache at 127.0.0.1:CACHE_PORT for Gnutella2 hosts, once. If its whole answer\nnames any of the three hubs at 127.0.0.1:HUB_PORT, tries them one after another, the lowest\nage first, and runs one leaf session with the first that takes the leaf. The next hub follows\nwhen a connection is refused or does not open in time, and after a whole answer that has the\ncode 503, does not agree on Gnutella2, or does not say that the node is a hub. A node\nthat says it is no hub gets a refusal first. Anything else ends the run. Hubs that an answer\nnames are not read. The report gives a hub as its place among the three hub ports, which has\nno other meaning. All ports are different. The leaf listens on a port that the system picks, a\nnew one for each attempt. Use it only for the experiments in docs/research.md. Input on\nstdin, or its end, stops it.\n"
 
 const STDIN: i32 = 0
 
@@ -73,6 +73,9 @@ priv fn told(ending: Ending, permits: g2ctl.hub_plan.Three) -> (str, u8) {
             .Ran { bound } => {
                 let now = bound.report
                 let answered = now.pings > 0 && now.outcome is .Over { end } && end.unsent == 0
+                if now.declined is .Some(.SaysNoHub) { text.push(" role=leaf") }
+                if now.declined is .Some(.NoRole) { text.push(" role=unstated") }
+                if now.refusal is .Some(refusal) { text.push(" refusal=$refusal") }
                 if one.outcome == .Active { text.push(" exchange=${if answered { "answered" } else { "unfinished" }}") }
                 if answered && now.outcome is .Over { end } && end.reason == .Closed { code = 0 }
                 text.push(" tries=${bound.tries} pings=${now.pings} pongs=${now.pongs} others=${now.others} held=${now.held} outcome=${now.outcome}")
