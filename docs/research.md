@@ -1,6 +1,6 @@
 # Research
 
-**Status.** Twenty-three experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a), the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b), the [way on after a refusal in the handshake](#twenty-second-experiment) (M10d) and the [refusal that the leaf sends](#twenty-third-experiment) (M10e). The results of the first six and of the last fourteen are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
+**Status.** Twenty-four experiments are done: the [empty ping and pong](#first-experiment) (M1), the [frame of any packet](#second-experiment) (M2), the [packets inside a packet](#third-experiment) (M3), the [generated tests](#fourth-experiment) (M4), the [simulated session](#fifth-experiment) (M5), the [session over TCP on one computer](#sixth-experiment) (M6a), the [session with one real hub](#seventh-experiment) (M6b), the [first ping and the length of that session](#eighth-experiment) (M6c), the [children of the `/LNI`](#ninth-experiment) (M7b), the [address of a leaf that listens](#tenth-experiment) (M7c), the [datagrams of that leaf](#eleventh-experiment) (M8a), the [packets in several parts](#twelfth-experiment) (M8b), the [parts that the leaf sends](#thirteenth-experiment) (M8c), the [compressed packets](#fourteenth-experiment) (M8d), the [answers of a web cache](#fifteenth-experiment) (M9a), the [request for one over HTTP](#sixteenth-experiment) (M9b), the [way from the answer to a session](#seventeenth-experiment) (M9c), the [answers in chunks](#eighteenth-experiment) (M9d.1), the [request over TLS](#nineteenth-experiment) (M9d.2), the [order of several hubs](#twentieth-experiment) (M10a), the [way from a refused connection to a second hub](#twenty-first-experiment) (M10b), the [way on after a refusal in the handshake](#twenty-second-experiment) (M10d), the [refusal that the leaf sends](#twenty-third-experiment) (M10e) and the [stop between two hubs](#twenty-fourth-experiment) (M10f). The results of the first six and of the last fifteen are synthetic only. The seventh, eighth and ninth are observations of one client. The [deferred](#deferred) work is not implemented.
 
 ## Questions
 
@@ -3012,7 +3012,7 @@ scripts/alone.sh python3 -I second-hub/network.py /tmp/g2ctl-second-hub 10 tcp
 
 ### Limits (M10d)
 
-- All hubs are programs of this project, and only the 503 was real. A node that is no hub and one without Gnutella2 were only simulated until the [next experiment](#twenty-third-experiment). A stop between two attempts and a connection that does not open in time still are.
+- All hubs are programs of this project, and only the 503 was real. A node that is no hub and one without Gnutella2 were only simulated until the [next experiment](#twenty-third-experiment). So was a stop between two attempts, until the [one after that](#twenty-fourth-experiment). A connection that does not open in time still is.
 - The leaf does not know why a hub says 503. If all three do, the first block of this leaf can be the reason.
 - The client reads no hubs from a refusal. That holds as long as it asks a cache only once.
 - If the system fails while the leaf waits, the report has no code, also if one had come.
@@ -3150,6 +3150,114 @@ CI finds all sixteen. The seven that the scenario lets pass need a code, a leaf,
 - With real sockets the refusal always went out in one call. A full socket, an error, the 4 seconds and a stop are simulated only.
 - If A sends more after its answer, the system can reset the connection when the leaf closes it, and A may then not get the refusal.
 - What a leaf should say to a node without a role or without Gnutella2 is [open](bootstrap-policy.md#open-questions).
+
+## Twenty-fourth experiment
+
+Done on 2 January 2027 (M10f). The question: when the leaf is done with A, and a stop is there before it looks for one, does it make no connection to B at all?
+
+**Answer:** yes, in ten runs of ten. After the `503` of A the client looked once, found the stop and ended the plan. It made no call to connect to B or C. In the ten runs beside them, held at the same place but without a stop, it went on to B and had its session. The client is that of the [experiment before](#twenty-third-experiment): no source of it changed, and it builds to the same bytes.
+
+This is about a stop that is there *when the client looks*. Looking and connecting are two steps, and a stop can come between them. [What is left](#what-is-left-open-m10f) says what happens then.
+
+### The order of events
+
+The stop signal is the standard input of the client. It looks by asking the system whether there is something to read, without waiting and without reading. So a byte counts, the end of the input counts too, and nobody uses the signal up. Nothing reads that input before the report.
+
+| Step | Event | Known from |
+|---:|---|---|
+| 1 | The client reads the last byte of the `503` | The trace |
+| 2 | The session ends, and the code is kept | The code: no call to the system shows it |
+| 3 | The `close` of the connection to A returns 0. **Here the client is held** | The trace |
+| 4 | In one run of each pair, one byte goes into the pipe that is its standard input | The program that writes it, and the kernel |
+| 5 | The client goes on | The trace |
+| 6 | It closes its UDP socket and its listener, which are its own and not part of the connection to A | The trace |
+| 7 | The plan takes the end at A for a 503, which may lead on | The code, as in step 2 |
+| 8 | **It looks for a stop** | The trace, with what it found |
+| 9 | With a stop the plan ends, before B is even proposed. Without one B is proposed | The code, and the report |
+| 10 | Without a stop: two new sockets that listen and wait on this computer, then the connection to B | The trace |
+
+B was never proposed in the runs with a stop, so the report has no line for it. It is not refused, failed or connected.
+
+### How the moment is hit
+
+No time is waited and nothing is tried until it fits. [`second-hub/trace.py`](../second-hub/trace.py) already follows each call of the client, and each call stops it for a moment. With a port it now leaves it there once: when the `close` of its connection to that port has returned 0. It knows the connection by the port that it went to, because the next socket gets the same descriptor again.
+
+While the client is held, [`second-hub/stop.py`](../second-hub/stop.py) checks that:
+
+- the system shows it as held by its tracer;
+- it has its listener and its UDP socket, and no connection;
+- the kernel counted two connections, to the cache and to A, and no third;
+- its input is empty and has not ended.
+
+Then it writes the byte, or nothing. It checks that the pipe took one byte and holds one, that a wait would find data and no end, and that the client is still held. Only then does the client go on. The pipe stays open until the report is there.
+
+A run in which one of these is not so is *invalid*: it does not answer the question, and is neither passed nor failed. That can also come from a client that is wrong before this place, or from a tracer that fails. What the client does wrong after it went on is a failure. No run is made again, and the command passes only if all runs do.
+
+### The scenario (M10f)
+
+The network and the answers are those of the case `503` of the [twenty-second experiment](#the-scenario-m10d). The cache names A, B and C once, all three are permitted, and A names C in its `503`. B and C listen until the client has ended.
+
+| | Without a stop | With a stop |
+|---|---|---|
+| Runs: passed, failed, invalid | 10, 0, 0 | 10, 0, 0 |
+| Connections that the client began | cache, A, B | cache, A |
+| Connections started, taken and failed, in the counts of the kernel | 3, 3, 0 | 2, 2, 0 |
+| What the look after A found | nothing | one byte, and no end |
+| Report on A | code 503 | code 503 |
+| End of the plan | active with B, one ping and its pong, clean end | stopped |
+| Exit code | 0 | 1 |
+
+In both the cache gets one request, A gets one block, no datagram goes out, and no connection waits at B or C after the end. The client has no socket when it ends. The system still remembers two or three closed connections in `TIME_WAIT`, which no process has.
+
+The order of the two runs changes from pair to pair, and each run has new processes and ports. Before the pairs, the counts, the trace and the hold are tried on connections that are known. One more run gets its stop too early, before A answers, and has to be found invalid.
+
+**Two criteria were changed.** The client looks for a stop once before A. A deliberate defect added a second look there, and the program called both runs invalid, as if the moment had been wrong. How often the client looks before the hold, and finds nothing, is now left to the other tests. Later a review found that a tracer that fails after the client went on was counted as a failure of the client. Such a run is invalid now. The table is the third series of ten pairs. One before the first change and one between the two passed too, all 20 runs of each.
+
+Held, and with the trace, the client stood still for 3.5 ms in the median of both, and 5.2 ms at most. After that it took 13.4 ms to its end without a stop and 3.6 ms with one. These times have the trace and the checks in them. They are not how fast the client is.
+
+### Tests (M10f)
+
+Three tests in [`second-hub/stop_tests.blood`](../second-hub/stop_tests.blood) run the same client with scripted sockets and compare every call. CI runs them:
+
+- **The stop is there at the look.** It comes with the close of the connection to A, or with the last close before the look. Nothing is asked after A, the code 503 is in the report, the plan ends once, and the client looked once.
+- **No stop.** The client goes on to B.
+- **The stop comes after the look,** before the connection to B or with it. The connection begins, and is given up at its first wait. B gets no byte, and C is not asked.
+
+An older test, of the [twenty-second experiment](#tests-m10d), already had a stop between the `503` of A and B, at a time and not at a call. New are the two exact places before the look, the count of looks, and the stop after the look. Others have a stop before A, after a refused connection, during the handshake with B, and [while the refusal goes out](#tests-m10e).
+
+### Deliberate defects (M10f)
+
+All but the sixth were chosen before the first pair. Each was put alone into a temporary copy. The numbers are failing tests, and the pair ran once with each:
+
+| Defect | Older tests | New tests | Scenarios before | Without a stop | With a stop |
+|---|---:|---:|---|---|---|
+| A stop after the 503 is ignored | 9 | 3 | pass | found | found: B gets the first block |
+| The look comes after the connection to B | 7 | 2 | pass | found | found: the trace has the connection, closed at once |
+| The code of A is lost with a stop | 2 | 2 | pass | passes | found |
+| It always stops | 26 | 2 | found | found | passes |
+| The look comes before the attempt at A | 6 | 2 | pass | passes | found |
+| A stop counts as an error here | 3 | 1 | pass | passes | found |
+| The look also reads the signal | no run | no run | pass | passes | found: a read before the report |
+
+The older tests found the first six without real sockets. What the pairs add is that the system behaves as the script does, and a look at the calls themselves. In the seventh the client needs to read its input, and the tests do not give it one, so they do not compile. It was built without them.
+
+### Run it (M10f)
+
+```sh
+scripts/second-hub-stop.sh
+```
+
+It builds the client and runs ten pairs, in 10 to 20 seconds. A number after the command changes how many. Neither CI nor `scripts/verify-gwc.sh` runs it.
+
+### What is left open (M10f)
+
+- **Between the look and the connection to B** the client makes its two sockets and its queue, and does not look again. A stop in that time lets the connection begin. The client gives it up at its first wait, and B may see a connection that closes. Another look would make this time shorter, and not remove it.
+- The stop in that time, and one in the time of B, are simulated only.
+- In this scenario the stop is a byte. The end of the input counts as a stop in the code, and was not tried here.
+- The hold works on Linux on x86-64 only, and for a client with one thread. It had one in each run, when it was held.
+- Only the way from a `503` was run. The [other answers that lead on](#what-an-answer-leads-to) come to the same look in the code.
+- All hubs and the cache are programs of this project.
+- A connection that does not open in time is still simulated only.
 
 ## Three kinds of evidence
 
