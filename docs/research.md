@@ -2723,10 +2723,10 @@ The handshake, the ping, the pong and the `/LNI` are those of the [tenth experim
 |---|---|
 | `ECONNREFUSED` | TCP refused, and the next hub |
 | Not open after the 4 seconds of the leaf | TCP timed out, and the next hub |
-| Any other error of the system, also its own time limit | Local error, and the end |
+| Any other error of the system for the connection, also its own time limit, or an error of a wait before the session is active | Local error, and the end |
 | No listener or no UDP socket | Local error, and the end. Nothing connected |
 | Any code but 200, such as a `503`, with or without other addresses | Refused by the hub, and the end |
-| A 200 that does not agree on Gnutella2, a malformed answer, the end of the stream, silence | Protocol error, and the end |
+| A 200 that does not agree on Gnutella2, a malformed answer, the end of the stream, a reset, silence | Protocol error, and the end |
 | The session became active, however it ended later | Active, and the end |
 | The stop signal | Stopped, and the end |
 
@@ -2734,7 +2734,7 @@ The report has the exchange apart from that: `answered` if there was a ping and 
 
 ### Two attempts share nothing
 
-Each attempt is one whole run of the [bind-first leaf](#tenth-experiment), which is as it was. It opens its listener, its UDP socket, its connection, its queue and its clock, and closes all of them before it returns.
+Each attempt is one run of the [bind-first leaf](#tenth-experiment). It opens its listener, its UDP socket, its connection, its queue and its clock, and has closed all of them before another hub is proposed.
 
 - **The pair of sockets is opened again** for each hub, so the leaf gets its port from the system again and says that one in `Listen-IP` and `/LNI`. To keep the pair would need a leaf that takes sockets from outside. No hub that refuses a TCP connection has learned the first port.
 - **A late event of A cannot reach B,** also when B gets the same descriptor. The queue that knew the socket of A is closed.
@@ -2742,18 +2742,61 @@ Each attempt is one whole run of the [bind-first leaf](#tenth-experiment), which
 
 ### What the compiler holds, and what it does not (M10b)
 
-[`second-hub/attempt.blood`](../second-hub/attempt.blood) is in the namespace of the plan, and its functions are the only way to it from outside. `carry_out` takes an attempt, finds the port in it, runs the leaf and reports what it found. Each misuse was compiled alone:
+[`second-hub/attempt.blood`](../second-hub/attempt.blood) is in the namespace of the plan, and its functions are the only way to it from outside. `carry_out` takes an attempt, finds the port in it, runs the leaf until its session is active or over, and reports what it found. An active session comes back as a value that only `see_out` takes, which runs it to its end. Each misuse was compiled alone:
 
 | Misuse in the client | Compiler |
 |---|---|
 | Report an outcome that the caller chose | Refused: `report` is private |
 | Carry out one attempt twice, or drop it | Refused |
+| Run an active session to its end twice, leave it, or make one by hand | Refused |
 | A fourth permit, or permits made by hand | Refused |
 | Two plans at once | **Allowed** |
 
-Left to the order of the code, and so to the tests: that the outcome is read from the run that just ended, that there is one plan, which [`second-hub/client.blood`](../second-hub/client.blood) begins once, and that everything of an attempt is closed. The three ports are checked before there is a plan: three, all different and different from that of the cache. The client takes ports only, so no other address can be given.
+Left to the order of the code, and so to the tests: that the outcome is read from the run of this attempt, that there is one plan, which [`second-hub/client.blood`](../second-hub/client.blood) begins once, and that everything of an attempt is closed. The three ports are checked before there is a plan: three, all different and different from that of the cache. The client takes ports only, so no other address can be given.
 
 **The stop has a gap.** It is looked at after the answer and after each attempt that leads on, just before the next proposal. The leaf then opens its pair and begins to connect before it waits for the first time. A signal in between ends that attempt, but the hub may have seen a connection.
+
+### When the success is final
+
+**The plan is over when the session becomes active,** and not when it ends. That was not so at first: the leaf returned only at the end of its session, and the attempt was reported after that. C was not asked because the caller waited, and not because the plan was over. From outside both look the same. The difference showed when the system failed during an active session: the plan then ended with a local error.
+
+| Step | Where |
+|---|---|
+| The transport takes the last byte of the confirmation, and the session becomes active | `step` in [`session.blood`](../session.blood) |
+| The adapter counts it, and returns before it waits again | `settle` and `run_to_active` in [`loopback/link.blood`](../loopback/link.blood) |
+| The leaf keeps its sockets in one value | `start_leaf` in [`second-hub/leaf.blood`](../second-hub/leaf.blood) |
+| The attempt is used up, and the plan is over | `carry_out` in [`second-hub/attempt.blood`](../second-hub/attempt.blood) |
+| The session goes on to its end, and cannot change the plan | `see_out`, in the same file |
+| The report is printed, once, at the end | `told` in [`second-hub/client.blood`](../second-hub/client.blood) |
+
+`run` in the adapter is now these two parts, one after the other. The other experiments still call `run`, and their calls of sockets and queues are the same. What the leaf finds in the same wait as the last byte, such as a first packet, is still taken before the adapter returns.
+
+**The last byte is taken by the transport of the leaf.** That is when this leaf is active. Whether the hub has read it is not known.
+
+[`second-hub/active_tests.blood`](../second-hub/active_tests.blood) has six tests. Four of them look at the plan while the session with B is open, and two read only the report at the end:
+
+| Moment | Expected and observed |
+|---|---|
+| B has all of the confirmation but its last byte, and then a stop or the time limit | No success: stopped, or a protocol error |
+| B has the last byte, and the `/LNI` is not out yet | The plan is over with B, and no socket of B is closed |
+| B says nothing for 60 seconds, after A used up its 4 | No proposal, no C, no wait that ends in between. B then gets its pong |
+| B says nothing at all | The leaf waits without a limit |
+| B ends the session before its ping | Active, exchange unfinished |
+| B ends the session after the pong | Active, exchange answered |
+| A reset or a stop after the last byte | Active, each with its own end of the session |
+| An error of the system after the last byte (report only) | Active, and the report has the error |
+| The end of B is there in the same moment as the last byte, and then a reset (report only) | Active, and the session failed |
+
+These defects were chosen before the correction. Each was put alone into a temporary copy:
+
+| Defect | One attempt (M9c), of 12 | This client, of 18 | Scenario, two runs |
+|---|---:|---:|---|
+| Success when the leaf returns, as before | 0 | 6 | **passes** |
+| Success when the confirmation is only queued | 7 | 5 | **passes** |
+| Success one wait later | 0 | 5 | **passes** |
+| The session is closed when it becomes active | 6 | 7 | found |
+
+So the real scenario shows who was contacted, and only the scripted sockets show when the plan is over.
 
 ### The scenario
 
@@ -2780,7 +2823,7 @@ The counters and the trace are first tried on known connections, one of them ref
 
 ### Tests (M10b)
 
-Eleven tests run the real client with scripted sockets, queue and clock, and ten of them compare the whole list of calls. One more reads the arguments. CI runs all twelve in `scripts/verify-gwc.sh offline`.
+Eleven tests run the real client with scripted sockets, queue and clock, and ten of them compare the whole list of calls. One more reads the arguments. The six tests of [when the success is final](#when-the-success-is-final) came later. CI runs all eighteen in `scripts/verify-gwc.sh offline`.
 
 | Event | Hubs tried | End |
 |---|---|---|
@@ -2800,7 +2843,7 @@ All are as expected before the code. The script delivers the late event only whi
 
 ### Deliberate defects (M10b)
 
-The first eight were chosen before the code. Each was put alone into a temporary copy, and all compiled. The numbers are failing tests, and the scenario ran twice for each:
+The first eight were chosen before the code. They were tried on the client as it first was, with twelve tests. Each was put alone into a temporary copy, and all compiled. The numbers are failing tests, and the scenario ran twice for each:
 
 | Defect | `verify.sh`, of 288 | One attempt (M9c), of 12 | New tests, of 12 | Scenario |
 |---|---:|---:|---:|---|
@@ -2835,7 +2878,8 @@ It ends with an error if it cannot make a network namespace, before it opens a s
 
 - One real scenario. A connection that times out, a stop and a refusal by the hub are only simulated.
 - `ECONNREFUSED` says that the system reports a refusal, and not who refused. A firewall can cause the same.
-- The plan learns that a session was active when the session is over, because the leaf returns only then. If the system fails while the leaf waits, the report says so and not whether the session had been active.
+- If the system fails while an active session waits, the report has the error and not what the session had done by then.
+- The report is printed at the end of the session, so nobody outside sees the activation before.
 - Three ports of one computer are no list of hubs. How many permits a plan may have is not decided.
 - The trace knows Linux on x86-64 only.
 - All hubs and the cache are programs of this project. This shows no interoperability.

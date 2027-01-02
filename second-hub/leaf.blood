@@ -1,0 +1,37 @@
+/// The bind-first leaf in two parts, for a caller that has something to do when the session becomes
+/// active. ../bind-first/bound.blood runs the same leaf in one.
+namespace g2ctl.session
+
+/// A leaf whose session is active, with all of its sockets. It has to be given to `finish_leaf`.
+pub linear struct Running { priv live: Live, priv door: Door, priv endpoint: Endpoint, priv tries: u64 }
+
+pub enum Started { Active { running: Running }, Over { bound: Bound } }
+
+/// Opens the two sockets and connects to the hub at 127.0.0.1:`hub`, as `run_bound` does with a port
+/// that the system picks, without a sender and without a message: this leaf sends no datagram. It
+/// returns when the session is active, before it waits for anything else, or when it is over.
+pub fn start_leaf(hub: u16, stop: i32, move about: Identity) -> Started needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NotBound, std.sys.IoError, BadIdentity, g2ctl.tree.Unwritable } {
+    let pair = open_pair(0)?
+    let endpoint = pair.endpoint
+    let tries = pair.tries
+    let door = door_of(.Some(move pair))
+    errdefer close_door(move door)
+    match run_to_active(hub, stop, Identity { listen: .Some(endpoint), ..about }, mut door)? {
+        .Active { live } => .Active { running: Running { live, door, endpoint, tries } },
+        .Over { report } => .Over { bound: shut(move door, endpoint, tries, move report) },
+    }
+}
+
+/// Runs the session to its end, and closes all of the sockets.
+pub fn finish_leaf(move running: Running) -> Bound needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let Running { live, door, endpoint, tries } = move running
+    errdefer close_door(move door)
+    let report = run_to_end(move live, mut door)?
+    shut(move door, endpoint, tries, move report)
+}
+
+priv fn shut(move door: Door, endpoint: Endpoint, tries: u64, move report: Report) -> Bound needs { std.sys.Net } {
+    let bound = Bound { endpoint, tries, visit: door.visit.clone(), datagram: door.datagram.clone(), mail: mail_report(door.mail), report }
+    close_door(move door)
+    bound
+}

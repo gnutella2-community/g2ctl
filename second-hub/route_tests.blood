@@ -19,6 +19,9 @@ const ABOUT_AGAIN: [u8; 35] = [
     0x48, 0x06, 'N', 'A', 127, 0, 0, 1, 0x42, 0x9C,
     0x48, 0x10, 'G', 'U', 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
 ]
+/// What the second hub has when the leaf has written its whole confirmation.
+fn confirmed() -> u64 { HELLO_AGAIN.len() + AGREED.len() }
+
 const BUSY: str = "GNUTELLA/0.6 503 Busy\r\nX-Try-Hubs: 127.0.0.1:41002 2027-01-01T00:00Z,127.0.0.1:41003 2027-01-01T00:00Z\r\n\r\n"
 
 struct Went { line: str, code: u8, broken: bool, seen: Seen }
@@ -175,11 +178,12 @@ test "a session that ends before its ping ends the plan, and has no exchange" {
 }
 
 test "whichever wait fails, all is closed, and no other hub is tried" {
-    let waits = go(to([refusing(), good_hub(), good_hub()])).seen.waits
+    let waits = go(to([refusing(), good_hub()])).seen.waits
     assert waits > 8
     let before: u64 = 0
     for broken in 1..waits + 1 {
-        let trip = to([refusing(), good_hub(), good_hub()])
+        // Without a third hub the script still has the bytes of B at the end. The calls show the rest.
+        let trip = to([refusing(), good_hub()])
         trip.broken_wait = broken
         let went = go(move trip)
         let opened: u64 = 0
@@ -195,7 +199,13 @@ test "whichever wait fails, all is closed, and no other hub is tried" {
         if broken == 1 { assert went.seen.queues_closed == 1 }
         before = went.seen.queues_closed
         assert went.code == 1 && hubs.len() <= 3
-        if hubs.len() > 1 { assert hubs[1] == "connect 127.0.0.1:41001" && went.line.ends_with(" plan=End.LocalError\n") }
+        if hubs.len() > 1 {
+            assert hubs[1] == "connect 127.0.0.1:41001"
+            // From the last byte of the confirmation on, the success stays.
+            let active = hubs.len() == 3 && went.seen.got.len() >= confirmed()
+            let end = if active { "Active" } else { "LocalError" }
+            assert went.line.ends_with(" plan=End.$end\n") && went.line.contains("attempt=Outcome.Active") == active
+        }
         if hubs.len() > 2 { std.test.assert_eq("the last one", hubs[2], "connect 127.0.0.1:41002") }
     }
     std.test.assert_eq("queues of a run", before, 5)
