@@ -32,6 +32,7 @@ enum Act {
 }
 
 const CUT_SEND: i32 = -1
+const TAKES_NOTHING: i32 = -1
 
 /// A datagram, the address at the other end, and for one from the leaf how many bytes the hub had
 /// on TCP, what time it was, and whether the socket took it.
@@ -49,6 +50,9 @@ struct World {
     refuses: bool = false,
     /// How much each of the first writes takes. Zero takes nothing and blocks.
     writes: Vec<u64> = [],
+    /// The errors of the first writes. Zero is none, and `TAKES_NOTHING` a write that takes nothing and
+    /// gives no error.
+    write_errors: Vec<i32> = [],
     /// The most that each later write takes.
     write_cap: u64 = 1000000,
     /// How much the socket takes in all until `drains_at`.
@@ -233,7 +237,12 @@ fn write_in(mut w: World, bytes: Vec<u8>) -> Result<u64, i32> {
         w.reset_told = true
         return .Err(code)
     }
-    if w.mute {
+    let code = if w.write_calls < w.write_errors.len() { w.write_errors[w.write_calls] } else { 0 }
+    if code > 0 {
+        w.write_calls += 1
+        return .Err(code)
+    }
+    if w.mute || code == TAKES_NOTHING {
         return .Ok(0)
     }
     let most = if w.write_calls < w.writes.len() { w.writes[w.write_calls] } else { w.write_cap }

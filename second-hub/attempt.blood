@@ -127,11 +127,15 @@ priv fn outcome_of(ending: Ending) -> Outcome {
         .NotConnected { reason } => if reason == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) { .TcpRefused } else { .LocalError },
         .ConnectTimedOut => .TcpTimedOut,
         .ConnectCancelled => .Stopped,
-        .Over { end } => match bound.report.declined {
-            .Some(.Code503) => .Said503,
-            .Some(.NoGnutella2) => .NoGnutella2,
-            .Some(.NoHub) => .NoHub,
-            .None => match end.reason {
+        // The node had declined before the leaf began to refuse, so its end of the connection, or that
+        // it takes no bytes, changes nothing. A stop and a fault on this side do.
+        .Over { end } => match (bound.report.refusal, bound.report.declined) {
+            (.Some(.Stopped), _) => .Stopped,
+            (.Some(.Failed), _) => .LocalError,
+            (_, .Some(.Code503)) => .Said503,
+            (_, .Some(.NoGnutella2)) => .NoGnutella2,
+            (_, .Some(.SaysNoHub)) | (_, .Some(.NoRole)) => .NoHub,
+            (_, .None) => match end.reason {
                 .Cancelled => .Stopped,
                 .Refused { code } if code != 503 => .HubRefused,
                 _ => .ProtocolError,

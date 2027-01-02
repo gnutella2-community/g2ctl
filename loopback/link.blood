@@ -44,6 +44,8 @@ const DATAGRAMS: std.sys.Token = std.sys.Token { raw: 5 }
     /// The code of the second block, if the whole block came, and how it declines.
     pub code: Option<u64> = .None,
     pub declined: Option<Declined> = .None,
+    /// What became of the block with which the leaf refused, if it began one.
+    pub refusal: Option<Refusal> = .None,
 }
 
 struct Link {
@@ -53,6 +55,8 @@ struct Link {
     chunk: std.bytes.Bytes,
     /// The other end sends nothing more.
     input_ended: bool,
+    /// The first error of the connection that is not temporary.
+    fault: Option<std.sys.IoKind> = .None,
     report: Report,
 }
 
@@ -141,6 +145,7 @@ pub fn run_to_active(port: u16, stop: i32, identity: Identity, mut door: Door) -
         input_ended: false,
         report,
     }
+    link.session.refuses = identity.refuses
     watch(door, mut w)?
     let interest = std.sys.Interest.of(.Writable)
     loop {
@@ -175,6 +180,8 @@ priv fn go_on(mut link: Link, mut w: Waiter, fd: std.os.Fd, mut interest: std.sy
         link.report.waits = w.waits
         link.report.code = link.session.code
         link.report.declined = link.session.declined
+        link.report.refusal = link.session.refusal
+        if link.session.refusal is .Some(.Failed) && is_gone(link.fault) { link.report.refusal = .Some(.Gone) }
         return .Some(link.report.clone())
     }
     // The greeting is the first thing that an active session writes.
@@ -280,7 +287,10 @@ priv fn turn(mut link: Link, w: Waiter, fd: std.os.Fd, ready: Ready) -> Option<E
                 if settle(mut link) is .Some(end) { return .Some(end) }
                 if offer(mut link, now_ms(w)) is .Some(end) { return .Some(end) }
             }
-            .Err(e) => { broken = !is_temporary(e.kind) }
+            .Err(e) => {
+                broken = !is_temporary(e.kind)
+                if broken { link.fault = .Some(e.kind) }
+            }
         }
     }
     // After a failed write, what had arrived before is read first.
@@ -297,7 +307,10 @@ priv fn turn(mut link: Link, w: Waiter, fd: std.os.Fd, ready: Ready) -> Option<E
             .Ok(_) => if offer(mut link, now_ms(w)) is .Some(end) { return .Some(end) },
             .Err(e) => {
                 reading = false
-                broken = broken || !is_temporary(e.kind)
+                if !is_temporary(e.kind) {
+                    broken = true
+                    link.fault = .Some(link.fault ?? e.kind)
+                }
             }
         }
         reading = reading && broken
@@ -313,6 +326,11 @@ priv fn turn(mut link: Link, w: Waiter, fd: std.os.Fd, ready: Ready) -> Option<E
 /// The operation did nothing, and a later one can succeed.
 priv fn is_temporary(kind: std.sys.IoKind) -> bool {
     kind == .WouldBlock || kind == .Other { code: std.os.EINTR }
+}
+
+/// The other end closed the connection, and nothing is wrong on this side.
+priv fn is_gone(fault: Option<std.sys.IoKind>) -> bool {
+    fault == .Some(.Other { code: std.os.ECONNRESET }) || fault == .Some(.BrokenPipe)
 }
 
 /// Gives the session the bytes that it did not take yet, as long as it takes some.

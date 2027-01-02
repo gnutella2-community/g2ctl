@@ -18,6 +18,8 @@ pub struct Identity {
     pub guid: Option<[u8; 16]>,
     /// The `/LNI` has `FW`. It is said here, and never concluded from another field.
     pub firewalled: bool = false,
+    /// It refuses a node that says it is no hub with a third block, and does not only close.
+    pub refuses: bool = false,
 }
 
 /// A value has a character that is not printable ASCII, or is empty, or makes the
@@ -46,12 +48,18 @@ pub struct Identity {
     Code503,
     /// It accepts, and Gnutella2 is not agreed in both directions.
     NoGnutella2,
-    /// It accepts Gnutella2, and does not say that it is a hub.
-    NoHub,
+    /// It accepts Gnutella2, and says that it is no hub.
+    SaysNoHub,
+    /// It accepts Gnutella2, and does not say what it is.
+    NoRole,
 }
 
 /// The third block.
 priv const CONFIRMATION: str = "GNUTELLA/0.6 200 OK\r\nContent-Type: application/x-gnutella2\r\nX-Hub: False\r\n\r\n"
+
+/// The third block for a node that accepts, and says that it is no hub. The wiki gives the kind
+/// of first line, and asks for the role in all three blocks. The text is for people only.
+priv const HUB_NEEDED: str = "GNUTELLA/0.6 503 Hub needed\r\nX-Hub: False\r\n\r\n"
 
 /// The first block.
 priv fn request(identity: Identity) -> str fails { BadIdentity } {
@@ -134,7 +142,7 @@ priv fn declined(block: [u8]) -> Option<Declined> {
     }
     match problem_of(headers) {
         .Some(.Protocol) => .Some(.NoGnutella2),
-        .Some(.Role) => .Some(.NoHub),
+        .Some(.Role) => .Some(if headers.hub.said.is_some() { .SaysNoHub } else { .NoRole }),
         _ => .None,
     }
 }
