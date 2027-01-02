@@ -66,6 +66,8 @@ struct World {
     late_after: u64 = 0,
     late_by: u64 = 0,
     stop_at: Option<u64> = .None,
+    /// The stop signal is there once this call is in the list, whatever the time is.
+    stop_after: Option<str> = .None,
     /// Reads that fail once with an interruption.
     interrupted_reads: u64 = 0,
     /// The errors of the first attempts to open each of the two sockets. Zero is none.
@@ -172,7 +174,7 @@ fn look_at(w: World, wanted: Wanted) -> Woke {
         readable: error || (open && read && (w.inbox.len() > 0 || w.closed)),
         writable: error || (open && write && has_room(w)),
         error,
-        stop: w.stop_at is .Some(at) && world_ms(w) >= at,
+        stop: (w.stop_at is .Some(at) && world_ms(w) >= at) || (w.stop_after is .Some(call) && w.calls.contains(call)),
         listener: wanted.listener && w.visits > 0,
         visitor: wanted.visitor && (w.visitor_inbox.len() > 0 || w.visitor_ended),
         datagrams: wanted.datagrams && w.datagrams.len() > 0,

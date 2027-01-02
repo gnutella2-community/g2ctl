@@ -1,6 +1,6 @@
 # Which hub next
 
-**Status.** Decided, and in part implemented (M10d, M10e). g2ctl is alpha research software, and these are rules of its laboratory client, not of Gnutella2. The comparison with other clients comes from reading, and none of them was run.
+**Status.** Decided, and in part implemented (M10d, M10e, M10f). g2ctl is alpha research software, and these are rules of its laboratory client, not of Gnutella2. The comparison with other clients comes from reading, and none of them was run.
 
 A leaf has the answer of a web cache and a list of hubs that it may contact. This page compares what the sources say about the next hub with what the client in [`second-hub/`](../second-hub/client.blood) does, and gives the reasons for three decisions:
 
@@ -142,11 +142,13 @@ This was the choice before the [twenty-second experiment](research.md#twenty-sec
 
 **What differs from the plan.** A was to name also E, a hub without a permit. That case has scripted sockets only, because a client that is wrong there would leave the three permitted hubs. A wrong client that asks a hub without a permit was also tried with scripted sockets only. The one that puts C before B was found with real sockets too.
 
+**The third row was run later,** in the [twenty-fourth experiment](research.md#twenty-fourth-experiment). The table was wrong about it: the moment can be hit, and each time, because the trace can hold the client there. It shows that a stop that is there when the client looks keeps it from connecting to B. It does not show that the time between that look and the next connection is small. That time is there, and a stop in it lets the connection begin.
+
 ## Open questions
 
 - **Asking a cache again.** A client that does must first use the hubs that refusals named, or go against H7. So decision 2 has to be looked at again when the client asks more than once.
 - **The third block, in two cases.** A node that says it is no hub gets a refusal since the [twenty-third experiment](research.md#who-says-what-and-who-owes-it), as the wiki asks. To one that does not say its role, or does not agree on Gnutella2, this client says nothing and closes. The alternatives for the role are the same 503, or the 403 of gtk-gnutella. Those for the network are the 503 of GnucDNA, or the 406 of gtk-gnutella. No specification of Gnutella2 that was read says which, and for the network the wiki asks only for the end.
-- **The other two experiments.** A stop between A and B, which is proposed as the next one, and a connection that does not open in time are simulated only.
+- **A connection that does not open in time.** It is simulated only, and proposed as the next experiment.
 - **A limit in the selector.** It waits for a second caller.
 - **Codes.** Which ones hubs give for which reason was looked at in Quazaa only, and not in a run.
 - **Two hubs.** A leaf that wants two needs another rule for the end of the search.
